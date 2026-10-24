@@ -1,3 +1,5 @@
+#include <sys/un.h>
+#include <sys/socket.h>
 #include "runtime/gs/gs_gpu_backend.h"
 #include <pthread.h>
 #include <sched.h>
@@ -376,6 +378,134 @@ namespace
     }
 }
 
+
+// buzz-native: PS2X_CONTROL=<unix socket path> lets a test harness drive the game (tools/dev/native_play.py). One
+// command per line, one reply line each:
+//   press p1.red [ms]   hold a buzzer button (default 300 ms)      -> ok
+//   shot <path>         save the last presented frame as PPM       -> ok W H | none
+//   read <addr> <n>     n bytes of EE RAM at a virtual address     -> hex
+//   tick                VBlank counter                              -> number
+//   regs                running thread pc + 32 GPRs (low words)     -> pc=X r0 .. r31
+//   trace               log the next 3000 dispatches ([pc], [pc-stack]) -> ok
+namespace buzz { extern std::atomic<uint32_t> g_controlButtons; extern std::atomic<uint32_t> g_pcTraceArm; }
+namespace
+{
+    void buzzControlServer(PS2Runtime *rt, std::string path)
+    {
+        const int server = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path.c_str());
+        ::unlink(path.c_str());
+        if (server < 0 || ::bind(server, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(server, 1) != 0)
+        {
+            std::fprintf(stderr, "[control] cannot listen on %s\n", path.c_str());
+            return;
+        }
+        std::fprintf(stderr, "[control] listening on %s\n", path.c_str());
+        for (;;)
+        {
+            const int client = ::accept(server, nullptr, nullptr);
+            if (client < 0)
+                continue;
+            std::string buffer;
+            char chunk[512];
+            for (;;)
+            {
+                const ssize_t n = ::read(client, chunk, sizeof(chunk));
+                if (n <= 0)
+                    break;
+                buffer.append(chunk, static_cast<size_t>(n));
+                size_t eol;
+                while ((eol = buffer.find('\n')) != std::string::npos)
+                {
+                    std::istringstream line(buffer.substr(0, eol));
+                    buffer.erase(0, eol + 1);
+                    std::string cmd, reply = "error";
+                    line >> cmd;
+                    if (cmd == "press")
+                    {
+                        std::string button;
+                        int ms = 300;
+                        line >> button >> ms;
+                        static const char *kNames[5] = {"red", "yellow", "green", "orange", "blue"};
+                        const size_t dot = button.find('.');
+                        const int c = (button.size() > 2 && button[0] == 'p') ? button[1] - '1' : -1;
+                        uint32_t bit = 0;
+                        for (int b = 0; b < 5 && dot != std::string::npos; ++b)
+                            if (button.substr(dot + 1) == kNames[b] && c >= 0 && c < 4)
+                                bit = 1u << (5 * c + b);
+                        if (bit)
+                        {
+                            buzz::g_controlButtons.fetch_or(bit);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                            buzz::g_controlButtons.fetch_and(~bit);
+                            reply = "ok";
+                        }
+                    }
+                    else if (cmd == "shot")
+                    {
+                        std::string out;
+                        line >> out;
+                        std::vector<uint8_t> pixels;
+                        uint32_t w = 0, h = 0;
+                        reply = "none";
+                        if (rt->gs().copyLatchedHostPresentationFrame(pixels, w, h) && w && h)
+                            if (FILE *f = std::fopen(out.c_str(), "wb"))
+                            {
+                                std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+                                for (size_t i = 0; i + 3 < pixels.size() && i / 4 < static_cast<size_t>(w) * h; i += 4)
+                                    std::fwrite(&pixels[i], 1, 3, f);
+                                std::fclose(f);
+                                reply = "ok " + std::to_string(w) + " " + std::to_string(h);
+                            }
+                    }
+                    else if (cmd == "read")
+                    {
+                        uint32_t address = 0, count = 0;
+                        line >> std::hex >> address >> std::dec >> count;
+                        const uint32_t phys = address & 0x01FFFFFFu;
+                        reply.clear();
+                        static const char *kHex = "0123456789abcdef";
+                        for (uint32_t i = 0; i < std::min<uint32_t>(count, 4096u) && phys + i < PS2_RAM_SIZE; ++i)
+                        {
+                            const uint8_t byte = rt->memory().getRDRAM()[phys + i];
+                            reply += kHex[byte >> 4];
+                            reply += kHex[byte & 15];
+                        }
+                    }
+                    else if (cmd == "tick")
+                        reply = std::to_string(rt->eeScheduler().currentVSyncTick());
+                    else if (cmd == "trace")
+                    {
+                        buzz::g_pcTraceArm.store(1u); // next 3000 scheduler dispatches + guest stack scans to stderr
+                        reply = "ok";
+                    }
+                    else if (cmd == "regs")
+                    {
+                        // racy snapshot of the running thread's GPRs (low 32 bits), for hang diagnosis
+                        if (R5900Context *c = rt->eeScheduler().currentContext())
+                        {
+                            char text[16];
+                            std::snprintf(text, sizeof(text), "pc=%x", c->pc);
+                            reply = text;
+                            for (int r = 0; r < 32; ++r)
+                            {
+                                std::snprintf(text, sizeof(text), " %x", GPR_U32(c, r));
+                                reply += text;
+                            }
+                        }
+                    }
+                    reply += '\n';
+                    if (::write(client, reply.data(), reply.size()) < 0)
+                        break;
+                }
+            }
+            ::close(client);
+        }
+    }
+}
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -742,6 +872,8 @@ bool PS2Runtime::initialize(const char *title)
         SetTargetFPS(60);
         if (GSGpuBackend::Requested())
             GSGpuBackend::PrepareContext(); // buzz-native: OpenGL context shared with the GS worker
+        if (const char *control = std::getenv("PS2X_CONTROL"))
+            std::thread(buzzControlServer, this, std::string(control)).detach();
         if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);

@@ -38,7 +38,7 @@ namespace
 }
 
 void buzzWatchCheck(const uint8_t *rdram, const char *where, uint32_t info);
-namespace buzz { uint64_t g_checkpointTransfers = 0; uint64_t g_idleSkippedCycles = 0; uint64_t g_vblHandlerStarts = 0, g_vblHandlerA0Bad = 0; extern std::atomic<uint64_t> g_gsFinishCount; extern std::atomic<uint64_t> g_gsDrainNs; extern std::atomic<uint64_t> g_vu1Pairs; extern std::atomic<uint64_t> g_vu1Ns; extern std::atomic<uint64_t> g_vu1Cycles, g_vu1Runs; extern std::atomic<uint64_t> g_gsBusyNs; std::atomic<uint64_t> g_eeWaitNs{0}; }
+namespace buzz { uint64_t g_checkpointTransfers = 0; uint64_t g_idleSkippedCycles = 0; uint64_t g_vblHandlerStarts = 0, g_vblHandlerA0Bad = 0; extern std::atomic<uint64_t> g_gsFinishCount; extern std::atomic<uint64_t> g_gsDrainNs; extern std::atomic<uint64_t> g_vu1Pairs; extern std::atomic<uint64_t> g_vu1Ns; extern std::atomic<uint64_t> g_vu1Cycles, g_vu1Runs; extern std::atomic<uint64_t> g_gsBusyNs; std::atomic<uint64_t> g_eeWaitNs{0}; std::atomic<uint32_t> g_pcTraceArm{0}; }
 
 namespace
 {
@@ -395,8 +395,14 @@ void EeScheduler::run()
 
         // buzz-native debug: PS2X_PC_TRACE=tick logs the next 3000 dispatches (thread, depth, pc, ra) from that VBlank on
         {
-            static const uint64_t s_pcTraceFrom = std::getenv("PS2X_PC_TRACE") ? std::strtoull(std::getenv("PS2X_PC_TRACE"), nullptr, 10) : 0u;
+            static uint64_t s_pcTraceFrom = std::getenv("PS2X_PC_TRACE") ? std::strtoull(std::getenv("PS2X_PC_TRACE"), nullptr, 10) : 0u;
             static int s_pcTraced = 0;
+            // the control socket's "trace" command (re)arms it at the current tick
+            if (buzz::g_pcTraceArm.exchange(0u, std::memory_order_relaxed))
+            {
+                s_pcTraceFrom = m_vsyncTick ? m_vsyncTick : 1u;
+                s_pcTraced = 0;
+            }
             if (s_pcTraceFrom != 0u && m_vsyncTick >= s_pcTraceFrom && s_pcTraced < 3000)
             {
                 ++s_pcTraced;

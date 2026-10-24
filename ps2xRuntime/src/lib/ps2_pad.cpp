@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdlib>
 #include <vector>
 #include <string>
@@ -137,6 +138,10 @@ namespace ps2x::iop
 {
     extern uint32_t (*g_buzzerButtons)();
 }
+namespace buzz
+{
+    std::atomic<uint32_t> g_controlButtons{0}; // held by the control socket (ps2_runtime.cpp, PS2X_CONTROL)
+}
 namespace
 {
     uint32_t buzzKeyboardButtons()
@@ -185,7 +190,7 @@ namespace
         for (const Press &p : s_script)
             if (t >= p.at && t < p.at + 0.3)
                 bits |= p.bit;
-        return bits;
+        return bits | buzz::g_controlButtons.load(std::memory_order_relaxed);
     }
     struct BuzzKeyboardInstaller
     {
