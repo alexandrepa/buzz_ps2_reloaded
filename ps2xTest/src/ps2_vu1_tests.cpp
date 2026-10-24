@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -21,6 +22,11 @@ namespace
         GS gs;
         uint8_t *code = nullptr;
         uint8_t *data = nullptr;
+
+        // buzz-native: these tests observe the pipeline cycle by cycle (results still pending before writeback);
+        // the fast mode writes results at issue, so interpreters created during a test use the reference one
+        Vu1Fixture() { setenv("PS2X_VU1_EXACT", "1", 1); }
+        ~Vu1Fixture() { unsetenv("PS2X_VU1_EXACT"); }
 
         bool initialize()
         {

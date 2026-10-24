@@ -936,8 +936,9 @@ void register_ps2_runtime_expansion_tests()
 
             t.IsFalse(runtime.isStopRequested(),
                       "sceIpuInit should tolerate the missing optional SetD4 helper");
-            t.Equals(runtime.memory().read32(0x10002010u), 0x40000000u,
-                     "sceIpuInit should still program IPU_CTRL");
+            // buzz-native: IPU_CTRL is emulated (BuzzIpu.cpp); RST self-clears, so a reset IPU reads back idle and empty
+            t.Equals(runtime.memory().read32(0x10002010u), 0u,
+                     "sceIpuInit should reset IPU_CTRL");
             t.Equals(runtime.memory().read32(0x10002000u), 0u,
                      "sceIpuInit should leave IPU_CMD reset after initialization");
         });
@@ -964,7 +965,7 @@ void register_ps2_runtime_expansion_tests()
                      "the invocation should receive the SetD4 enable argument");
             t.Equals(gIpuInitResult.load(std::memory_order_acquire), 0,
                      "the HLE completion should resume the preserved base context with success");
-            t.Equals(runtime.memory().read32(0x10002010u), 0x40000000u,
+            t.Equals(runtime.memory().read32(0x10002010u), 0u,
                      "IPU initialization should finish only after the guest invocation completes");
         });
 

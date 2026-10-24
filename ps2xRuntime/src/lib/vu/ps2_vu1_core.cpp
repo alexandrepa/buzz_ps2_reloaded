@@ -69,6 +69,8 @@ uint8_t VU1Interpreter::vfReadLanes(const InstructionUsage &usage, uint8_t reg)
 VU1Interpreter::VU1Interpreter(Unit unit)
     : m_unit(unit)
 {
+    // buzz-native: PS2X_VU1_EXACT=1 keeps the original cycle-exact interpreter (results queued until writeback)
+    m_reference = std::getenv("PS2X_VU1_EXACT") != nullptr;
     reset();
 }
 
