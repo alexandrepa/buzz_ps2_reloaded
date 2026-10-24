@@ -478,6 +478,29 @@ void register_code_generator_tests()
         t.IsTrue(generated.find("label_1008:") == std::string::npos, "delay slot without incoming branch should not get a label");
     });
 
+    tc.Run("sign branches test the whole 64-bit register", [](TestCase &t) {
+        // R5900: BLEZ/BGTZ/BLTZ/BGEZ look at bit 63 (soft-float doubles live in one 64-bit GPR)
+        const std::pair<Instruction, const char *> cases[] = {
+            {[] { Instruction i = makeBranch(0x1004, 1); i.opcode = OPCODE_BLEZ; i.rt = 0; return i; }(), "GPR_S64(ctx, 1) <= 0"},
+            {[] { Instruction i = makeBranch(0x1004, 1); i.opcode = OPCODE_BGTZ; i.rt = 0; return i; }(), "GPR_S64(ctx, 1) > 0"},
+            {[] { Instruction i = makeBranch(0x1004, 1); i.opcode = OPCODE_REGIMM; i.rt = REGIMM_BLTZ; return i; }(), "GPR_S64(ctx, 1) < 0"},
+            {[] { Instruction i = makeBranch(0x1004, 1); i.opcode = OPCODE_REGIMM; i.rt = REGIMM_BGEZ; return i; }(), "GPR_S64(ctx, 1) >= 0"},
+        };
+        for (const auto &[branch, expected] : cases)
+        {
+            Function func;
+            func.name = "sign_branch";
+            func.start = 0x1000;
+            func.end = 0x1014;
+            func.isRecompiled = true;
+            func.isStub = false;
+            std::vector<Instruction> instructions{makeNop(0x1000), branch, makeNop(0x1008), makeNop(0x100c), makeNop(0x1010)};
+            CodeGenerator gen({}, {});
+            const std::string generated = gen.generateFunction(func, instructions, false);
+            t.IsTrue(generated.find(expected) != std::string::npos, std::string("expected condition ") + expected);
+        }
+    });
+
     tc.Run("labels delay slot when it is a branch target", [](TestCase &t) {
         Function func;
         func.name = "delay_slot_label";
