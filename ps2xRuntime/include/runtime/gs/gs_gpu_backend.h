@@ -8,7 +8,7 @@
 // OpenGL context, shared with the window's (PrepareContext, main thread). Transfers, CLUT loads and the display
 // circuit keep running on a GSCpuBackend over the same VRAM: render targets live on the GPU and are written back to
 // VRAM when the CPU side needs their pixels (presentation, readbacks, textures reinterpreting them).
-// PS2X_GS_GPU=1 selects it.
+// Used by the game runtime unless PS2X_GS_GPU=0.
 class GSGpuBackend final : public GSRasterBackend
 {
 public:

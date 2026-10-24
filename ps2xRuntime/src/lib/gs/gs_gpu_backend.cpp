@@ -1343,8 +1343,8 @@ struct GSGpuBackend::Impl
 
 bool GSGpuBackend::Requested()
 {
-    const char *env = std::getenv("PS2X_GS_GPU");
-    return env && std::atoi(env) != 0;
+    const char *env = std::getenv("PS2X_GS_GPU"); // on by default, PS2X_GS_GPU=0 keeps the software rasterizer
+    return !env || std::atoi(env) != 0;
 }
 
 void GSGpuBackend::PrepareContext()

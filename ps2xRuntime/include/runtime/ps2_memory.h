@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <array>
 #include <functional>
+#include <memory>
 #include <vector>
 #include <unordered_map>
 #include <atomic>
@@ -418,6 +419,19 @@ public:
         uint32_t qwc = 0;
         std::vector<uint8_t> chainData;
     };
+    // buzz-native MTVU (default, PS2X_MTVU=0 disables): GIF and VIF1 transfers, with the VU1 programs VIF1 starts, run in order on a
+    // worker thread (ps2_memory.cpp); the EE side waits for it (syncVuWorker) before touching GIF/VIF1/GS state itself
+    struct VuWorker;
+    std::shared_ptr<VuWorker> m_vuWorker;
+    bool vuWorkerWanted();
+    void materializeTransfers(std::vector<PendingTransfer> &list);
+    void enqueueTransferJob(std::vector<PendingTransfer> gif, std::vector<PendingTransfer> vif1);
+    void executeTransfers(std::vector<PendingTransfer> &gif, std::vector<PendingTransfer> &vif0, std::vector<PendingTransfer> &vif1);
+
+public:
+    void syncVuWorker();
+
+private:
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;
     std::vector<PendingTransfer> m_pendingVif1Transfers;

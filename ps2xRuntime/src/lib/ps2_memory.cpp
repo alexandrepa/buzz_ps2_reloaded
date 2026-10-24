@@ -2,6 +2,11 @@
 #include <cstdlib>
 #include <cstdio>
 #include "runtime/ps2_memory.h"
+#include <pthread.h>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
+#include <deque>
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
@@ -259,6 +264,7 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    m_vuWorker.reset(); // buzz-native: the VU worker uses the memory below
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -1104,7 +1110,16 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     {
         alignas(16) uint8_t fifoData[16];
         _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
-        processVIF1Data(fifoData, sizeof(fifoData));
+        if (m_vuWorker)
+        {
+            PendingTransfer t;
+            t.chainData.assign(fifoData, fifoData + sizeof(fifoData));
+            std::vector<PendingTransfer> vif1;
+            vif1.push_back(std::move(t));
+            enqueueTransferJob({}, std::move(vif1));
+        }
+        else
+            processVIF1Data(fifoData, sizeof(fifoData));
         return;
     }
 
@@ -1177,6 +1192,8 @@ void buzzWatchCheck(const uint8_t *rdram, const char *where, uint32_t info)
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    if (m_vuWorker && address >= 0x10003000u && address < 0x10004000u)
+        syncVuWorker(); // GIF / VIF registers belong to the VU worker while it runs
     buzzWatchCheck(m_rdram, "before io write", address);
     struct WatchAfter
     {
@@ -1810,28 +1827,151 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
     queueCompletedDmacCause(cause);
 }
 
-void PS2Memory::processPendingTransfers()
-{
-    const bool hadGif = !m_pendingGifTransfers.empty();
-    uint32_t observedGifQwc = 0u;
-    for (const auto &transfer : m_pendingGifTransfers)
-    {
-        const uint64_t transferQwc = !transfer.chainData.empty()
-                                         ? (transfer.chainData.size() / 16u)
-                                         : transfer.qwc;
-        observedGifQwc = static_cast<uint32_t>(std::min<uint64_t>(16u, static_cast<uint64_t>(observedGifQwc) + transferQwc));
-    }
-    if (observedGifQwc != 0u)
-    {
-        constexpr uint32_t kGifStat = 0x10003020u;
-        constexpr uint32_t kGifFqcMask = 0x1F000000u;
-        uint32_t &gifStat = m_ioRegisters[kGifStat];
-        gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
-    }
+// ---------------------------------------------------------------- buzz-native MTVU
+namespace buzz { extern bool g_gsAsyncAllowed; std::atomic<uint64_t> g_vuWorkerBusyNs{0}; }
 
-    for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
+struct PS2Memory::VuWorker
+{
+    struct Job
     {
-        auto &p = m_pendingGifTransfers[idx];
+        std::vector<PendingTransfer> gif, vif1;
+    };
+    PS2Memory *memory = nullptr;
+    std::thread thread;
+    std::mutex mutex;
+    std::condition_variable cv, idleCv;
+    std::deque<Job> jobs;
+    bool busy = false, stop = false;
+    std::thread::id id;
+
+    explicit VuWorker(PS2Memory *owner) : memory(owner)
+    {
+        thread = std::thread([this] { loop(); });
+        id = thread.get_id();
+    }
+    ~VuWorker()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        if (thread.joinable())
+            thread.join();
+    }
+    void loop()
+    {
+        pthread_setname_np(pthread_self(), "VuWorker");
+        for (;;)
+        {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                busy = false;
+                idleCv.notify_all();
+                cv.wait(lock, [&] { return !jobs.empty() || stop; });
+                if (jobs.empty())
+                    return;
+                job = std::move(jobs.front());
+                jobs.pop_front();
+                busy = true;
+            }
+            idleCv.notify_all();
+            const auto start = std::chrono::steady_clock::now();
+            std::vector<PendingTransfer> none;
+            memory->executeTransfers(job.gif, none, job.vif1);
+            buzz::g_vuWorkerBusyNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                       std::chrono::steady_clock::now() - start).count()),
+                                             std::memory_order_relaxed);
+        }
+    }
+    void push(Job &&job)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        idleCv.wait(lock, [&] { return jobs.size() < 4096u; }); // bounded run-ahead
+        jobs.push_back(std::move(job));
+        lock.unlock();
+        cv.notify_one();
+    }
+    void drain()
+    {
+        if (std::this_thread::get_id() == id)
+            return;
+        std::unique_lock<std::mutex> lock(mutex);
+        idleCv.wait(lock, [&] { return jobs.empty() && !busy; });
+    }
+};
+
+bool PS2Memory::vuWorkerWanted()
+{
+    static const bool wanted = []
+    {
+        const char *env = std::getenv("PS2X_MTVU"); // on by default in the game runtime, PS2X_MTVU=0 disables
+        return !env || std::atoi(env) != 0;
+    }();
+    if (!wanted || !buzz::g_gsAsyncAllowed)
+        return false;
+    if (!m_vuWorker)
+    {
+        m_vuWorker = std::make_shared<VuWorker>(this);
+        std::fprintf(stderr, "[mtvu] GIF/VIF1/VU1 on a worker thread\n");
+    }
+    return true;
+}
+
+// a transfer's data copied out of EE memory now (the EE may reuse it once the channel reports completion)
+void PS2Memory::materializeTransfers(std::vector<PendingTransfer> &list)
+{
+    for (PendingTransfer &p : list)
+    {
+        if (!p.chainData.empty() || p.qwc == 0)
+            continue;
+        uint32_t srcPhys = 0;
+        try
+        {
+            srcPhys = translateAddress(p.srcAddr);
+        }
+        catch (const std::exception &)
+        {
+            p.qwc = 0;
+            continue;
+        }
+        const uint8_t *base = p.fromScratchpad ? m_scratchpad : m_rdram;
+        const uint32_t limit = p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+        uint32_t bytesLeft = static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(p.qwc) * 16ull, 0xFFFFFFF0ull));
+        p.chainData.reserve(bytesLeft);
+        while (bytesLeft > 0)
+        {
+            if (srcPhys >= limit)
+                srcPhys = 0;
+            const uint32_t chunk = std::min(bytesLeft, limit - srcPhys);
+            p.chainData.insert(p.chainData.end(), base + srcPhys, base + srcPhys + chunk);
+            bytesLeft -= chunk;
+            srcPhys += chunk;
+        }
+    }
+}
+
+void PS2Memory::enqueueTransferJob(std::vector<PendingTransfer> gif, std::vector<PendingTransfer> vif1)
+{
+    VuWorker::Job job;
+    job.gif = std::move(gif);
+    job.vif1 = std::move(vif1);
+    m_vuWorker->push(std::move(job));
+}
+
+void PS2Memory::syncVuWorker()
+{
+    if (m_vuWorker)
+        m_vuWorker->drain();
+}
+
+void PS2Memory::executeTransfers(std::vector<PendingTransfer> &gif, std::vector<PendingTransfer> &vif0,
+                                 std::vector<PendingTransfer> &vif1)
+{
+    for (size_t idx = 0; idx < gif.size(); ++idx)
+    {
+        auto &p = gif[idx];
         if (!p.chainData.empty())
         {
             m_seenGifCopy = true;
@@ -1891,10 +2031,8 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
-    m_pendingGifTransfers.clear();
 
-    const bool hadVif0 = !m_pendingVif0Transfers.empty();
-    for (auto &p : m_pendingVif0Transfers)
+    for (auto &p : vif0)
     {
         if (!p.chainData.empty())
         {
@@ -1949,10 +2087,8 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
-    m_pendingVif0Transfers.clear();
 
-    const bool hadVif1 = !m_pendingVif1Transfers.empty();
-    for (auto &p : m_pendingVif1Transfers)
+    for (auto &p : vif1)
     {
         if (!p.chainData.empty())
         {
@@ -2007,10 +2143,49 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
-    m_pendingVif1Transfers.clear();
 
     if (m_gifArbiter)
         m_gifArbiter->drain();
+}
+
+void PS2Memory::processPendingTransfers()
+{
+    std::vector<PendingTransfer> gif, vif0, vif1;
+    gif.swap(m_pendingGifTransfers);
+    vif0.swap(m_pendingVif0Transfers);
+    vif1.swap(m_pendingVif1Transfers);
+    const bool hadGif = !gif.empty();
+    uint32_t observedGifQwc = 0u;
+    for (const auto &transfer : gif)
+    {
+        const uint64_t transferQwc = !transfer.chainData.empty()
+                                         ? (transfer.chainData.size() / 16u)
+                                         : transfer.qwc;
+        observedGifQwc = static_cast<uint32_t>(std::min<uint64_t>(16u, static_cast<uint64_t>(observedGifQwc) + transferQwc));
+    }
+    if (observedGifQwc != 0u)
+    {
+        constexpr uint32_t kGifStat = 0x10003020u;
+        constexpr uint32_t kGifFqcMask = 0x1F000000u;
+        uint32_t &gifStat = m_ioRegisters[kGifStat];
+        gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
+    }
+
+    const bool hadVif0 = !vif0.empty();
+    const bool hadVif1 = !vif1.empty();
+    // buzz-native MTVU: GIF and VIF1 transfers (with the VU1 programs VIF1 starts) run in order on the VU worker; the
+    // channels complete at once for the EE, as they did when everything ran here
+    if (vif0.empty() && (hadGif || hadVif1) && vuWorkerWanted())
+    {
+        materializeTransfers(gif);
+        materializeTransfers(vif1);
+        enqueueTransferJob(std::move(gif), std::move(vif1));
+    }
+    else
+    {
+        syncVuWorker();
+        executeTransfers(gif, vif0, vif1);
+    }
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
     static constexpr uint32_t VIF0_CHANNEL = 0x10008000;
@@ -2119,6 +2294,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 
 void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
 {
+    syncVuWorker();
     if (!m_rdram || qwCount == 0)
         return;
     const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
@@ -2145,6 +2321,7 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
 
 void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    syncVuWorker();
     if (m_gifArbiter)
         submitGifPacket(GifPathId::Path3, data, sizeBytes);
     else if (m_gifPacketCallback && data && sizeBytes >= 16)
@@ -2153,6 +2330,7 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    syncVuWorker();
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -2345,6 +2523,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
 
 bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    syncVuWorker();
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -2430,6 +2609,8 @@ int PS2Memory::pollDmaRegisters()
 
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
+    if (m_vuWorker && address >= 0x10003000u && address < 0x10004000u)
+        syncVuWorker();
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
