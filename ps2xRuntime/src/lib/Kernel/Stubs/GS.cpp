@@ -1016,6 +1016,18 @@ namespace ps2_stubs
         uint64_t display = makeDisplay(dx, dy, 0, 0, w - 1, h - 1);
 
         writeGsDispEnv(rdram, envAddr, display, dispfb);
+
+        // libgraph also fills PMODE/SMODE2/BGCOLOR: games that pass this env to sceGsPutDispEnv
+        // (RenderWare's sky driver) otherwise write PMODE = 0 and never enable a read circuit.
+        if (uint8_t *ptr = getMemPtr(rdram, envAddr))
+        {
+            GsDispEnvMem env{};
+            std::memcpy(&env, ptr, sizeof(env));
+            env.pmode = 0x66u; // EN2, CRTMD=1, MMOD=1, AMOD=1 (libgraph value)
+            env.smode2 = g_gparam.interlace ? (g_gparam.ffmode ? 3u : 1u) : 2u;
+            env.bgcolor = 0u;
+            std::memcpy(ptr, &env, sizeof(env));
+        }
         setReturnS32(ctx, 0);
     }
 

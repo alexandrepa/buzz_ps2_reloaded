@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ps2_log.h"
@@ -111,14 +112,26 @@ GS::GS()
     reset();
 }
 
+namespace buzz { extern const std::atomic<uint64_t> *g_gsVsyncTick; std::atomic<uint64_t> g_gsFinishCount{0}; bool g_gsAsyncAllowed = false; }
+
 void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 {
+    if (privRegs)
+        buzz::g_gsVsyncTick = &privRegs->vsyncTick; // frameskip (gs_cpu_backend.cpp)
     m_localMemoryStorage = vram;
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
     if (!m_backend)
         m_backend = std::make_unique<GSCpuBackend>();
     m_backend->Initialize(vram, vramSize);
+    // buzz-native: PS2X_GS_ASYNC=0 keeps the rasterizer on the EE thread. Only the game runtime opts in
+    // (g_gsAsyncAllowed): unit tests read VRAM directly and expect immediate rasterization.
+    if (auto *cpu = buzz::g_gsAsyncAllowed ? dynamic_cast<GSCpuBackend *>(m_backend.get()) : nullptr)
+    {
+        const char *env = std::getenv("PS2X_GS_ASYNC");
+        if (!env || std::atoi(env) != 0)
+            cpu->EnableAsync();
+    }
     reset();
 }
 
@@ -1476,6 +1489,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_FINISH:
     {
+        buzz::g_gsFinishCount.fetch_add(1u, std::memory_order_relaxed);
         if (m_backend)
         {
             m_backend->Flush();

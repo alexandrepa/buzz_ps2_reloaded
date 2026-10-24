@@ -4,13 +4,21 @@
 #include "runtime/gs/gs_texture_page_cache.h"
 
 #include <array>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 class GSCpuBackend final : public GSRasterBackend
 {
 public:
     GSCpuBackend();
+    ~GSCpuBackend() override;
+
+    // buzz-native: run the rasterizer on its own thread. Draws, uploads, CLUT loads and texture flushes are
+    // queued in order; every call that reads back GS state (VRAM reads, presentation, transfers) waits for the
+    // queue to drain first.
+    void EnableAsync();
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override;
     void Reset() override;
@@ -34,6 +42,44 @@ public:
     GSTransferSnapshot GetTransferSnapshot() const override;
 
 private:
+    struct QueuedCommand
+    {
+        enum class Kind : uint8_t
+        {
+            Draw,
+            LoadClut,
+            BeginTransfer,
+            Upload,
+            TextureFlush
+        } kind = Kind::Draw;
+        GSPrimitiveBatch batch{};
+        GSTex0Reg tex0{};
+        GSTexClutReg texclut{};
+        GSTransferCommand transfer{};
+        std::vector<uint8_t> data;
+        uint32_t csr = 0x1F80u; // producer's SSE control/status (rounding mode) when queued
+    };
+    void Enqueue(QueuedCommand &&command);
+    void Drain() const;
+    void WorkerLoop();
+    void ProcessCommands(std::vector<QueuedCommand> &work);
+    bool RecordSegmentBegin(const std::vector<QueuedCommand> &work);
+    void RecordSegmentEnd();
+    void SubmitNow(const GSPrimitiveBatch &batch);
+    void LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
+    void BeginTransferNow(const GSTransferCommand &command);
+    void UploadImageNow(const uint8_t *data, uint32_t sizeBytes);
+    void TextureFlushNow();
+
+    bool m_async = false;
+    std::thread m_worker;
+    mutable std::mutex m_queueMutex;
+    mutable std::condition_variable m_queueCv;
+    mutable std::condition_variable m_idleCv;
+    std::vector<QueuedCommand> m_queue;
+    bool m_workerBusy = false;
+    bool m_stopWorker = false;
+
     void ResetUnlocked();
     void LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
     uint32_t ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;

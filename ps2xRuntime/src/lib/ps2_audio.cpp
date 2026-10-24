@@ -1,6 +1,8 @@
 #include "runtime/ps2_audio.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_host_backend.h"
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -261,6 +263,9 @@ void PS2AudioBackend::playDecodedSample(uint32_t sampleKey, DecodedSample &sampl
 #else
     if (!m_audioReady || sample.pcm.empty())
         return;
+    if (std::getenv("PS2X_LEGACY_AUDIO_LOG"))
+        std::fprintf(stderr, "[legacy-audio] play key=%08x samples=%zu rate=%u pitch=%.3f\n", sampleKey,
+                     sample.pcm.size(), sample.sampleRate, pitch);
 
     pruneFinishedSounds();
 

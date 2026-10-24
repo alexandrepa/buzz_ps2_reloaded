@@ -1,5 +1,14 @@
+#include <cstdlib>
+#include <cstdio>
+#include <map>
 #include "Common.h"
 #include "Audio.h"
+
+namespace buzz_spu2
+{
+    bool remote(uint8_t *rdram, PS2Runtime *runtime, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3,
+                uint32_t p4, uint32_t &ret);
+}
 
 namespace ps2_stubs
 {
@@ -92,6 +101,41 @@ namespace ps2_stubs
         const uint32_t arg5 = (arg5Reg != 0u) ? arg5Reg : arg5Stk;
         const uint32_t arg6 = (arg6Reg != 0u) ? arg6Reg : arg6Stk;
 
+        { // buzz-native: PS2X_SD_TRACE=1 logs libsd remote commands (first 12 of each, then every 5000th)
+            static const bool s_trace = std::getenv("PS2X_SD_TRACE") != nullptr;
+            if (s_trace)
+            {
+                static std::map<uint32_t, uint64_t> s_counts;
+                static std::mutex s_traceMutex;
+                std::lock_guard<std::mutex> traceLock(s_traceMutex);
+                const uint64_t n = ++s_counts[cmd];
+                if (cmd == 0x81C0u && n <= 40u)
+                {
+                    const uint32_t batch = cmdArg0, count = cmdArg1;
+                    for (uint32_t i = 0; i < count && i < 32u; ++i)
+                    {
+                        const uint8_t *b = getMemPtr(rdram, batch + i * 8u);
+                        if (!b) break;
+                        uint16_t func, entry; uint32_t value;
+                        std::memcpy(&func, b, 2); std::memcpy(&entry, b + 2, 2); std::memcpy(&value, b + 4, 4);
+                        std::fprintf(stderr, "[sd-batch] #%llu.%u func=%u entry=0x%04x value=0x%x\n",
+                                     static_cast<unsigned long long>(n), i, func, entry, value);
+                    }
+                }
+                if (n <= 12u || n % 5000u == 0u)
+                    std::fprintf(stderr, "[sd] cmd=0x%04x #%llu a0=0x%x a1=0x%x a2=0x%x a3=0x%x a4=0x%x a5=0x%x a6=0x%x\n", cmd,
+                                 static_cast<unsigned long long>(n), getRegU32(ctx, 4), cmdArg0, cmdArg1, arg4, arg5, arg6,
+                                 getRegU32(ctx, 4));
+            }
+        }
+        { // buzz-native: native SPU2 (BuzzSpu2.cpp) answers first
+            uint32_t spuRet = 0u;
+            if (buzz_spu2::remote(rdram, runtime, cmd, cmdArg0, cmdArg1, arg4, arg5, arg6, spuRet))
+            {
+                setReturnU32(ctx, spuRet);
+                return;
+            }
+        }
         std::lock_guard<std::mutex> lock(g_audio_stub_mutex);
         g_audio_stub_state.initialized = true;
         const uint32_t core = cmdArg0 & (kLibSdCoreCount - 1u);

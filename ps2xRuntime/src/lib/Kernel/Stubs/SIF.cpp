@@ -1,4 +1,5 @@
 #include "Common.h"
+namespace buzz_spu2 { void notifyIopWrite(uint32_t address, uint32_t size); }
 #include "SIF.h"
 #include "../Syscalls/RPC.h"
 #include "../../ps2_iop_transport.h"
@@ -715,12 +716,30 @@ namespace ps2_stubs
                                                                     });
                 }
                 const uint32_t sizeBytes = static_cast<uint32_t>(xfer.size);
+                static const bool s_buzzSifLog = std::getenv("PS2X_SIFDMA_LOG") != nullptr;
+                if (s_buzzSifLog)
+                    std::fprintf(stderr, "[SIFDMA] src=%08x dst=%06x size=%x ra=%08x\n", xfer.src, xfer.dest, sizeBytes,
+                                 getRegU32(ctx, 31));
                 std::vector<uint8_t> payload(sizeBytes);
+                if (s_buzzSifLog && readEeRange(rdram, xfer.src, payload.data(), sizeBytes))
+                {
+                    uint32_t nz = 0;
+                    for (uint8_t b : payload) nz += b != 0;
+                    std::fprintf(stderr, "[SIFDMA] nonzero=%u\n", nz);
+                    static int s_dumped = 0;
+                    if (nz > sizeBytes / 2u && xfer.dest >= 0x161480u && xfer.dest < 0x164480u && s_dumped < 8)
+                    {
+                        char name[64];
+                        std::snprintf(name, sizeof(name), "sifdma_%d_%06x.bin", s_dumped++, xfer.dest);
+                        if (FILE *f = std::fopen(name, "wb")) { std::fwrite(payload.data(), 1, sizeBytes, f); std::fclose(f); }
+                    }
+                }
                 if (!readEeRange(rdram, xfer.src, payload.data(), sizeBytes) || !runtime->writeIopMemory(xfer.dest, payload.data(), payload.size()))
                 {
                     ok = false;
                     break;
                 }
+                buzz_spu2::notifyIopWrite(xfer.dest, sizeBytes);
                 if (runtime)
                 {
                     PS2IopTransport::notifyTransfer(runtime, rdram, {

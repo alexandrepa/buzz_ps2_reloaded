@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
 #include <cstring>
@@ -299,6 +301,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
         return;
+    { // buzz-native: PS2X_VIF_DUMP=n saves the n-th VIF1 stream to vif1_stream.bin
+        static const long s_target = std::getenv("PS2X_VIF_DUMP") ? std::atol(std::getenv("PS2X_VIF_DUMP")) : -1;
+        static long s_index = 0;
+        if (s_index++ == s_target || (s_target > 4096 && static_cast<long>(sizeBytes) == s_target))
+            if (FILE *f = std::fopen("vif1_stream.bin", "wb"))
+            {
+                std::fwrite(data, 1, sizeBytes, f);
+                std::fclose(f);
+            }
+    }
 
     uint32_t pos = 0;
 
@@ -339,6 +351,26 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         uint16_t imm = cmd & 0xFFFF;
         uint8_t num = (cmd >> 16) & 0xFF;
         const bool irq = (cmd & 0x80000000u) != 0u;
+
+        { // buzz-native: PS2X_VIF_LOG=N logs the first N VIF1 codes
+            static const long s_limit = std::getenv("PS2X_VIF_LOG") ? std::atol(std::getenv("PS2X_VIF_LOG")) : 0;
+            static long s_count = 0;
+            if (s_count < s_limit && opcode != VIF_NOP)
+            {
+                ++s_count;
+                if (opcode >= 0x60u)
+                {
+                    uint32_t next[4] = {0, 0, 0, 0};
+                    std::memcpy(next, data + pos, std::min<uint32_t>(16u, sizeBytes - pos));
+                    std::fprintf(stderr, "[vif1] UNPACK vn=%u vl=%u num=%u addr=0x%x flg=%u usn=%u m=%u cycle=0x%x pos=%u/%u next=%08x %08x %08x %08x prev=%08x\n",
+                                 (opcode >> 2) & 3u, opcode & 3u, num, imm & 0x3FFu, (imm >> 15) & 1u,
+                                 (imm >> 14) & 1u, (opcode >> 4) & 1u, vif1_regs.cycle, pos, sizeBytes,
+                                 next[0], next[1], next[2], next[3], pos >= 8 ? *reinterpret_cast<const uint32_t *>(data + pos - 8) : 0u);
+                }
+                else
+                    std::fprintf(stderr, "[vif1] op=0x%02x num=%u imm=0x%04x\n", opcode, num, imm);
+            }
+        }
 
         // Track most-recent command for VIFn_CODE emulation.
         vif1_regs.code = cmd;

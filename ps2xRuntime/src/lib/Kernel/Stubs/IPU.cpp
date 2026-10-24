@@ -2,6 +2,11 @@
 #include "IPU.h"
 #include "runtime/ee_scheduler.h"
 
+namespace buzz::ipu
+{
+    void loadDefaultTables();
+}
+
 namespace
 {
     constexpr uint32_t REG_IPU_CTRL = 0x10002010u;
@@ -13,37 +18,13 @@ namespace
 
     void completeIpuInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        (void)rdram;
+        // buzz-native: the tables used to be read from fixed addresses of another game (code in Buzz); the IPU
+        // emulation (BuzzIpu.cpp) loads the default MPEG intra/non-intra matrices instead
         PS2Memory &mem = runtime->memory();
         mem.write32(REG_IPU_CTRL, 0x40000000u);
-        mem.write32(REG_IPU_CMD, 0u);
-
-        __m128i v;
-        v = runtime->Load128(rdram, ctx, IQVAL_BASE + 0x00u);
-        mem.write128(REG_IPU_IN_FIFO, v);
-        v = runtime->Load128(rdram, ctx, IQVAL_BASE + 0x10u);
-        mem.write128(REG_IPU_IN_FIFO, v);
-        v = runtime->Load128(rdram, ctx, IQVAL_BASE + 0x20u);
-        mem.write128(REG_IPU_IN_FIFO, v);
-        v = runtime->Load128(rdram, ctx, IQVAL_BASE + 0x30u);
-        mem.write128(REG_IPU_IN_FIFO, v);
-        v = runtime->Load128(rdram, ctx, IQVAL_BASE + 0x40u);
-        mem.write128(REG_IPU_IN_FIFO, v);
-        mem.write128(REG_IPU_IN_FIFO, v);
-        mem.write128(REG_IPU_IN_FIFO, v);
-        mem.write128(REG_IPU_IN_FIFO, v);
-
-        mem.write32(REG_IPU_CMD, 0x50000000u);
-        mem.write32(REG_IPU_CMD, 0x58000000u);
-
-        v = runtime->Load128(rdram, ctx, VQVAL_BASE + 0x00u);
-        mem.write128(REG_IPU_IN_FIFO, v);
-        v = runtime->Load128(rdram, ctx, VQVAL_BASE + 0x10u);
-        mem.write128(REG_IPU_IN_FIFO, v);
-
-        mem.write32(REG_IPU_CMD, 0x60000000u);
-        mem.write32(REG_IPU_CMD, 0x90000000u);
-        mem.write32(REG_IPU_CTRL, 0x40000000u);
-        mem.write32(REG_IPU_CMD, 0u);
+        buzz::ipu::loadDefaultTables();
+        mem.write32(REG_IPU_CMD, 0x90000000u); // SETTH 0, 0
         setReturnS32(ctx, 0);
     }
 }

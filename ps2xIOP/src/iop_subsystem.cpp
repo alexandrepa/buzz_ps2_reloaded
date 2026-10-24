@@ -23,6 +23,7 @@ namespace ps2x::iop
             coreServices.emplace_back(detail::createMcservService(host));
             coreServices.emplace_back(detail::createDbcmanService(host));
             coreServices.emplace_back(detail::createLibSdService(host));
+            coreServices.emplace_back(detail::createBuzzerService(host));
             refreshServiceModuleKeys();
             rebuildRoutes();
         }
@@ -120,7 +121,16 @@ namespace ps2x::iop
         if (!parsed)
             return {true, -1, -1};
 
-        if (parsed.device != Ps2PathDevice::Rom0)
+        bool preferHle = false;
+        {
+            const std::string key = ps2PathLeafKey(path);
+            for (const auto &service : m_impl->coreServices)
+                if (service->replacesPhysicalModule())
+                    for (std::string_view alias : service->moduleAliases())
+                        if (ps2PathLeafKey(alias) == key)
+                            preferHle = true;
+        }
+        if (parsed.device != Ps2PathDevice::Rom0 && !preferHle)
         {
             ModuleLoadResult physical = m_impl->emulator.loadModule(path, arguments, argumentSize);
             if (physical.moduleId > 0)

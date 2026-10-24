@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "ps2_debug_panel.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -2183,6 +2184,8 @@ void PS2DebugPanel::initialize()
     {
         rlImGuiSetup(true);
         m_initialized = true;
+        // buzz-native: hidden by default (F1 toggles); PS2X_DEBUG_PANEL=1 shows it at start
+        m_visible = std::getenv("PS2X_DEBUG_PANEL") != nullptr;
     }
 #endif
 }
@@ -2198,9 +2201,129 @@ void PS2DebugPanel::shutdown()
 #endif
 }
 
+namespace
+{
+    // buzz-native: PS2X_GS_AUTODUMP="300,600" dumps, at those host frames, the GS history (unpaused 4 frames
+    // before), both display buffers decoded through the GS swizzle (PPM), the presented frame and raw VRAM.
+    void buzzAutoDump(PS2Runtime &runtime)
+    {
+        static std::vector<uint32_t> s_frames;
+        static bool s_parsed = false;
+        static uint32_t s_frame = 0;
+        if (!s_parsed)
+        {
+            s_parsed = true;
+            if (const char *env = std::getenv("PS2X_GS_AUTODUMP"))
+            {
+                std::stringstream ss(env);
+                std::string item;
+                while (std::getline(ss, item, ','))
+                    if (!item.empty())
+                        s_frames.push_back(static_cast<uint32_t>(std::stoul(item)));
+            }
+        }
+        if (s_frames.empty())
+            return;
+        ++s_frame;
+        for (uint32_t f : s_frames)
+        {
+            if (f >= 4u && s_frame == f - 4u)
+            {
+                runtime.gs().clearDebugHistory();
+                runtime.gs().setDebugHistoryPaused(false);
+            }
+            if (s_frame != f)
+                continue;
+            std::filesystem::path dir = std::filesystem::current_path() / "ps2_debug_dumps";
+            std::filesystem::create_directories(dir);
+            char tag[32];
+            std::snprintf(tag, sizeof(tag), "f%05u", f);
+            GSRegisters &regs = runtime.memory().gs();
+            const GSDebugSnapshot gs = runtime.gs().getDebugSnapshot();
+            std::vector<GSDebugHistoryEntry> history = runtime.gs().getDebugHistory();
+            std::string err;
+            writeGsDebugDump(dir / (std::string(tag) + "_gs.txt"), regs, gs, history, false, false,
+                             history.empty() ? 0u : history.back().frameIndex, err);
+            runtime.gs().setDebugHistoryPaused(true);
+            const uint64_t dispfbs[3] = {regs.dispfb1, regs.dispfb2,
+                                         static_cast<uint64_t>(gs.ctx[0].frame.fbp) |
+                                             (static_cast<uint64_t>(gs.ctx[0].frame.fbw) << 9) |
+                                             (static_cast<uint64_t>(gs.ctx[0].frame.psm) << 15)};
+            const char *names[3] = {"_dispfb1", "_dispfb2", "_drawfb"};
+            for (int i = 0; i < 3; ++i)
+            {
+                const uint32_t fbp = static_cast<uint32_t>(dispfbs[i] & 0x1FFu);
+                const uint32_t fbw = static_cast<uint32_t>((dispfbs[i] >> 9) & 0x3Fu);
+                const uint32_t psm = static_cast<uint32_t>((dispfbs[i] >> 15) & 0x1Fu);
+                if (fbw == 0u)
+                    continue;
+                const uint32_t w = fbw * 64u, h = 512u;
+                std::ofstream out(dir / (std::string(tag) + names[i] + ".ppm"), std::ios::binary);
+                out << "P6\n" << w << " " << h << "\n255\n";
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < w; ++x)
+                    {
+                        uint32_t c = runtime.gs().ReadVram(psm, fbp * 32u, fbw, x, y);
+                        if (psm == 0x02u || psm == 0x0Au) // 16-bit: expand 5:5:5
+                            c = ((c & 0x1Fu) << 3) | (((c >> 5) & 0x1Fu) << 11) | (((c >> 10) & 0x1Fu) << 19);
+                        const char px[3] = {static_cast<char>(c & 0xFFu), static_cast<char>((c >> 8) & 0xFFu),
+                                            static_cast<char>((c >> 16) & 0xFFu)};
+                        out.write(px, 3);
+                    }
+            }
+            for (int c = 0; c < 2; ++c) // current texture of each context, palette applied (RGB + alpha as gray)
+            {
+                const GSTex0Reg &t = gs.ctx[c].tex0;
+                const uint32_t tw = 1u << t.tw, th = 1u << t.th;
+                if (t.tbw == 0u || tw > 1024u || th > 1024u)
+                    continue;
+                const bool indexed = t.psm == 0x13u || t.psm == 0x14u || t.psm == 0x1Bu || t.psm == 0x24u || t.psm == 0x2Cu;
+                std::ofstream out(dir / (std::string(tag) + "_tex" + std::to_string(c) + ".ppm"), std::ios::binary);
+                out << "P6\n" << tw * 2u << " " << th << "\n255\n";
+                for (uint32_t y = 0; y < th; ++y)
+                {
+                    std::vector<char> row(tw * 6u);
+                    for (uint32_t x = 0; x < tw; ++x)
+                    {
+                        uint32_t v = runtime.gs().ReadVram(t.psm, t.tbp0, t.tbw, x, y);
+                        if (indexed)
+                        {
+                            uint32_t i = v & 0xFFu;
+                            if (t.psm == 0x13u || t.psm == 0x1Bu) // 8-bit CSM1 swizzle
+                                i = (i & 0xE7u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1);
+                            v = runtime.gs().ReadVram(t.cpsm, t.cbp, 1u, i & 15u, i >> 4);
+                            if (t.cpsm == 0x02u || t.cpsm == 0x0Au)
+                                v = ((v & 0x1Fu) << 3) | (((v >> 5) & 0x1Fu) << 11) | (((v >> 10) & 0x1Fu) << 19) |
+                                    ((v & 0x8000u) ? 0x80000000u : 0u);
+                        }
+                        row[x * 3] = static_cast<char>(v & 0xFFu);
+                        row[x * 3 + 1] = static_cast<char>((v >> 8) & 0xFFu);
+                        row[x * 3 + 2] = static_cast<char>((v >> 16) & 0xFFu);
+                        const char a = static_cast<char>(std::min<uint32_t>(255u, ((v >> 24) & 0xFFu) * 2u));
+                        row[(tw + x) * 3] = row[(tw + x) * 3 + 1] = row[(tw + x) * 3 + 2] = a;
+                    }
+                    out.write(row.data(), static_cast<std::streamsize>(row.size()));
+                }
+            }
+            std::vector<uint8_t> pixels;
+            uint32_t w = 0, h = 0;
+            if (runtime.gs().copyLatchedHostPresentationFrame(pixels, w, h) && w && h)
+            {
+                std::ofstream out(dir / (std::string(tag) + "_present.ppm"), std::ios::binary);
+                out << "P6\n" << w << " " << h << "\n255\n";
+                for (size_t i = 0; i + 3 < pixels.size() + 1 && i / 4 < static_cast<size_t>(w) * h; i += 4)
+                    out.write(reinterpret_cast<const char *>(&pixels[i]), 3);
+            }
+            std::fprintf(stderr, "[autodump] frame %u -> %s (history %zu, err=%s)\n", f, dir.string().c_str(),
+                         history.size(), err.c_str());
+        }
+    }
+}
+
 void PS2DebugPanel::draw(PS2Runtime &runtime)
 {
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+    buzzAutoDump(runtime);
     if (!m_initialized)
     {
         return;

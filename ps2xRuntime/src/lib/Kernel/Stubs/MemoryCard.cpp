@@ -432,7 +432,12 @@ namespace ps2_stubs
 
         FILE *openMcHostFile(const std::filesystem::path &hostPath, uint32_t flags)
         {
-            const uint32_t access = flags & PS2_FIO_O_RDWR;
+            uint32_t access = flags & PS2_FIO_O_RDWR;
+            // buzz-native: Buzz creates its save files with mode SCE_CREAT alone (0x200, no access bits). mcman
+            // accepts that and the game then writes the file; opening it read-only ("rb") failed with -4, which
+            // left an empty save directory and "ÉCHEC DU CHARGEMENT" on the next boot.
+            if (access == 0u && (flags & PS2_FIO_O_CREAT) != 0u)
+                access = PS2_FIO_O_RDWR;
             const bool read = (access == PS2_FIO_O_RDONLY) || (access == PS2_FIO_O_RDWR);
             const bool write = (access == PS2_FIO_O_WRONLY) || (access == PS2_FIO_O_RDWR);
             const bool append = (flags & PS2_FIO_O_APPEND) != 0u;
@@ -878,6 +883,14 @@ namespace ps2_stubs
                 freeBlocks = state.formatted ? kMcFreeClusters : 0;
                 format = state.formatted ? kMcFormatted : kMcUnformatted;
                 result = state.formatted ? kMcResultSucceed : kMcResultNoFormat;
+                // libmc: the first GetInfo after a card is inserted reports it as new (-1 formatted,
+                // -2 unformatted); later calls return 0 ("same card"). Games wait for that event. (buzz-native)
+                static bool s_reportedInsert[2] = {false, false};
+                if (!s_reportedInsert[port])
+                {
+                    s_reportedInsert[port] = true;
+                    result = state.formatted ? -1 : -2;
+                }
             }
 
             setMcCommandResultLocked(kMcCmdGetInfo, result);
@@ -1040,6 +1053,8 @@ namespace ps2_stubs
             }
             setMcCommandResultLocked(kMcCmdOpen, result);
         }
+        RUNTIME_LOG("[MC] Open port=" << port << " '" << path << "' flags=0x" << std::hex << flags << std::dec
+                                      << " -> result=" << result << std::endl);
         setReturnS32(ctx, 0);
     }
 

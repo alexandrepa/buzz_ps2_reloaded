@@ -1,3 +1,5 @@
+#include <pthread.h>
+#include <sched.h>
 #include "ps2_runtime.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
@@ -1064,6 +1066,9 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
         paths.cdRoot = paths.elfDirectory;
         paths.mcRoot = paths.elfDirectory / "mc0";
     }
+    // buzz-native: PS2X_MC_ROOT=dir uses another memory card folder (scripted tests with a fresh card)
+    if (const char *mcRoot = std::getenv("PS2X_MC_ROOT"))
+        paths.mcRoot = normalizeAbsolutePath(std::filesystem::path(mcRoot));
 
     setIoPaths(paths);
 }
@@ -1342,6 +1347,8 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
     }
 }
 
+namespace buzz { extern uint64_t g_checkpointTransfers; }
+
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
@@ -1396,6 +1403,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
     RecompiledFunction targetFn = lookupFunction(targetPc);
     const uint32_t entryPc = ctx->pc;
+    const uint64_t transfersBefore = buzz::g_checkpointTransfers;
     targetFn(rdram, ctx, this);
 
     if (isStopRequested() || ctx->pc == 0u)
@@ -1403,7 +1411,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    if (ctx->pc == entryPc)
+    // A native function that leaves pc at its own entry has returned. But pc is also back at this entry when the
+    // callee handed control to the scheduler to resume exactly there, e.g. a recursive call to the same function
+    // that hit a checkpoint (RenderWare's FUN_0033ab18 -> FUN_0033a488 -> FUN_0033ab18): taking that for a return
+    // made the caller run on with the callee's frame still allocated, which later returned through a corrupted
+    // stack (menu stuck re-running FUN_00347958, or a jump to garbage).
+    if (ctx->pc == entryPc && buzz::g_checkpointTransfers == transfersBefore)
     {
         ctx->pc = fallthroughPc;
     }
@@ -1804,8 +1817,22 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
     coalesceGuestHeapLocked();
 }
 
+namespace buzz
+{
+    // Runtime-owned guest allocations (native stubs' parameter blocks, etc.) pinned to a fixed range: set by game
+    // overrides when the game's own allocator owns the SetupHeap range (Buzz uses 0x80000-0x100000, the EE kernel
+    // area on real hardware, which games never touch).
+    uint32_t g_pinnedHeapBase = 0u, g_pinnedHeapLimit = 0u;
+    uint32_t g_gameHeapEnd = 0u; // last SetupHeap limit (EndOfHeap answer while pinned)
+}
+
 void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
 {
+    if (buzz::g_pinnedHeapLimit != 0u)
+    {
+        guestBase = buzz::g_pinnedHeapBase;
+        guestLimit = buzz::g_pinnedHeapLimit;
+    }
     std::lock_guard<std::mutex> lock(m_guestHeapMutex);
     uint32_t normalizedBase = alignGuestHeapValue(clampGuestHeapBase(guestBase), kGuestHeapDefaultAlignment);
     if (normalizedBase == 0u)
@@ -2367,6 +2394,15 @@ void PS2Runtime::run()
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        // buzz-native: PS2X_PIN_GAME=1 keeps a whole physical core (CPU 0, its sibling 1 left idle) for the EE thread;
+        // the GS threads stay off it (see gs_cpu_backend.cpp)
+        if (const char *pin = std::getenv("PS2X_PIN_GAME"); pin && std::atoi(pin) != 0)
+        {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(0, &set);
+            pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        }
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
@@ -2470,3 +2506,276 @@ void PS2Runtime::run()
 
     RUNTIME_LOG("[run] exiting loop");
 }
+
+// buzz-native: call counter for guest functions bound to runtime stubs (wrappers patched by tools/sync_output.py).
+// PS2X_STUB_TRACE=1 prints the first 30 calls of each stub in order, then a summary of the busiest stubs every 10 s.
+#include <atomic>
+#include <chrono>
+#include <map>
+void buzzTraceStub(const char *name, uint32_t address, uint32_t ra);
+// Called by every generated wrapper of a guest function bound to a runtime stub (tools/sync_output.py). A native
+// stub returns instantly, but on a real EE a syscall / library call costs hundreds of cycles; without charging
+// them, guest loops that yield or poll semaphores burn host time while PS2 time (and VBlank) barely advances.
+// PS2X_STUB_CYCLES overrides the cost (default 400).
+void buzzStubHook(PS2Runtime *runtime, const char *name, uint32_t address, uint32_t ra)
+{
+    static const uint32_t cycles = []
+    {
+        const char *env = std::getenv("PS2X_STUB_CYCLES");
+        return env ? static_cast<uint32_t>(std::atol(env)) : 400u;
+    }();
+    if (cycles != 0u && runtime)
+        runtime->eeScheduler().accountCycles(cycles);
+    buzzTraceStub(name, address, ra);
+}
+
+void buzzTraceStub(const char *name, uint32_t address, uint32_t ra)
+{
+    static const bool enabled = std::getenv("PS2X_STUB_TRACE") != nullptr;
+    if (!enabled)
+        return;
+    static std::mutex mutex;
+    static std::map<std::string, uint64_t> counts, lastCounts;
+    static std::map<std::pair<std::string, uint32_t>, uint64_t> callers;
+    static auto start = std::chrono::steady_clock::now();
+    static auto lastSummary = start;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto now = std::chrono::steady_clock::now();
+    const double t = std::chrono::duration<double>(now - start).count();
+    const uint64_t n = ++counts[name];
+    ++callers[{name, ra}];
+    if (n <= 30u)
+        std::fprintf(stderr, "[stub %8.3f] %s@0x%x #%llu ra=0x%x\n", t, name, address, static_cast<unsigned long long>(n), ra);
+    if (now - lastSummary > std::chrono::seconds(10))
+    {
+        lastSummary = now;
+        std::fprintf(stderr, "[stub-summary %.0fs]", t);
+        for (const auto &[stub, count] : counts)
+            if (count != lastCounts[stub])
+                std::fprintf(stderr, " %s+%llu", stub.c_str(), static_cast<unsigned long long>(count - lastCounts[stub]));
+        std::fprintf(stderr, "\n[stub-callers %.0fs]", t);
+        std::vector<std::pair<uint64_t, std::pair<std::string, uint32_t>>> top;
+        for (const auto &[key, count] : callers)
+            top.push_back({count, key});
+        std::sort(top.rbegin(), top.rend());
+        for (size_t i = 0; i < top.size() && i < 8; ++i)
+            std::fprintf(stderr, " %s<-0x%x:%llu", top[i].second.first.c_str(), top[i].second.second,
+                         static_cast<unsigned long long>(top[i].first));
+        std::fprintf(stderr, "\n");
+        callers.clear();
+        lastCounts = counts;
+    }
+}
+
+// buzz-native: PS2X_PROFILE=seconds -> SIGPROF sampling profiler (1 ms of CPU time). After that many seconds the
+// interrupted host PCs are written to ps2_profile.txt as "offset count" (offset from the executable's load base);
+// resolve them with: addr2line -f -C -e ps2EntryRunner <offsets>.
+#include <atomic>
+#include <csignal>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <filesystem>
+#include <time.h>
+#include <fstream>
+#include <sys/time.h>
+#include <thread>
+#include <ucontext.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <unordered_map>
+namespace
+{
+    constexpr size_t kProfileSamples = 1u << 20;
+    uintptr_t g_profilePcs[kProfileSamples];
+    uintptr_t g_profileCallers[kProfileSamples][3];
+    int g_profileTids[kProfileSamples];
+    std::atomic<size_t> g_profileCount{0};
+    // PS2X_PROFILE_STACKS=1: full backtraces (8 frames) for the first kProfileStackSamples samples
+    constexpr size_t kProfileStackSamples = 1u << 17;
+    void *g_profileStacks[kProfileStackSamples][8];
+    int g_profileStackDepth[kProfileStackSamples];
+    bool g_profileWantStacks = false;
+
+    void buzzProfileHandler(int, siginfo_t *, void *context)
+    {
+        const size_t i = g_profileCount.fetch_add(1, std::memory_order_relaxed);
+        if (i < kProfileSamples)
+        {
+            const auto &regs = static_cast<ucontext_t *>(context)->uc_mcontext.gregs;
+            g_profilePcs[i] = static_cast<uintptr_t>(regs[REG_RIP]);
+            g_profileTids[i] = static_cast<int>(syscall(SYS_gettid));
+            // stack words near RSP: for leaf library functions one of them is the return address into the runtime
+            const uintptr_t *sp = reinterpret_cast<const uintptr_t *>(regs[REG_RSP]);
+            for (int k = 0; k < 3; ++k)
+                g_profileCallers[i][k] = sp[k];
+            if (g_profileWantStacks && i < kProfileStackSamples)
+                g_profileStackDepth[i] = backtrace(g_profileStacks[i], 8);
+        }
+    }
+
+    struct BuzzProfiler
+    {
+        BuzzProfiler()
+        {
+            const char *env = std::getenv("PS2X_PROFILE");
+            if (!env)
+                return;
+            const int seconds = std::max(1, std::atoi(env));
+            if (std::getenv("PS2X_PROFILE_STACKS"))
+            {
+                void *warm[2];
+                backtrace(warm, 2); // loads libgcc's unwinder outside the signal handler
+                g_profileWantStacks = true;
+            }
+            struct sigaction action{};
+            action.sa_sigaction = &buzzProfileHandler;
+            action.sa_flags = SA_SIGINFO | SA_RESTART;
+            sigaction(SIGPROF, &action, nullptr);
+            // PS2X_PROFILE_DELAY=seconds: start sampling later (e.g. once the 3D menu is reached)
+            const char *delayEnv = std::getenv("PS2X_PROFILE_DELAY");
+            const int delay = delayEnv ? std::max(0, std::atoi(delayEnv)) : 0;
+            std::thread([seconds, delay]
+                        {
+                std::this_thread::sleep_for(std::chrono::seconds(delay));
+                // PS2X_PROFILE_WALL=1: wall-clock samples of GameThread only (blocked time included)
+                timer_t wallTimer{};
+                bool wall = false;
+                if (std::getenv("PS2X_PROFILE_WALL"))
+                {
+                    pid_t target = 0;
+                    // PS2X_PROFILE_WALL=<thread name> samples that thread instead (e.g. GsWorker)
+                    const std::string wanted = std::string(std::getenv("PS2X_PROFILE_WALL")) == "1"
+                                                   ? std::string("GameThread")
+                                                   : std::string(std::getenv("PS2X_PROFILE_WALL"));
+                    for (const auto &entry : std::filesystem::directory_iterator("/proc/self/task"))
+                    {
+                        std::ifstream comm(entry.path() / "comm");
+                        std::string name;
+                        std::getline(comm, name);
+                        if (name == wanted && target == 0)
+                            target = static_cast<pid_t>(std::stoi(entry.path().filename().string()));
+                    }
+                    sigevent sev{};
+                    sev.sigev_notify = SIGEV_THREAD_ID;
+                    sev.sigev_signo = SIGPROF;
+                    sev._sigev_un._tid = target;
+                    if (target != 0 && timer_create(CLOCK_MONOTONIC, &sev, &wallTimer) == 0)
+                    {
+                        itimerspec spec{};
+                        spec.it_interval.tv_nsec = 1000000;
+                        spec.it_value.tv_nsec = 1000000;
+                        timer_settime(wallTimer, 0, &spec, nullptr);
+                        wall = true;
+                        std::fprintf(stderr, "[profile] wall-clock sampling of GameThread tid %d\n", target);
+                    }
+                }
+                if (!wall)
+                {
+                    itimerval timer{};
+                    timer.it_interval.tv_usec = 1000;
+                    timer.it_value.tv_usec = 1000;
+                    setitimer(ITIMER_PROF, &timer, nullptr);
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(seconds));
+                if (wall)
+                    timer_delete(wallTimer);
+                itimerval off{};
+                setitimer(ITIMER_PROF, &off, nullptr);
+                Dl_info info{};
+                dladdr(reinterpret_cast<void *>(&buzzProfileHandler), &info);
+                const uintptr_t base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+                std::unordered_map<uintptr_t, size_t> counts;
+                const size_t n = std::min(g_profileCount.load(), kProfileSamples);
+                std::unordered_map<int, size_t> perThread;
+                for (size_t i = 0; i < n; ++i)
+                {
+                    ++counts[g_profilePcs[i] - base];
+                    ++perThread[g_profileTids[i]];
+                }
+                std::ofstream out("ps2_profile.txt");
+                for (const auto &[tid, count] : perThread)
+                {
+                    char name[64] = "?";
+                    std::ifstream comm("/proc/self/task/" + std::to_string(tid) + "/comm");
+                    comm.getline(name, sizeof(name));
+                    out << "thread " << tid << " " << name << " " << count << "\n";
+                }
+                std::unordered_map<std::string, size_t> libs;
+                for (const auto &[pc, count] : counts)
+                {
+                    Dl_info pcInfo{};
+                    const bool inExe = dladdr(reinterpret_cast<void *>(pc + base), &pcInfo) && pcInfo.dli_fbase == info.dli_fbase;
+                    if (inExe || !pcInfo.dli_fname)
+                        out << std::hex << pc << " " << std::dec << count << "\n";
+                    else
+                        libs[std::string(pcInfo.dli_fname) + ":" + (pcInfo.dli_sname ? pcInfo.dli_sname : "?")] += count;
+                }
+                for (const auto &[name, count] : libs)
+                    out << "lib " << count << " " << name << "\n";
+                // callers (return addresses into the executable) of samples taken outside it
+                std::unordered_map<uintptr_t, size_t> callers;
+                const uintptr_t exeEnd = base + 0x8000000u;
+                for (size_t i = 0; i < n; ++i)
+                {
+                    if (g_profilePcs[i] >= base && g_profilePcs[i] < exeEnd)
+                        continue;
+                    for (int k = 0; k < 3; ++k)
+                        if (g_profileCallers[i][k] >= base + 0x17000u && g_profileCallers[i][k] < exeEnd)
+                        {
+                            ++callers[g_profileCallers[i][k] - base];
+                            break;
+                        }
+                }
+                for (const auto &[pc, count] : callers)
+                    out << "caller " << std::hex << pc << " " << std::dec << count << "\n";
+                if (g_profileWantStacks)
+                {
+                    std::ofstream stacks("ps2_profile_stacks.txt");
+                    for (size_t i = 0; i < std::min(n, kProfileStackSamples); ++i)
+                    {
+                        stacks << std::dec << g_profileTids[i] << ' ' << std::hex;
+                        for (int k = 0; k < g_profileStackDepth[i]; ++k)
+                            stacks << (reinterpret_cast<uintptr_t>(g_profileStacks[i][k]) - base) << ' ';
+                        stacks << '\n';
+                    }
+                }
+                std::fprintf(stderr, "[profile] %zu samples written to ps2_profile.txt\n", n); })
+                .detach();
+        }
+    } g_buzzProfiler;
+}
+
+// buzz-native: Buzz! (SCES-553.86) game-specific overrides.
+#include "game_overrides.h"
+namespace
+{
+    // Video player ring (0x525d08 + 0x48): FUN_002d1f48(ring, n) is called by the demux stream callback after it
+    // copied n bytes of video stream into the ring. On a PS2 the bytes are later DMA'd to the IPU by the
+    // sceMpegCbNodata callback, which frees the ring. The native sceMpeg decoder consumes the demuxed data
+    // directly and never calls that callback, so the ring filled up and the player hung at the end of the
+    // longer videos (waiting for 4 free bytes to append the end code). Count the bytes but keep the ring empty.
+    void buzzVideoRingAdvance(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const uint32_t ring = getRegU32(ctx, 4) & 0x1FFFFFFu;
+        const int64_t bytes = static_cast<int32_t>(getRegU32(ctx, 5));
+        int64_t total = 0;
+        std::memcpy(&total, rdram + ring + 0x48, sizeof(total));
+        total += bytes;
+        std::memcpy(rdram + ring + 0x48, &total, sizeof(total));
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    void applyBuzzOverrides(PS2Runtime &runtime)
+    {
+        runtime.replaceFunction(0x002D1F48u, &buzzVideoRingAdvance);
+        // Buzz's own memory manager starts right after .bss, where the runtime put its guest heap: native MPEG
+        // callback blocks overwrote the game's singletons (hang after the intro). Keep runtime allocations in
+        // the unused EE-kernel range instead.
+        buzz::g_pinnedHeapBase = 0x00080000u;
+        buzz::g_pinnedHeapLimit = 0x00100000u;
+        runtime.configureGuestHeap(0x00080000u, 0x00100000u);
+        std::fprintf(stderr, "[buzz] game overrides applied (video ring)\n");
+    }
+}
+PS2_REGISTER_GAME_OVERRIDE("Buzz! Le Plus Malin des Francais", "SCES_553.86", 0x100008u, 0u, &applyBuzzOverrides)

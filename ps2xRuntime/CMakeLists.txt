@@ -608,3 +608,12 @@ endif()
 install(DIRECTORY include/
     DESTINATION include
 )
+
+# buzz-native: the runtime (GS rasterizer, scheduler, VU1) is the hot path; optimise it fully even when the generated
+# game code is built at -O1 for fast incremental builds. PS2X_RUNTIME_OPT_FLAGS overrides.
+set(PS2X_RUNTIME_OPT_FLAGS "-O3" CACHE STRING "Optimisation flags for the runtime libraries")
+separate_arguments(_ps2x_runtime_opt UNIX_COMMAND "${PS2X_RUNTIME_OPT_FLAGS}")
+target_compile_options(ps2_runtime PRIVATE ${_ps2x_runtime_opt})
+if(TARGET ps2_iop)
+    target_compile_options(ps2_iop PRIVATE ${_ps2x_runtime_opt})
+endif()

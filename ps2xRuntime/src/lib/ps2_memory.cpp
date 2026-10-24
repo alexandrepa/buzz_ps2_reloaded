@@ -1,3 +1,6 @@
+#include <execinfo.h>
+#include <cstdlib>
+#include <cstdio>
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
@@ -9,6 +12,16 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+
+namespace buzz::ipu
+{
+    void writeCommand(uint32_t value);
+    void writeControl(uint32_t value);
+    uint32_t readRegister(uint32_t address);
+    void pushInput(const uint8_t *data, size_t bytes);
+    size_t popOutput(uint8_t *dst, size_t bytes);
+}
+
 
 namespace
 {
@@ -819,6 +832,9 @@ uint64_t PS2Memory::read64(uint32_t address)
         return loadScalar<uint64_t>(vuMem, vuOffset, vuLimit, "read64 vu", address);
     }
 
+    if (physAddr >= 0x10002000u && physAddr <= 0x10002030u) // IPU registers (buzz-native)
+        return static_cast<uint64_t>(buzz::ipu::readRegister(physAddr)) |
+               (static_cast<uint64_t>(buzz::ipu::readRegister(physAddr + 4u)) << 32);
     // 64-bit IO read: compose from the two adjacent 32-bit IO register slots
     // to avoid any side-effects from read32 handlers.
     if (isIoRegister(address))
@@ -1077,6 +1093,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
         processVIF0Data(fifoData, sizeof(fifoData));
         return;
     }
+    if (!scratch && physAddr == 0x10007010u) // IPU input FIFO (buzz-native)
+    {
+        alignas(16) uint8_t fifoData[16];
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
+        buzz::ipu::pushInput(fifoData, sizeof(fifoData));
+        return;
+    }
     if (!scratch && physAddr == 0x10005000u) // VIF1_FIFO
     {
         alignas(16) uint8_t fifoData[16];
@@ -1122,8 +1145,45 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     }
 }
 
+// buzz-native debug: PS2X_WATCH=0xADDR:0xVALUE reports where the 32-bit RAM word at ADDR first becomes VALUE
+// (checked at every EE dispatch and after every I/O register write, which is where DMA transfers run)
+void buzzWatchCheck(const uint8_t *rdram, const char *where, uint32_t info)
+{
+    static uint32_t s_addr = 0, s_value = 0;
+    static bool s_parsed = false, s_done = false;
+    if (!s_parsed)
+    {
+        s_parsed = true;
+        if (const char *env = std::getenv("PS2X_WATCH"))
+        {
+            char *colon = nullptr;
+            s_addr = static_cast<uint32_t>(std::strtoul(env, &colon, 0));
+            s_value = colon && *colon == ':' ? static_cast<uint32_t>(std::strtoul(colon + 1, nullptr, 0)) : 0u;
+        }
+    }
+    if (s_addr == 0u || s_done || !rdram)
+        return;
+    uint32_t word = 0;
+    std::memcpy(&word, rdram + (s_addr & 0x1FFFFFCu), 4);
+    if (word == s_value)
+    {
+        s_done = true;
+        std::fprintf(stderr, "[watch] 0x%x became 0x%x at %s (0x%x)\n", s_addr, s_value, where, info);
+        void *frames[32];
+        const int count = backtrace(frames, 32);
+        backtrace_symbols_fd(frames, count, 2);
+    }
+}
+
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    buzzWatchCheck(m_rdram, "before io write", address);
+    struct WatchAfter
+    {
+        const uint8_t *rdram;
+        uint32_t address;
+        ~WatchAfter() { buzzWatchCheck(rdram, "after io write", address); }
+    } watchAfter{m_rdram, address};
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -1181,6 +1241,18 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (address >= 0x10002000 && address <= 0x10002030)
     {
+        // buzz-native debug: PS2X_IPU_LOG=1 logs IPU register writes (first 400)
+        static const bool s_ipuLog = std::getenv("PS2X_IPU_LOG") != nullptr;
+        static int s_ipuLogged = 0;
+        if (s_ipuLog && s_ipuLogged < 100000)
+        {
+            ++s_ipuLogged;
+            std::fprintf(stderr, "[ipu] write 0x%08x = 0x%08x\n", address, value);
+        }
+        if (address == 0x10002000u)
+            buzz::ipu::writeCommand(value);
+        else if (address == 0x10002010u)
+            buzz::ipu::writeControl(value);
         if (address == 0x10002010)
         {
             m_ioRegisters[address] = value & ~(1u << 31);
@@ -1305,9 +1377,72 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             const uint32_t madr = m_ioRegisters[channelBase + 0x10];
             const uint32_t qwc = m_ioRegisters[channelBase + 0x20];
             m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
+            if (channelBase == 0x1000B000u || channelBase == 0x1000B400u)
+            {
+                static const bool s_ipuLog = std::getenv("PS2X_IPU_LOG") != nullptr;
+                static int s_logged = 0;
+                if (s_ipuLog && s_logged++ < 100000)
+                    std::fprintf(stderr, "[ipu-dma] %s chcr=0x%08x madr=0x%08x qwc=0x%x tadr=0x%08x\n",
+                                 channelBase == 0x1000B000u ? "fromIPU" : "toIPU", value, madr, qwc,
+                                 m_ioRegisters[channelBase + 0x30]);
+                static int s_dumped = 0;
+                if (s_ipuLog && channelBase == 0x1000B400u && s_dumped < 8 && (value & 0xCu) == 0u && m_rdram)
+                {
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "ipu_in_%d.bin", s_dumped++);
+                    if (FILE *f = std::fopen(name, "wb"))
+                    {
+                        std::fwrite(m_rdram + (madr & 0x1FFFFF0u), 1, qwc * 16u, f);
+                        std::fclose(f);
+                    }
+                }
+            }
 
             if (tryProcessScratchpadDma(channelBase, value))
             {
+                return true;
+            }
+
+            // buzz-native: IPU DMA (channel 3 fromIPU, channel 4 toIPU), normal mode, completed at once
+            if (channelBase == 0x1000B000u || channelBase == 0x1000B400u)
+            {
+                const bool toIpu = channelBase == 0x1000B400u;
+                const uint32_t mode = (value >> 2) & 3u;
+                const uint32_t bytes = (qwc & 0xFFFFu) * 16u;
+                const bool fromSpr = (madr & 0x80000000u) != 0u;
+                uint8_t *base = fromSpr ? m_scratchpad : m_rdram;
+                const uint32_t limit = fromSpr ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+                const uint32_t offset = fromSpr ? (madr & (PS2_SCRATCHPAD_SIZE - 1u)) : (madr & (PS2_RAM_SIZE - 1u));
+                if (mode != 0u)
+                {
+                    static bool s_warned = false;
+                    if (!s_warned)
+                    {
+                        s_warned = true;
+                        std::fprintf(stderr, "[ipu] DMA mode %u on %s not supported\n", mode, toIpu ? "toIPU" : "fromIPU");
+                    }
+                }
+                else if (base && offset + bytes <= limit)
+                {
+                    if (toIpu)
+                        buzz::ipu::pushInput(base + offset, bytes);
+                    else
+                    {
+                        const size_t copied = buzz::ipu::popOutput(base + offset, bytes);
+                        if (copied < bytes)
+                            std::memset(base + offset + copied, 0, bytes - copied);
+                    }
+                }
+                m_ioRegisters[channelBase + 0x10] = madr + bytes;
+                m_ioRegisters[channelBase + 0x20] = 0u;
+                m_ioRegisters[channelBase + 0x00] = value & ~0x100u;
+                uint32_t dstat = m_ioRegisters.count(0x1000E010u) ? m_ioRegisters[0x1000E010u] : 0u;
+                const uint32_t channel = toIpu ? 4u : 3u;
+                dstat |= 1u << channel;
+                if (((dstat & 0x3FFu) & ((dstat >> 16) & 0x3FFu)) != 0u)
+                    dstat |= 1u << 31;
+                m_ioRegisters[0x1000E010u] = dstat;
+                queueCompletedDmacCause(channel);
                 return true;
             }
 
@@ -1441,6 +1576,21 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         uint32_t addr = static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFF);
                         lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
                         ++tagsProcessed;
+                        { // buzz-native: PS2X_DMA_TAG_LOG=n logs the first n VIF1 chain tags
+                            static const long s_limit = std::getenv("PS2X_DMA_TAG_LOG") ? std::atol(std::getenv("PS2X_DMA_TAG_LOG")) : 0;
+                            static long s_count = 0;
+                            if (channelBase == 0x10009000u && s_count < s_limit)
+                            {
+                                ++s_count;
+                                uint32_t w[8];
+                                std::memcpy(w, tp, 16);
+                                std::memcpy(w + 4, tp + 16, 16);
+                                std::fprintf(stderr, "[dmatag] at=0x%x id=%u qwc=%u addr=0x%x tte=%d | %08x %08x %08x %08x | next %08x %08x %08x %08x\n",
+                                             currentTagAddr, (unsigned)((tag >> 28) & 7), (unsigned)(tag & 0xFFFF),
+                                             (unsigned)((tag >> 32) & 0x7FFFFFFF), (chcr & 0x40u) ? 1 : 0,
+                                             w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                            }
+                        }
 
                         uint32_t dataAddr = 0;
                         bool hasPayload = (tagQwc > 0);
@@ -2317,6 +2467,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         return 0u;
     }
 
+    if (address >= 0x10002000 && address <= 0x10002034)
+        return buzz::ipu::readRegister(address);
     if (address >= 0x10002000 && address <= 0x10002030)
     {
         uint32_t val = 0;

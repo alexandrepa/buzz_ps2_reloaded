@@ -1,3 +1,6 @@
+#include <string>
+#include <cstdlib>
+#include <cstdio>
 #include "iop_emulator.h"
 #include "imports/iop_cdvd.h"
 #include "core/iop_cpu.h"
@@ -244,6 +247,19 @@ namespace ps2x::iop::detail
             {
                 cpu.gpr[2] = value;
             };
+
+            // buzz-native: PS2X_IOP_TRACE=1 logs IRX library calls (first 20 per import, then every 1000th).
+            static const bool s_trace = std::getenv("PS2X_IOP_TRACE") != nullptr;
+            if (s_trace)
+            {
+                static std::map<std::string, uint64_t> s_counts;
+                const uint64_t n = ++s_counts[std::string(call.library) + ":" + std::to_string(call.ordinal)];
+                if (n <= 20u || n % 1000u == 0u)
+                    std::fprintf(stderr, "[iop-import] %s:%u #%llu pc=0x%x ra=0x%x a0=0x%x a1=0x%x a2=0x%x a3=0x%x\n",
+                                 std::string(call.library).c_str(), static_cast<unsigned>(call.ordinal),
+                                 static_cast<unsigned long long>(n), cpu.pc, cpu.gpr[31], cpu.gpr[4], cpu.gpr[5],
+                                 cpu.gpr[6], cpu.gpr[7]);
+            }
 
             if (iequals(call.library, "sysmem") && sysmem.dispatchImport(call.ordinal, cpu))
                 return ImportDisposition::Handled;
@@ -741,7 +757,20 @@ namespace ps2x::iop::detail
 
     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
     {
+        // buzz-native: run the IOP in batches (PS2X_IOP_BATCH IOP cycles, default 256 = ~7 us) instead of every
+        // EE checkpoint (~4 IOP cycles): per-call scheduling overhead dominated the host CPU profile.
+        static const uint64_t s_batch = []
+        {
+            const char *env = std::getenv("PS2X_IOP_BATCH");
+            const long value = env ? std::atol(env) : 256;
+            return static_cast<uint64_t>(value > 0 ? value : 1);
+        }();
         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
+        if (total < s_batch * 8u)
+        {
+            m_impl->eeCycleCarry = total;
+            return;
+        }
         const uint64_t iopCycles = total / 8u;
         m_impl->eeCycleCarry = total % 8u;
         if (iopCycles)

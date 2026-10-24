@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "runtime/ee_scheduler.h"
 
 #include "ps2_log.h"
@@ -8,6 +10,35 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+
+
+namespace
+{
+    // buzz-native debug (PS2X_RWQ_TRACE=tick): RenderWare DMA queue state around its VBlank/DMAC handlers
+    int g_rwTraceCount = 0;
+    int g_rwTracking = 0;
+    void rwTrace(const uint8_t *ram, uint64_t tick, const char *what, uint32_t a0)
+    {
+        static const uint64_t s_from = []
+        {
+            const char *env = std::getenv("PS2X_RWQ_TRACE");
+            return env ? static_cast<uint64_t>(std::atoll(env)) : UINT64_MAX;
+        }();
+        if (tick < s_from || g_rwTraceCount > 60)
+            return;
+        ++g_rwTraceCount;
+        const uint32_t gpv = 0x517bf0u;
+        uint32_t cur = 0, end = 0;
+        std::memcpy(&cur, ram + gpv - 0x7180u, 4);
+        std::memcpy(&end, ram + gpv - 0x717cu, 4);
+        std::fprintf(stderr, "[rwq] tick=%llu %s a0=%u paused=%u vbl=%u inflight=%u cur=0x%x end=0x%x\n",
+                     static_cast<unsigned long long>(tick), what, a0, ram[gpv - 0x71e9u], ram[gpv - 0x7177u],
+                     ram[gpv - 0x7188u], cur, end);
+    }
+}
+
+void buzzWatchCheck(const uint8_t *rdram, const char *where, uint32_t info);
+namespace buzz { uint64_t g_checkpointTransfers = 0; uint64_t g_idleSkippedCycles = 0; uint64_t g_vblHandlerStarts = 0, g_vblHandlerA0Bad = 0; extern std::atomic<uint64_t> g_gsFinishCount; extern std::atomic<uint64_t> g_gsDrainNs; extern std::atomic<uint64_t> g_vu1Pairs; extern std::atomic<uint64_t> g_vu1Ns; extern std::atomic<uint64_t> g_vu1Cycles, g_vu1Runs; extern std::atomic<uint64_t> g_gsBusyNs; std::atomic<uint64_t> g_eeWaitNs{0}; }
 
 namespace
 {
@@ -31,8 +62,28 @@ namespace
     constexpr uint32_t WEF_OR = 0x01u;
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
-    constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
-    constexpr auto kVBlankDuration = std::chrono::microseconds(500);
+    // buzz-native: PS2X_SPEED=N runs guest time N times faster than the wall clock (host pacing of VBlank and
+    // timers divided by N); the guest still has to execute the corresponding EE cycles.
+    double hostSpeed()
+    {
+        static const double speed = []
+        {
+            const char *env = std::getenv("PS2X_SPEED");
+            const double value = env ? std::atof(env) : 1.0;
+            return value > 0.0 ? value : 1.0;
+        }();
+        return speed;
+    }
+    template <typename Duration>
+    std::chrono::nanoseconds scaledHost(Duration duration)
+    {
+        return std::chrono::nanoseconds(static_cast<int64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count() / hostSpeed()));
+    }
+    constexpr auto kVBlankPeriodReal = std::chrono::microseconds(16667);
+    constexpr auto kVBlankDurationReal = std::chrono::microseconds(500);
+#define kVBlankPeriod scaledHost(kVBlankPeriodReal)
+#define kVBlankDuration scaledHost(kVBlankDurationReal)
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
 
@@ -185,6 +236,8 @@ void EeScheduler::run()
                 GuestThread *owner = &acquireInvocationThread();
                 GuestInvocation invocation = std::move(m_pendingInvocations.front());
                 m_pendingInvocations.pop_front();
+                if (invocation.context.pc == 0x33a218u)
+                    ++buzz::g_vblHandlerStarts;
                 owner->status = EeThreadStatus::Running;
                 m_currentThreadId = owner->id;
                 renewTimeSlice();
@@ -234,6 +287,11 @@ void EeScheduler::run()
             {
                 GuestInvocation completed = std::move(running->invocations.back());
                 running->invocations.pop_back();
+                if (g_rwTracking != 0 && completed.kind == GuestInvocationKind::Interrupt)
+                {
+                    rwTrace(m_rdram, m_vsyncTick, g_rwTracking == 1 ? "vbl-end" : "dmac-end", 0u);
+                    g_rwTracking = 0;
+                }
                 if (completed.onComplete)
                 {
                     try
@@ -254,10 +312,26 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        // buzz-native: like the CPU, take interrupts only while the running context has them enabled (EIE).
+        // RenderWare edits its DMA queue between DI and EI; a DMAC/VBlank handler injected inside that window
+        // corrupted the queue's in-flight count and the render loop then waited forever (menu freeze).
+        if (!m_pendingInvocations.empty() && running->invocations.empty() &&
+            (context.cop0_status & 0x10000u) != 0u)
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
+            if (invocation.context.pc == 0x33a218u || invocation.context.pc == 0x339ca8u)
+            {
+                rwTrace(m_rdram, m_vsyncTick, invocation.context.pc == 0x33a218u ? "vbl-start" : "dmac-start",
+                        getRegU32(&invocation.context, 4));
+                g_rwTracking = invocation.context.pc == 0x33a218u ? 1 : 2;
+            }
+            if (invocation.context.pc == 0x33a218u)
+            {
+                ++buzz::g_vblHandlerStarts;
+                if (getRegU32(&invocation.context, 4) != 2u)
+                    ++buzz::g_vblHandlerA0Bad;
+            }
             if (getRegU32(&invocation.context, 29) == 0u)
             {
                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
@@ -266,8 +340,127 @@ void EeScheduler::run()
             continue;
         }
 
+        // buzz-native: RenderWare's DMA flush loop (FUN_0033a900, 0x33a9d8-0x33aa10) only polls the queue cursor and
+        // the in-flight count, which change in interrupt handlers. While it would keep spinning, jump the EE clock
+        // to the next event (or the end of the time slice) instead of emulating every turn. PS2X_IDLE_SKIP=0 disables.
+        if (context.pc == 0x33a9d8u && running->invocations.empty() && m_pendingInvocations.empty() &&
+            !m_checkpointPending.load(std::memory_order_acquire))
+        {
+            static const bool s_idleSkip = !(std::getenv("PS2X_IDLE_SKIP") && std::atoi(std::getenv("PS2X_IDLE_SKIP")) == 0);
+            const uint32_t gp = getRegU32(&context, 28);
+            const auto word = [this](uint32_t address)
+            {
+                uint32_t value = 0;
+                std::memcpy(&value, m_rdram + (address & 0x1FFFFFCu), sizeof(value));
+                return value;
+            };
+            const bool isRwFlushLoop = word(0x33a9d8u) == 0x8f838e80u && word(0x33aa10u) == 0x1600fff1u;
+            if (s_idleSkip && isRwFlushLoop && word(gp - 0x78C8u) == 0u &&
+                (word(gp - 0x7180u) != word(gp - 0x717Cu) || (word(gp - 0x7188u) & 0xFFu) != 0u))
+            {
+                uint64_t target = m_sliceEndCycle;
+                const uint64_t nextEvent = m_nextDeadlineCycle.load(std::memory_order_acquire);
+                if (nextEvent != 0u)
+                    target = std::min(target, nextEvent);
+                const uint64_t timerCycles = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
+                if (timerCycles != std::numeric_limits<uint64_t>::max())
+                    target = std::min(target, m_eeCycle + std::max<uint64_t>(timerCycles, 1u));
+                if (target > m_eeCycle)
+                {
+                    uint64_t remaining = target - m_eeCycle;
+                    buzz::g_idleSkippedCycles += remaining;
+                    while (remaining > 0u)
+                    {
+                        const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(remaining, 1u << 30));
+                        accountCycles(step);
+                        remaining -= step;
+                    }
+                }
+                // then what the dispatch loop does after a guest function: events, then time-slice preemption
+                (void)checkpointDue(1u);
+                processPendingEvents();
+                if (m_rescheduleRequested && m_currentThreadId != 0)
+                {
+                    GuestThread *preempted = currentThread();
+                    enqueueReady(*preempted, !m_timeSliceExpired);
+                    m_currentThreadId = 0;
+                    m_rescheduleRequested = false;
+                    m_timeSliceExpired = false;
+                }
+                continue;
+            }
+        }
+
+        buzzWatchCheck(m_rdram, "dispatch", context.pc);
+
+        // buzz-native debug: PS2X_PC_TRACE=tick logs the next 3000 dispatches (thread, depth, pc, ra) from that VBlank on
+        {
+            static const uint64_t s_pcTraceFrom = std::getenv("PS2X_PC_TRACE") ? std::strtoull(std::getenv("PS2X_PC_TRACE"), nullptr, 10) : 0u;
+            static int s_pcTraced = 0;
+            if (s_pcTraceFrom != 0u && m_vsyncTick >= s_pcTraceFrom && s_pcTraced < 3000)
+            {
+                ++s_pcTraced;
+                if (s_pcTraced == 1 || (s_pcTraced == 2000))
+                {
+                    // guest stack scan: words that look like return addresses into the game code
+                    const uint32_t sp = getRegU32(&context, 29);
+                    std::fprintf(stderr, "[pc-stack] tid=%d sp=0x%x:", running->id, sp);
+                    for (uint32_t off = 0; off < 0x800u; off += 4u)
+                    {
+                        uint32_t word = 0;
+                        std::memcpy(&word, m_rdram + ((sp + off) & 0x1FFFFFCu), 4);
+                        if (word >= 0x100000u && word < 0x400000u && (word & 3u) == 0u)
+                            std::fprintf(stderr, " +%x=0x%x", off, word);
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+                std::fprintf(stderr, "[pc] t=%llu tid=%d d=%zu pc=0x%x ra=0x%x v0=0x%x a0=0x%x\n",
+                             static_cast<unsigned long long>(m_vsyncTick), running->id, running->invocations.size(), context.pc,
+                             getRegU32(&context, 31), getRegU32(&context, 2), getRegU32(&context, 4));
+            }
+        }
+
+        // buzz-native debug: ring of recent dispatches, printed when a thread lands on a missing target
+        struct DispatchRecord
+        {
+            int tid;
+            uint32_t depth, pc, ra, v1, sp, status;
+            int kind;
+        };
+        static std::array<DispatchRecord, 64> s_dispatchRing{};
+        static uint32_t s_dispatchPos = 0;
+        s_dispatchRing[s_dispatchPos++ & 63u] = {running->id, static_cast<uint32_t>(running->invocations.size()), context.pc,
+                                                 getRegU32(&context, 31), getRegU32(&context, 3), getRegU32(&context, 29),
+                                                 context.cop0_status,
+                                                 running->invocations.empty() ? -1 : static_cast<int>(running->invocations.back().kind)};
+        // debug: PS2X_RING_AT=0xPC dumps the dispatch ring the first time the main context is at pc == ra == PC
+        {
+            static const uint32_t s_ringAt = std::getenv("PS2X_RING_AT") ? static_cast<uint32_t>(std::strtoul(std::getenv("PS2X_RING_AT"), nullptr, 0)) : 0u;
+            static bool s_ringDumped = false;
+            if (s_ringAt != 0u && !s_ringDumped && running->invocations.empty() && context.pc == s_ringAt &&
+                getRegU32(&context, 31) == s_ringAt)
+            {
+                s_ringDumped = true;
+                std::fprintf(stderr, "[ring-at] tick=%llu\n", static_cast<unsigned long long>(m_vsyncTick));
+                for (uint32_t i = 0; i < 64u; ++i)
+                {
+                    const DispatchRecord &r = s_dispatchRing[(s_dispatchPos + i) & 63u];
+                    std::fprintf(stderr, "[dispatch-ring] tid=%d depth=%u kind=%d pc=0x%x ra=0x%x v1=0x%x sp=0x%x status=0x%x\n",
+                                 r.tid, r.depth, r.kind, r.pc, r.ra, r.v1, r.sp, r.status);
+                }
+            }
+        }
         if (!m_runtime.hasFunction(context.pc))
         {
+            if (running->invocations.empty())
+            {
+                for (uint32_t i = 0; i < 64u; ++i)
+                {
+                    const DispatchRecord &r = s_dispatchRing[(s_dispatchPos + i) & 63u];
+                    std::fprintf(stderr, "[dispatch-ring] tid=%d depth=%u kind=%d pc=0x%x ra=0x%x v1=0x%x sp=0x%x status=0x%x\n",
+                                 r.tid, r.depth, r.kind, r.pc, r.ra, r.v1, r.sp, r.status);
+                }
+            }
             if (!running->invocations.empty())
             {
                 context.pc = 0u;
@@ -358,9 +551,12 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
     accountCycles(cycles);
 
+    // buzz-native: every true result makes the generated code hand control back to this scheduler (a transfer);
+    // PS2Runtime::dispatchGuestBranch counts them to tell a transfer from a native stub that left pc untouched.
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
     {
+        ++buzz::g_checkpointTransfers;
         return true;
     }
 
@@ -368,6 +564,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
         m_checkpointPending.store(true, std::memory_order_release);
+        ++buzz::g_checkpointTransfers;
         return true;
     }
 
@@ -381,6 +578,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     {
         m_rescheduleRequested = true;
         m_timeSliceExpired = true;
+        ++buzz::g_checkpointTransfers;
         return true;
     }
 
@@ -1743,6 +1941,14 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    // buzz-native fast path: this runs after every dispatched guest function. When no event was posted, no deadline
+    // was reached and no EE timer fired (all of which set m_checkpointPending), skip the mutex-protected work.
+    if (!m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u &&
+        !m_stopRequested.load(std::memory_order_acquire))
+    {
+        applyPendingPreemption();
+        return;
+    }
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
@@ -1753,14 +1959,25 @@ void EeScheduler::processPendingEvents()
             dispatchIrq(false, 9u + timer);
         }
     }
-    std::deque<EeEvent> pending;
     {
-        std::lock_guard lock(m_eventMutex);
-        pending.swap(m_events);
-    }
-    for (const EeEvent &event : pending)
-    {
-        processEvent(event);
+        // buzz-native: a default-constructed std::deque allocates; skip it when no event is queued
+        bool anyEvent = false;
+        {
+            std::lock_guard lock(m_eventMutex);
+            anyEvent = !m_events.empty();
+        }
+        if (anyEvent)
+        {
+            std::deque<EeEvent> pending;
+            {
+                std::lock_guard lock(m_eventMutex);
+                pending.swap(m_events);
+            }
+            for (const EeEvent &event : pending)
+            {
+                processEvent(event);
+            }
+        }
     }
 
     {
@@ -1781,7 +1998,6 @@ void EeScheduler::processDueDeadlines()
         std::chrono::steady_clock::time_point pacingDeadline{};
         {
             std::unique_lock lock(m_eventMutex);
-            const auto now = std::chrono::steady_clock::now();
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.deadlineCycle <= m_eeCycle &&
@@ -1797,12 +2013,16 @@ void EeScheduler::processDueDeadlines()
                 updateNextDeadline();
                 return;
             }
+            const auto now = std::chrono::steady_clock::now(); // buzz-native: only when a deadline is due
 
             if (now < pacingDeadline)
             {
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
+                buzz::g_eeWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - now).count()),
+                                           std::memory_order_relaxed);
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                 {
                     updateNextDeadline();
@@ -1847,11 +2067,18 @@ void EeScheduler::processDueDeadlines()
         {
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
+                // buzz-native: after a stall (loading, slow frame) the host deadlines lie in the past and every
+                // following VBlank fired immediately until the debt was paid: the game ran fast-forward. A console
+                // does not catch up, so restart the pacing from now when more than two frames behind.
+                auto hostBase = scheduled.hostDeadline;
+                const auto now = std::chrono::steady_clock::now();
+                if (hostBase + 2 * kVBlankPeriod < now)
+                    hostBase = now;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
-                              scheduled.hostDeadline + kVBlankDuration,
+                              hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              scheduled.hostDeadline + kVBlankPeriod,
+                              hostBase + kVBlankPeriod,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -1868,6 +2095,117 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        { // buzz-native: count displayed-buffer flips (game frames) for PS2X_VSYNC_LOG
+            static uint64_t s_lastDisp = 0;
+            const uint64_t disp = m_runtime.memory().gs().dispfb1 ^ (m_runtime.memory().gs().dispfb2 << 1);
+            if (disp != s_lastDisp)
+                buzz::g_gsFinishCount.fetch_add(1u, std::memory_order_relaxed);
+            s_lastDisp = disp;
+        }
+        static const uint64_t s_vsyncLogEvery = []
+        {
+            const char *env = std::getenv("PS2X_VSYNC_LOG");
+            const long value = env ? std::atol(env) : 0;
+            return env ? static_cast<uint64_t>(value > 1 ? value : 120) : 0ull;
+        }();
+        if (s_vsyncLogEvery != 0u && m_vsyncTick % s_vsyncLogEvery == 0u)
+        {
+            static auto s_last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            static uint64_t s_lastFinish = 0, s_lastDrain = 0;
+            const uint64_t finish = buzz::g_gsFinishCount.load(std::memory_order_relaxed);
+            const uint64_t drain = buzz::g_gsDrainNs.load(std::memory_order_relaxed);
+            const double seconds = std::chrono::duration<double>(now - s_last).count();
+            std::fprintf(stderr, "[vsync] game-frames/s=%.1f gs-wait=%.0f%% ",
+                         static_cast<double>(finish - s_lastFinish) / seconds,
+                         100.0 * static_cast<double>(drain - s_lastDrain) * 1e-9 / seconds);
+            static uint64_t s_lastPairs = 0;
+            const uint64_t pairs = buzz::g_vu1Pairs.load(std::memory_order_relaxed);
+            std::fprintf(stderr, "vu1-pairs/frame=%.0f ", finish != s_lastFinish ? static_cast<double>(pairs - s_lastPairs) / static_cast<double>(finish - s_lastFinish) : 0.0);
+            s_lastPairs = pairs;
+            static uint64_t s_lastVu1Ns = 0, s_lastWaitNs = 0;
+            const uint64_t vu1Ns = buzz::g_vu1Ns.load(std::memory_order_relaxed);
+            const uint64_t waitNs = buzz::g_eeWaitNs.load(std::memory_order_relaxed);
+            std::fprintf(stderr, "vu1=%.0f%% ee-idle=%.0f%% ", 100.0 * static_cast<double>(vu1Ns - s_lastVu1Ns) * 1e-9 / seconds,
+                         100.0 * static_cast<double>(waitNs - s_lastWaitNs) * 1e-9 / seconds);
+            s_lastVu1Ns = vu1Ns;
+            s_lastWaitNs = waitNs;
+            static uint64_t s_lastSkipped = 0;
+            std::fprintf(stderr, "idle-skip=%.0f%% ", 100.0 * static_cast<double>(buzz::g_idleSkippedCycles - s_lastSkipped) /
+                                                         (294912000.0 * seconds));
+            s_lastSkipped = buzz::g_idleSkippedCycles;
+            static uint64_t s_lastBusy = 0;
+            const uint64_t busyNs = buzz::g_gsBusyNs.load(std::memory_order_relaxed);
+            std::fprintf(stderr, "gs-busy=%.0f%% ", 100.0 * static_cast<double>(busyNs - s_lastBusy) * 1e-9 / seconds);
+            s_lastBusy = busyNs;
+            static uint64_t s_lastCycles = 0, s_lastRuns = 0;
+            const uint64_t vuCycles = buzz::g_vu1Cycles.load(std::memory_order_relaxed);
+            const uint64_t vuRuns = buzz::g_vu1Runs.load(std::memory_order_relaxed);
+            if (finish != s_lastFinish)
+                std::fprintf(stderr, "vu1-cycles/frame=%.0f vu1-runs/frame=%.0f ",
+                             static_cast<double>(vuCycles - s_lastCycles) / static_cast<double>(finish - s_lastFinish),
+                             static_cast<double>(vuRuns - s_lastRuns) / static_cast<double>(finish - s_lastFinish));
+            s_lastCycles = vuCycles;
+            s_lastRuns = vuRuns;
+            // PS2X_THREAD_DUMP=1: guest threads and what they wait for, every 600 VBlanks
+            if (std::getenv("PS2X_THREAD_DUMP") && m_vsyncTick % 600u == 0u)
+            {
+                publishSnapshot();
+                const EeKernelSnapshot snap = snapshot();
+                for (const EeThreadSnapshot &t : snap.threads)
+                    std::fprintf(stderr, "[threads] id=%d status=%d wait=%d waitId=%d prio=%d pc=0x%x ra=0x%x inv=%u\n", t.id,
+                                 static_cast<int>(t.status), static_cast<int>(t.waitReason), t.waitId, t.currentPriority, t.pc,
+                                 t.ra, t.invocationDepth);
+                { // Buzz / RenderWare sky DMA queue: in-flight count, read/write cursors; DMAC state
+                    PS2Memory &mem = m_runtime.memory();
+                    const uint8_t *ram = mem.getRDRAM();
+                    uint32_t cur = 0, end = 0;
+                    std::memcpy(&cur, ram + 0x510a70u, 4);
+                    std::memcpy(&end, ram + 0x510a74u, 4);
+                    uint32_t entry[4] = {};
+                    if ((cur & 0x1FFFFFFu) + 16u <= PS2_RAM_SIZE)
+                        std::memcpy(entry, ram + (cur & 0x1FFFFFFu), 16);
+                    const uint32_t gpv = 0x517bf0u;
+                    std::fprintf(stderr, "[threads] rwq entry=%08x %08x %08x %08x paused(-71e9)=%u flip(-71e8)=%u -71ea=%u vbl(-7177)=%u min(-78c4)=%u intcMask=0x%x dmacMask=0x%x pending=%zu\n",
+                                 entry[0], entry[1], entry[2], entry[3], ram[gpv - 0x71e9u], ram[gpv - 0x71e8u], ram[gpv - 0x71eau],
+                                 ram[gpv - 0x7177u], ram[gpv - 0x78c4u], m_enabledIntcMask, m_enabledDmacMask, m_pendingInvocations.size());
+                    {
+                        uint32_t base = 0;
+                        std::memcpy(&base, ram + gpv - 0x716cu, 4);
+                        const uint32_t b = base & 0x1FFFFFFu;
+                        std::fprintf(stderr, "[threads] vbl base=0x%x vbl=%u min=%u paused=%u csr=0x%llx\n", base,
+                                     b > 0x8000u ? ram[b - 0x7177u] : 0u, b > 0x8000u ? ram[b - 0x78c4u] : 0u,
+                                     b > 0x8000u ? ram[b - 0x71e9u] : 0u,
+                                     static_cast<unsigned long long>(m_runtime.memory().gs().csr.load()));
+                        for (const auto &[hid, h] : m_intcHandlers)
+                            if (h.handler == 0x33a218u)
+                                std::fprintf(stderr, "[threads] vbl handler gp=0x%x arg=0x%x\n", h.gp, h.argument);
+                    }
+                    std::fprintf(stderr, "[threads] vbl handler starts=%llu badA0=%llu\n", static_cast<unsigned long long>(buzz::g_vblHandlerStarts),
+                                 static_cast<unsigned long long>(buzz::g_vblHandlerA0Bad));
+                    for (const auto &[hid, h] : m_intcHandlers)
+                        std::fprintf(stderr, "[threads] intc handler id=%d cause=%u fn=0x%x enabled=%d known=%d\n", hid, h.cause,
+                                     h.handler, h.enabled ? 1 : 0, m_runtime.hasFunction(h.handler) ? 1 : 0);
+                    std::fprintf(stderr, "[threads] rwdma inflight=%u cur=0x%x end=0x%x D_STAT=0x%x VIF1_CHCR=0x%x GIF_CHCR=0x%x GIF_STAT=0x%x VIF1_STAT=0x%x\n",
+                                 ram[0x510a68u], cur, end, mem.readIORegister(0x1000E010u), mem.readIORegister(0x10009000u),
+                                 mem.readIORegister(0x1000A000u), mem.readIORegister(0x10003020u), mem.readIORegister(0x10003C00u));
+                }
+                for (const EeSemaphoreSnapshot &sema : snap.semaphores)
+                    if (sema.waiters != 0u)
+                        std::fprintf(stderr, "[threads] sema %d count=%d max=%d waiters=%u\n", sema.id, sema.count, sema.maxCount, sema.waiters);
+                for (const EeEventFlagSnapshot &flag : snap.eventFlags)
+                    if (flag.waiters != 0u)
+                        std::fprintf(stderr, "[threads] evf %d bits=%x waiters=%u\n", flag.id, flag.bits, flag.waiters);
+            }
+            s_lastFinish = finish;
+            s_lastDrain = drain;
+            std::fprintf(stderr, "[vsync] tick %llu: %.1f VBlank/s pc=0x%x ra=0x%x thread=%d\n",
+                         static_cast<unsigned long long>(m_vsyncTick),
+                         120.0 / std::chrono::duration<double>(now - s_last).count(),
+                         m_runtime.m_debugPc.load(std::memory_order_relaxed),
+                         m_runtime.m_debugRa.load(std::memory_order_relaxed), m_currentThreadId);
+            s_last = now;
+        }
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {
@@ -2028,7 +2366,7 @@ void EeScheduler::waitForEvent()
     }
     if (hasTimerDeadline)
     {
-        const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
+        const auto timerHostDeadline = std::chrono::steady_clock::now() + scaledHost(eeCyclesToHostDuration(timerCycles));
         if (timerHostDeadline < hostDeadline)
         {
             deadlineCycle = m_eeCycle + timerCycles;
@@ -2036,9 +2374,13 @@ void EeScheduler::waitForEvent()
         }
     }
 
+    const auto waitStart = std::chrono::steady_clock::now();
     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
                                                { return !m_events.empty() ||
                                                         m_stopRequested.load(std::memory_order_acquire); });
+    buzz::g_eeWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - waitStart).count()),
+                               std::memory_order_relaxed);
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;

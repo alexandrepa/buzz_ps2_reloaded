@@ -23,6 +23,12 @@ namespace ps2x::iop::detail
         {
             return {};
         }
+        // buzz-native: true when the native service must be used even if the physical IRX could be emulated
+        // (e.g. drivers for hardware the IOP emulator does not provide, like USB devices).
+        [[nodiscard]] virtual bool replacesPhysicalModule() const
+        {
+            return false;
+        }
         virtual void reset() = 0;
 
         [[nodiscard]] virtual RpcAbi selectRpcAbi(const RpcAbiRequest &request) const

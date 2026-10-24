@@ -1,3 +1,8 @@
+#include <cstdlib>
+#include <vector>
+#include <string>
+#include <sstream>
+#include <chrono>
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
 #include <cstring>
@@ -122,4 +127,68 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
     return true;
+}
+
+// buzz-native: keyboard -> Buzz! buzzers for the native BUZZER.IRX replacement (ps2xIOP/src/modules/buzzer.cpp).
+// Physical key positions (US names): controller c uses keyboard column c (c = 0..3):
+//   blue = 1 2 3 4, orange = Q W E R, green = A S D F, yellow = Z X C V, red (big button) = F1 F2 F3 F4.
+// Bit layout: bit 5*c + b, b: 0 red, 1 yellow, 2 green, 3 orange, 4 blue.
+namespace ps2x::iop
+{
+    extern uint32_t (*g_buzzerButtons)();
+}
+namespace
+{
+    uint32_t buzzKeyboardButtons()
+    {
+        static const int kRed[4] = {KEY_F1, KEY_F2, KEY_F3, KEY_F4};
+        static const int kYellow[4] = {KEY_Z, KEY_X, KEY_C, KEY_V};
+        static const int kGreen[4] = {KEY_A, KEY_S, KEY_D, KEY_F};
+        static const int kOrange[4] = {KEY_Q, KEY_W, KEY_E, KEY_R};
+        static const int kBlue[4] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR};
+        uint32_t bits = 0;
+        for (int c = 0; c < 4; ++c)
+        {
+            const int keys[5] = {kRed[c], kYellow[c], kGreen[c], kOrange[c], kBlue[c]};
+            for (int b = 0; b < 5; ++b)
+                if (IsKeyDown(keys[b]))
+                    bits |= 1u << (5 * c + b);
+        }
+        // PS2X_BUZZ_SCRIPT="70:p1.orange,80.5:p2.red" holds each button for 0.3 s at the given time (seconds since
+        // the first buzzer poll): scripted input for autonomous tests.
+        struct Press { double at; uint32_t bit; };
+        static std::vector<Press> s_script;
+        static bool s_parsed = false;
+        static const auto s_start = std::chrono::steady_clock::now();
+        if (!s_parsed)
+        {
+            s_parsed = true;
+            if (const char *env = std::getenv("PS2X_BUZZ_SCRIPT"))
+            {
+                static const char *kNames[5] = {"red", "yellow", "green", "orange", "blue"};
+                std::string spec(env), item;
+                std::stringstream ss(spec);
+                while (std::getline(ss, item, ','))
+                {
+                    const size_t colon = item.find(':'), dot = item.find('.');
+                    if (colon == std::string::npos || dot == std::string::npos || item[colon + 1] != 'p')
+                        continue;
+                    const int c = item[colon + 2] - '1';
+                    const std::string colour = item.substr(dot + 1);
+                    for (int b = 0; b < 5; ++b)
+                        if (colour == kNames[b] && c >= 0 && c < 4)
+                            s_script.push_back({std::stod(item.substr(0, colon)), 1u << (5 * c + b)});
+                }
+            }
+        }
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_start).count();
+        for (const Press &p : s_script)
+            if (t >= p.at && t < p.at + 0.3)
+                bits |= p.bit;
+        return bits;
+    }
+    struct BuzzKeyboardInstaller
+    {
+        BuzzKeyboardInstaller() { ps2x::iop::g_buzzerButtons = &buzzKeyboardButtons; }
+    } g_buzzKeyboardInstaller;
 }

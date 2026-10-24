@@ -164,8 +164,11 @@ namespace
     }
 }
 
+namespace buzz { extern bool g_gsAsyncAllowed; }
+
 int main(int argc, char *argv[])
 {
+    buzz::g_gsAsyncAllowed = true; // buzz-native: rasterizer thread for the game (unit tests stay synchronous)
 #if defined(__ANDROID__)
     redirectStdioToLogcat();
 #endif

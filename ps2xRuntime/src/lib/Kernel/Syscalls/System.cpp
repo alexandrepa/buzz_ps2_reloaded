@@ -1,6 +1,12 @@
 #include "Common.h"
 #include "System.h"
 
+namespace buzz
+{
+    extern uint32_t g_pinnedHeapLimit;
+    extern uint32_t g_gameHeapEnd;
+}
+
 namespace ps2_syscalls
 {
     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -556,6 +562,7 @@ namespace ps2_syscalls
         {
             heapLimit = kDefaultGuestHeapEnd;
         }
+        buzz::g_gameHeapEnd = heapLimit;
 
         if (runtime)
         {
@@ -585,9 +592,11 @@ namespace ps2_syscalls
 
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
 
-        const uint32_t ret = runtime
-                                 ? runtime->guestHeapLimit()
-                                 : kDefaultGuestHeapEnd;
+        // buzz-native: when a game override pinned the runtime's own heap elsewhere, the game's heap end is the
+        // SetupHeap value, not the runtime heap limit.
+        uint32_t ret = runtime ? runtime->guestHeapLimit() : kDefaultGuestHeapEnd;
+        if (buzz::g_pinnedHeapLimit != 0u)
+            ret = buzz::g_gameHeapEnd != 0u ? buzz::g_gameHeapEnd : kDefaultGuestHeapEnd;
 
         setReturnU32(ctx, ret);
     }

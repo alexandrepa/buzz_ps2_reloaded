@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 class GS;
 class PS2Memory;
@@ -115,6 +116,17 @@ private:
         bool tBit = false;
         uint8_t upperVfShadowReg = 0;
         uint8_t suppressedLowerVf = 0;
+        // buzz-native: both units' VF reads merged (reg, lanes) for the stall check
+        uint8_t vfReadCount = 0;
+        std::array<VfAccess, 4> vfReads{};
+        uint16_t viReads = 0;
+        uint8_t accReads = 0;
+        // buzz-native: upper arithmetic op handled by execUpperFast (0 = generic path), lower word is a NOP
+        uint8_t fastKind = 0;
+        uint8_t fastSrc = 0;
+        uint8_t fastBc = 0;
+        bool fastToAcc = false;
+        bool lowerNop = false;
     };
 
     struct FlagPipelineEntry
@@ -203,6 +215,7 @@ private:
     Unit m_unit;
     VU1State m_state;
     std::array<DecodedInstructionPair, kMaxDecodedPairs> m_decodedCodeCache{};
+    std::array<uint8_t, kMaxDecodedPairs> m_decodedReady{}; // buzz-native: pairs are decoded on first use
     const uint8_t *m_cachedVuCode = nullptr;
     const PS2Memory *m_cachedMemory = nullptr;
     uint32_t m_cachedCodeSize = 0;
@@ -225,6 +238,9 @@ private:
     std::array<uint64_t, 4> m_accLatestWrite{};
 
     uint64_t m_cycle = 0;
+    uint64_t m_nextCommitCycle = 0; // buzz-native: earliest readyCycle of any queued pipeline entry
+    // buzz-native: occupied slots of each pipeline array (commit iterates set bits only)
+    uint32_t m_flagMask = 0, m_storeMask = 0, m_vfMask = 0, m_viMask = 0, m_accMask = 0;
     uint64_t m_nextWriteSequence = 0;
     uint64_t m_efuResourceReady = 0;
     uint32_t m_workingClip = 0;
@@ -237,8 +253,23 @@ private:
     GS *m_activeGs = nullptr;
     PS2Memory *m_activeMemory = nullptr;
     bool m_stopRequested = false;
+    void *m_buzzTrace = nullptr; // buzz-native: FILE* execution trace (PS2X_VU1_DUMP_ITOP)
     bool m_pendingHaltD = false;
     bool m_pendingHaltT = false;
+    // buzz-native: m_reference keeps the original semantics (VF/VI/ACC results reverted and queued until their
+    // latency elapses). The normal path writes them at issue: every reader interlocks on m_vfReady/m_viReady/
+    // m_accReady, so it sees the same values. PS2X_VU1_VERIFY=N runs every Nth program in both modes and compares.
+    bool m_reference = false;
+    std::vector<uint8_t> *m_gifCapture = nullptr; // XGKICK packets are appended here when set
+    bool m_gifCaptureOnly = false;                // ...and not sent to the GIF
+    std::array<uint64_t, 32> m_vfRegReady{};      // upper bound of m_vfReady[reg][*]
+    // flag entries all have the FMAC latency, so they become ready in insertion order: a ring (head, count)
+    uint8_t m_flagHead = 0;
+    uint8_t m_flagCount = 0;
+    FlagPipelineEntry *allocFlagEntry();
+    bool execUpperFast(const DecodedInstructionPair &decoded);
+    void runVerified(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,
+                     GS &gs, PS2Memory *memory, uint32_t maxCycles);
 
     void run(uint8_t *vuCode, uint32_t codeSize,
              uint8_t *vuData, uint32_t dataSize,
@@ -287,7 +318,19 @@ private:
     void markPairWrites(const DecodedInstructionPair &decoded);
     bool pipelinesPending() const;
 
-    float normalizeOperand(float value) const;
+    // Denormals read as signed zero, Inf/NaN as signed max (inline: called for every operand of every instruction)
+    float normalizeOperand(float value) const
+    {
+        uint32_t bits;
+        __builtin_memcpy(&bits, &value, sizeof(bits));
+        const uint32_t exponent = (bits >> 23) & 0xFFu;
+        if (exponent == 0u)
+            bits &= 0x80000000u;
+        else if (exponent == 0xFFu)
+            bits = (bits & 0x80000000u) | 0x7F7FFFFFu;
+        __builtin_memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
     float normalizeResult(float value, uint32_t &laneFlags) const;
     uint32_t microAddressMask() const;
     int32_t readBranchVi(uint8_t reg) const;
