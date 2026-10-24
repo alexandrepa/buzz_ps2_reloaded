@@ -27,6 +27,7 @@
 #include <future>
 #include <mutex>
 #include <thread>
+#include <pthread.h>
 #include <unordered_map>
 #include <vector>
 
@@ -391,6 +392,7 @@ struct GSGpuBackend::Impl
     {
         uint32_t tbp0, tbw, psm, tw, th, cpsm, csm, csa, texa;
         uint64_t clutHash;
+        uint64_t contentHash; // hashes of the VRAM pages it is decoded from
         bool operator==(const TextureKey &o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
     };
     struct TextureKeyHash
@@ -429,7 +431,7 @@ struct GSGpuBackend::Impl
     GLuint currentTexture = 0;
     uint32_t currentLimitW = 1, currentLimitH = 1;
 
-    std::atomic<uint64_t> drawCalls{0}, prims{0}, decodes{0}, writeBacks{0}, decodedTexels{0}, rtUploads{0};
+    std::atomic<uint64_t> drawCalls{0}, prims{0}, decodes{0}, writeBacks{0}, decodedTexels{0}, rtUploads{0}, missNew{0}, missGen{0};
 
     Impl()
     {
@@ -444,6 +446,9 @@ struct GSGpuBackend::Impl
         queueCv.notify_all();
         if (worker.joinable())
             worker.join();
+        if (std::getenv("PS2X_GS_GPU_STATS"))
+            std::fprintf(stderr, "[gs-gpu] texture misses: new %llu, changed pages %llu, decodes %llu\n",
+                         (unsigned long long)missNew.load(), (unsigned long long)missGen.load(), (unsigned long long)decodes.load());
     }
 
     // ---------------------------------------------------------------- producer side
@@ -480,6 +485,7 @@ struct GSGpuBackend::Impl
     // ---------------------------------------------------------------- worker
     void workerLoop()
     {
+        pthread_setname_np(pthread_self(), "GsGpu");
         std::vector<Command> work;
         for (;;)
         {
@@ -883,17 +889,19 @@ struct GSGpuBackend::Impl
         if (usesTexa)
             k.texa = static_cast<uint32_t>(state.texa.ta0) | (static_cast<uint32_t>(state.texa.ta1) << 8) |
                      (state.texa.aem ? 0x10000u : 0u);
+        // content-addressed: RenderWare cycles several textures through the same VRAM within a frame, so a texture is
+        // found again by the hashes of its pages rather than invalidated by their changes
+        uint64_t content = 0x84222325CBF29CE4ull;
         for (uint32_t page = first; page < end; ++page)
+        {
             refreshPage(page);
+            content = (content ^ pageHash[page]) * 0x100000001B3ull + page;
+        }
+        k.contentHash = content;
         CachedTexture &entry = textures[k];
-        bool valid = entry.tex != 0;
-        if (valid)
-            for (uint32_t page = entry.pageFirst; page < entry.pageEnd; ++page)
-                if (entry.gens[page - entry.pageFirst] != pageGen[page])
-                {
-                    valid = false;
-                    break;
-                }
+        const bool valid = entry.tex != 0;
+        if (!valid)
+            missNew.fetch_add(1u, std::memory_order_relaxed);
         entry.lastUse = ++useCounter;
         limitW = 1u << tw;
         limitH = 1u << th;
@@ -917,10 +925,7 @@ struct GSGpuBackend::Impl
             gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, limitW, limitH, GL_RGBA, GL_UNSIGNED_BYTE, decodeBuffer.data());
         }
         currentTexture = 0;
-        entry.pageFirst = first;
-        entry.pageEnd = end;
-        entry.gens.assign(pageGen.begin() + first, pageGen.begin() + end);
-        if (textures.size() > 2048u)
+        if (textures.size() > 4096u)
             evictTextures();
         return entry.tex;
     }

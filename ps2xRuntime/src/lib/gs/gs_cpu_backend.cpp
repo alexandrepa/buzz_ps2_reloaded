@@ -2120,9 +2120,46 @@ void GSCpuBackend::DecodeTexture(const GSDrawState &state, uint32_t *out)
         }
 }
 
+namespace
+{
+    // byte offset of (x % 64, y % 32) inside a CT32 page; checked once against the generic writer
+    struct Ct32PageTable
+    {
+        uint16_t offset[32][64];
+        Ct32PageTable()
+        {
+            for (uint32_t y = 0; y < 32u; ++y)
+                for (uint32_t x = 0; x < 64u; ++x)
+                    offset[y][x] = static_cast<uint16_t>(GSPSMCT32::addrPSMCT32(0u, 1u, x, y));
+        }
+    };
+    const Ct32PageTable &ct32Table() { static const Ct32PageTable table; return table; }
+    // page-aligned CT32 rectangles go through the table (the presentation write-backs of the GPU backend)
+    bool ct32Fast(uint32_t psm, uint32_t baseBlock, uint32_t vramSize)
+    {
+        return psm == GS_PSM_CT32 && (baseBlock & 31u) == 0u && vramSize == (4u << 20);
+    }
+}
+
 void GSCpuBackend::ReadRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                             uint32_t *out)
 {
+    if (m_vram && ct32Fast(psm, baseBlock, m_vramSize))
+    {
+        const Ct32PageTable &t = ct32Table();
+        const uint32_t pagesPerRow = std::max<uint32_t>(bw, 1u);
+        for (uint32_t row = 0; row < h; ++row)
+        {
+            const uint32_t py = y + row;
+            for (uint32_t col = 0; col < w; ++col)
+            {
+                const uint32_t px = x + col;
+                const uint32_t page = ((baseBlock >> 5) + (py >> 5) * pagesPerRow + (px >> 6)) & 511u;
+                std::memcpy(&out[static_cast<size_t>(row) * w + col], m_vram + page * 8192u + t.offset[py & 31u][px & 63u], 4);
+            }
+        }
+        return;
+    }
     const ReadVramFunc read = m_readVramFuncs[psm & 0x3Fu];
     if (!m_vram || !read)
         return;
@@ -2134,6 +2171,22 @@ void GSCpuBackend::ReadRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint3
 void GSCpuBackend::WriteRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                              const uint32_t *in)
 {
+    if (m_vram && ct32Fast(psm, baseBlock, m_vramSize))
+    {
+        const Ct32PageTable &t = ct32Table();
+        const uint32_t pagesPerRow = std::max<uint32_t>(bw, 1u);
+        for (uint32_t row = 0; row < h; ++row)
+        {
+            const uint32_t py = y + row;
+            for (uint32_t col = 0; col < w; ++col)
+            {
+                const uint32_t px = x + col;
+                const uint32_t page = ((baseBlock >> 5) + (py >> 5) * pagesPerRow + (px >> 6)) & 511u;
+                std::memcpy(m_vram + page * 8192u + t.offset[py & 31u][px & 63u], &in[static_cast<size_t>(row) * w + col], 4);
+            }
+        }
+        return;
+    }
     const WriteVramFunc write = m_writeVramFuncs[psm & 0x3Fu];
     if (!m_vram || !write)
         return;
