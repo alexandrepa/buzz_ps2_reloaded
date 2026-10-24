@@ -8,6 +8,7 @@ namespace buzz { std::atomic<uint64_t> g_vu1Pairs{0}; std::atomic<uint64_t> g_vu
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+#include "ps2_vu1_jit.h"
 
 #include <algorithm>
 #include <cfenv>
@@ -20,6 +21,8 @@ namespace buzz { std::atomic<uint64_t> g_vu1Pairs{0}; std::atomic<uint64_t> g_vu
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <ps2_log.h>
 
 namespace
@@ -1898,6 +1901,41 @@ void VU1Interpreter::runVerified(uint8_t *vuCode, uint32_t codeSize,
                      static_cast<unsigned long long>(s_bad));
 }
 
+// buzz-native: recompiled blocks (ps2_vu1_jit.h). index[pair]: -2 not looked up yet, <= -3 none
+// (-3 - pairs of the block), else table entry.
+struct VU1Interpreter::BlockCache
+{
+    const uint8_t *code = nullptr;
+    uint64_t generation = ~0ull;
+    std::array<int32_t, kMaxDecodedPairs> index{};
+};
+
+namespace
+{
+    const std::unordered_map<uint64_t, uint32_t> &vu1BlockTable()
+    {
+        static const std::unordered_map<uint64_t, uint32_t> table = []
+        {
+            std::unordered_map<uint64_t, uint32_t> map;
+            for (size_t i = 0; i < g_buzzVu1BlockCount; ++i)
+                map.emplace(g_buzzVu1Blocks[i].hash, static_cast<uint32_t>(i));
+            return map;
+        }();
+        return table;
+    }
+
+    // PS2X_VU1_BLOCK_DUMP=file: blocks run without a recompiled version are appended there for tools/vu1recomp
+    FILE *vu1BlockDump()
+    {
+        static FILE *file = []() -> FILE *
+        {
+            const char *path = std::getenv("PS2X_VU1_BLOCK_DUMP");
+            return path ? std::fopen(path, "ab") : nullptr;
+        }();
+        return file;
+    }
+}
+
 void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
@@ -1928,12 +1966,90 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const uint32_t cachedPairs = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
     uint64_t pairCount = 0;
     DecodedInstructionPair scratchPair;
+
+    // buzz-native: recompiled blocks (PS2X_VU1_JIT=0 disables them); off while tracing or counting pcs
+    static const bool s_blocksWanted = !(std::getenv("PS2X_VU1_JIT") && std::atoi(std::getenv("PS2X_VU1_JIT")) == 0) &&
+                                       !std::getenv("PS2X_VU1_PCHIST") && (g_buzzVu1BlockCount != 0u || vu1BlockDump());
+    const bool useBlocks = s_blocksWanted && cacheInPlace && m_unit == Unit::VU1 && codeSize == 0x4000u && !m_buzzTrace;
+    BlockCache *blocks = nullptr;
+    if (useBlocks)
+    {
+        if (!m_blocks)
+            m_blocks = std::make_shared<BlockCache>();
+        blocks = m_blocks.get();
+        const uint64_t generation = memory->getVU1CodeGeneration();
+        if (blocks->code != vuCode || blocks->generation != generation)
+        {
+            blocks->index.fill(-2);
+            blocks->code = vuCode;
+            blocks->generation = generation;
+        }
+    }
+    Vu1BlockCtx blockCtx;
+    blockCtx.budgetEnd = budgetEnd;
+    blockCtx.vuData = vuData;
+    blockCtx.dataSize = dataSize;
+    blockCtx.gs = &gs;
+    blockCtx.memory = memory;
+    uint32_t missNext = UINT32_MAX, missEnd = 0; // interpreted block in progress: next pc, end
+
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
         if (m_cycle >= m_nextCommitCycle)
             commitReadyPipelines();
         if (m_state.pc + 8u > codeSize)
             break;
+
+        // a block without a recompiled version is interpreted pair by pair; its inner pcs are not looked up
+        if (blocks && !m_state.branchPending && !m_state.ebit && !m_state.haltAfterDelaySlot && (m_state.pc & 7u) == 0u)
+        {
+            if (m_state.pc == missNext && m_state.pc < missEnd)
+                missNext += 8u;
+            else
+            {
+                int32_t &slot = blocks->index[m_state.pc / 8u];
+                if (slot == -2)
+                {
+                    const uint32_t pairs = vu1ScanBlock(vuCode, codeSize, m_state.pc);
+                    slot = -3 - static_cast<int32_t>(pairs);
+                    if (pairs != 0u)
+                    {
+                        const uint64_t hash = vu1BlockHash(vuCode, m_state.pc, pairs);
+                        const auto &table = vu1BlockTable();
+                        const auto found = table.find(hash);
+                        if (found != table.end() && g_buzzVu1Blocks[found->second].pc == m_state.pc &&
+                            g_buzzVu1Blocks[found->second].pairs == pairs)
+                            slot = static_cast<int32_t>(found->second);
+                        else if (FILE *dump = vu1BlockDump())
+                        {
+                            static std::unordered_set<uint64_t> s_dumped;
+                            if (s_dumped.insert(hash).second)
+                            {
+                                const uint32_t header[2] = {m_state.pc, pairs};
+                                std::fwrite(header, sizeof(header), 1, dump);
+                                std::fwrite(vuCode + m_state.pc, 8u, pairs, dump);
+                                std::fflush(dump);
+                            }
+                        }
+                    }
+                }
+                if (slot >= 0)
+                {
+                    blockCtx.pairs = 0;
+                    g_buzzVu1Blocks[slot].fn(*this, blockCtx);
+                    pairCount += blockCtx.pairs;
+                    if (blockCtx.programEnded)
+                    {
+                        blockCtx.programEnded = false;
+                        programEnded = true;
+                        break;
+                    }
+                    continue;
+                }
+                missNext = m_state.pc + 8u;
+                missEnd = m_state.pc + 8u * static_cast<uint32_t>(-3 - slot);
+            }
+        }
 
         const DecodedInstructionPair *decodedPtr = &scratchPair;
         if (cacheInPlace && (m_state.pc & 7u) == 0u && m_state.pc / 8u < cachedPairs)

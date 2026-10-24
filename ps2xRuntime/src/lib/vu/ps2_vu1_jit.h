@@ -1,0 +1,746 @@
+// buzz-native: recompiled VU1 micro-program blocks.
+//
+// tools/vu1recomp turns the blocks the game runs (recorded with PS2X_VU1_BLOCK_DUMP) into C++ functions. A block
+// is a straight run of instruction pairs from a pc up to a branch or E bit and its delay slot. Each generated
+// function does, pair by pair, exactly what VU1Interpreter::run does in its fast mode (same pipelines, stalls,
+// flags and cycle count) with the decoding, the operand registers and the hazard lists fixed at generation time.
+// Blocks are found by (pc, hash of their words), so a changed micro memory simply falls back to the interpreter.
+#ifndef PS2_VU1_JIT_H
+#define PS2_VU1_JIT_H
+
+#include "runtime/ps2_vu1.h"
+#include "ps2_vu1_detail.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <immintrin.h>
+#include <limits>
+
+class GS;
+class PS2Memory;
+
+struct Vu1BlockCtx
+{
+    uint64_t budgetEnd = 0;
+    uint8_t *vuData = nullptr;
+    uint32_t dataSize = 0;
+    GS *gs = nullptr;
+    PS2Memory *memory = nullptr;
+    uint64_t pairs = 0;
+    bool programEnded = false;
+};
+
+using Vu1BlockFn = void (*)(VU1Interpreter &, Vu1BlockCtx &);
+
+struct Vu1BlockEntry
+{
+    uint32_t pc;
+    uint32_t pairs;
+    uint64_t hash;
+    Vu1BlockFn fn;
+};
+
+// the generated table (ps2_vu1_blocks_none.cpp when no blocks were generated)
+extern const Vu1BlockEntry g_buzzVu1Blocks[];
+extern const size_t g_buzzVu1BlockCount;
+
+inline uint32_t vu1Word(const uint8_t *code, uint32_t offset)
+{
+    uint32_t word;
+    std::memcpy(&word, code + offset, sizeof(word));
+    return word;
+}
+
+// FNV-1a over the pc and the block's words
+inline uint64_t vu1BlockHash(const uint8_t *code, uint32_t pc, uint32_t pairs)
+{
+    uint64_t hash = 0xcbf29ce484222325ull;
+    const auto mix = [&](uint32_t value)
+    {
+        hash ^= value;
+        hash *= 0x100000001b3ull;
+    };
+    mix(pc);
+    for (uint32_t i = 0; i < pairs * 2u; ++i)
+        mix(vu1Word(code, pc + i * 4u));
+    return hash;
+}
+
+inline bool vu1LowerIsBranch(uint32_t upper, uint32_t lower)
+{
+    if ((upper & 0x80000000u) != 0u) // I bit: the lower word is an immediate
+        return false;
+    const uint32_t op = (lower >> 25) & 0x7Fu;
+    return op == 0x20u || op == 0x21u || op == 0x24u || op == 0x25u || op == 0x28u || op == 0x29u ||
+           (op >= 0x2Cu && op <= 0x2Fu);
+}
+
+// Number of pairs of the block starting at pc (0: not recompilable, run by the interpreter). The block ends after
+// the delay slot of its first branch or E bit; a pair with a D/T bit, a branch or E bit in a delay slot, or the end
+// of micro memory end it before (those pairs stay with the interpreter).
+inline uint32_t vu1ScanBlock(const uint8_t *code, uint32_t codeSize, uint32_t pc)
+{
+    constexpr uint32_t kMaxPairs = 1024u;
+    const auto special = [&](uint32_t at, bool &branch, bool &ebit, bool &dt)
+    {
+        const uint32_t lower = vu1Word(code, at), upper = vu1Word(code, at + 4u);
+        branch = vu1LowerIsBranch(upper, lower);
+        ebit = (upper & 0x40000000u) != 0u;
+        dt = (upper & 0x18000000u) != 0u;
+    };
+    for (uint32_t i = 0; i < kMaxPairs; ++i)
+    {
+        const uint32_t at = pc + i * 8u;
+        if (at + 8u > codeSize)
+            return i;
+        bool branch, ebit, dt;
+        special(at, branch, ebit, dt);
+        if (dt || (branch && ebit))
+            return i;
+        if (branch || ebit)
+        {
+            if (at + 16u > codeSize)
+                return i;
+            bool branch2, ebit2, dt2;
+            special(at + 8u, branch2, ebit2, dt2);
+            if (branch2 || ebit2 || dt2)
+                return i;
+            return i + 2u;
+        }
+    }
+    return kMaxPairs;
+}
+
+namespace vu1fast
+{
+    // Lanes (movemask order: bit 0 = x) whose operand normalizeOperand would change: denormals and Inf/NaN.
+    inline int abnormalOperandLanes(__m128 value)
+    {
+        const __m128i magnitude = _mm_and_si128(_mm_castps_si128(value), _mm_set1_epi32(0x7FFFFFFF));
+        const __m128i denormal = _mm_andnot_si128(_mm_cmpeq_epi32(magnitude, _mm_setzero_si128()),
+                                                  _mm_cmplt_epi32(magnitude, _mm_set1_epi32(0x00800000)));
+        const __m128i special = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F7FFFFF));
+        return _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(denormal, special)));
+    }
+    // Lanes whose exponent is outside [2, 253] (the range where normalizeFmacResult only reports the sign).
+    inline int outOfRangeLanes(__m128 value)
+    {
+        const __m128i exponent = _mm_srli_epi32(_mm_and_si128(_mm_castps_si128(value), _mm_set1_epi32(0x7F800000)), 23);
+        const __m128i biased = _mm_sub_epi32(exponent, _mm_set1_epi32(2));
+        const __m128i bad = _mm_or_si128(_mm_cmplt_epi32(biased, _mm_setzero_si128()),
+                                         _mm_cmpgt_epi32(biased, _mm_set1_epi32(251)));
+        return _mm_movemask_ps(_mm_castsi128_ps(bad));
+    }
+    inline bool abnormalScalar(float value)
+    {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        const uint32_t magnitude = bits & 0x7FFFFFFFu;
+        return (magnitude != 0u && magnitude < 0x00800000u) || magnitude > 0x7F7FFFFFu;
+    }
+    // dest (x = bit 3) -> movemask lane bits (x = bit 0)
+    constexpr uint8_t kDestLanes[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+
+    enum FastKind : uint8_t
+    {
+        FastNone = 0,
+        FastAdd,
+        FastSub,
+        FastMul,
+        FastMadd,
+        FastMsub,
+        FastMax,
+        FastMini
+    };
+    enum FastSrc : uint8_t
+    {
+        SrcBc = 0,
+        SrcQ,
+        SrcI,
+        SrcVt
+    };
+}
+
+#define VU1_JIT_INLINE inline __attribute__((always_inline))
+
+struct Vu1Jit
+{
+    using V = VU1Interpreter;
+
+    // ---- lazy commits (generated blocks only) ----
+    // Inside a generated block, flag entries and stores are not committed at their ready cycle but when something
+    // can observe them: a lower instruction reading the flags or VU memory, PATH1 reading VU memory, a generic
+    // call, a full queue, the commit of another pipeline, or the block's exit. They are then applied in issue order,
+    // all those ready at the current cycle, which is what the per-cycle commits would have produced by then.
+    // m_nextCommitCycle only tracks the other pipelines meanwhile; exit() restores the interpreter's invariant.
+
+    static VU1_JIT_INLINE void applyFlag(V &vu, const V::FlagPipelineEntry &entry)
+    {
+        if (entry.writesMac)
+            vu.m_state.mac = entry.mac;
+        if (entry.writesStatus)
+        {
+            const uint32_t current = entry.status & 0xFu;
+            vu.m_state.status = (vu.m_state.status & 0xFF0u) | current | ((current | entry.extraSticky) << 6);
+        }
+        if (entry.writesSticky)
+            vu.m_state.status = (vu.m_state.status & 0x03Fu) | (entry.status & 0xFC0u);
+        if (entry.writesClip)
+            vu.m_state.clip = entry.clip;
+    }
+
+    static VU1_JIT_INLINE void flushFlags(V &vu)
+    {
+        while (vu.m_flagCount != 0u)
+        {
+            const uint32_t index = vu.m_flagHead;
+            V::FlagPipelineEntry &entry = vu.m_flagPipeline[index];
+            if (entry.readyCycle > vu.m_cycle)
+                break;
+            vu.m_flagHead = static_cast<uint8_t>((vu.m_flagHead + 1u) % V::kMaxFlagEntries);
+            --vu.m_flagCount;
+            applyFlag(vu, entry);
+            entry.valid = false;
+            vu.m_flagMask &= ~(1u << index);
+        }
+    }
+
+    // ready stores in issue order (all have latency 1, so ready order is issue order)
+    static VU1_JIT_INLINE void flushStores(V &vu)
+    {
+        while (vu.m_storeMask != 0u)
+        {
+            int best = -1;
+            for (uint32_t bits = vu.m_storeMask; bits != 0u; bits &= bits - 1u)
+            {
+                const int index = __builtin_ctz(bits);
+                const V::PendingStore &store = vu.m_storePipeline[index];
+                if (store.readyCycle <= vu.m_cycle &&
+                    (best < 0 || store.readyCycle < vu.m_storePipeline[best].readyCycle))
+                    best = index;
+            }
+            if (best < 0)
+                return;
+            V::PendingStore &store = vu.m_storePipeline[best];
+            if (vu.m_activeVuData && store.address + 16u <= vu.m_activeVuDataSize)
+            {
+                uint32_t words[4];
+                std::memcpy(words, vu.m_activeVuData + store.address, sizeof(words));
+                if (store.laneMask & 0x8u)
+                    words[0] = store.words[0];
+                if (store.laneMask & 0x4u)
+                    words[1] = store.words[1];
+                if (store.laneMask & 0x2u)
+                    words[2] = store.words[2];
+                if (store.laneMask & 0x1u)
+                    words[3] = store.words[3];
+                std::memcpy(vu.m_activeVuData + store.address, words, sizeof(words));
+            }
+            store = {};
+            vu.m_storeMask &= ~(1u << best);
+        }
+    }
+
+    // earliest ready cycle of the pipelines committed eagerly (all but flags and stores)
+    static VU1_JIT_INLINE uint64_t eagerNext(const V &vu)
+    {
+        uint64_t next = UINT64_MAX;
+        if (vu.m_fdiv.valid)
+            next = std::min(next, vu.m_fdiv.readyCycle);
+        for (const V::ScalarPipelineEntry &entry : vu.m_efu)
+            if (entry.valid)
+                next = std::min(next, entry.readyCycle);
+        for (uint32_t bits = vu.m_vfMask; bits != 0u; bits &= bits - 1u)
+            next = std::min(next, vu.m_vfWritePipeline[__builtin_ctz(bits)].readyCycle);
+        for (uint32_t bits = vu.m_viMask; bits != 0u; bits &= bits - 1u)
+            next = std::min(next, vu.m_viWritePipeline[__builtin_ctz(bits)].readyCycle);
+        for (uint32_t bits = vu.m_accMask; bits != 0u; bits &= bits - 1u)
+            next = std::min(next, vu.m_accWritePipeline[__builtin_ctz(bits)].readyCycle);
+        return next;
+    }
+
+    // a pipeline other than flags/stores is due (or a generic call queued something): commit as the interpreter
+    // does, flags first, then the rest
+    static __attribute__((noinline)) void commitDue(V &vu)
+    {
+        flushFlags(vu);
+        flushStores(vu);
+        vu.commitReadyPipelines();
+        vu.m_nextCommitCycle = eagerNext(vu);
+    }
+
+    // before a generic instruction (it may read or queue anything)
+    static VU1_JIT_INLINE void flushAll(V &vu)
+    {
+        flushFlags(vu);
+        flushStores(vu);
+    }
+
+    // leaving the block: overdue entries applied, m_nextCommitCycle covering every pipeline again
+    static __attribute__((noinline)) void exit(V &vu)
+    {
+        flushFlags(vu);
+        flushStores(vu);
+        uint64_t next = vu.m_nextCommitCycle;
+        if (vu.m_flagCount != 0u)
+            next = std::min(next, vu.m_flagPipeline[vu.m_flagHead].readyCycle);
+        for (uint32_t bits = vu.m_storeMask; bits != 0u; bits &= bits - 1u)
+            next = std::min(next, vu.m_storePipeline[__builtin_ctz(bits)].readyCycle);
+        vu.m_nextCommitCycle = next;
+    }
+
+    // entering the block: overdue entries were committed by the run loop; stop tracking flags and stores
+    static VU1_JIT_INLINE void enter(V &vu) { vu.m_nextCommitCycle = eagerNext(vu); }
+
+    // VU1Interpreter::allocFlagEntry without the commit scheduling (lazy)
+    static VU1_JIT_INLINE V::FlagPipelineEntry *allocFlag(V &vu)
+    {
+        if (vu.m_flagCount >= V::kMaxFlagEntries)
+        {
+            flushFlags(vu);
+            if (vu.m_flagCount >= V::kMaxFlagEntries)
+                return nullptr;
+        }
+        const uint32_t slot = (vu.m_flagHead + vu.m_flagCount) % V::kMaxFlagEntries;
+        ++vu.m_flagCount;
+        vu.m_flagMask |= 1u << slot;
+        V::FlagPipelineEntry &entry = vu.m_flagPipeline[slot];
+        entry = {};
+        entry.valid = true;
+        entry.issueCycle = vu.m_cycle;
+        entry.readyCycle = vu.m_cycle + V::kFmacLatency;
+        return &entry;
+    }
+
+    // VU1Interpreter::queueStore without the commit scheduling (lazy)
+    static VU1_JIT_INLINE void queueStore(V &vu, uint32_t address, const uint32_t words[4], uint8_t laneMask)
+    {
+        if (vu.m_storeMask == 0xFFu)
+            flushStores(vu);
+        for (uint32_t index = 0; index < V::kMaxPendingStores; ++index)
+        {
+            if ((vu.m_storeMask & (1u << index)) == 0u)
+            {
+                V::PendingStore &store = vu.m_storePipeline[index];
+                store.valid = true;
+                vu.m_storeMask |= 1u << index;
+                store.readyCycle = vu.m_cycle + 1u;
+                store.address = address;
+                store.laneMask = laneMask;
+                std::copy(words, words + 4, store.words.begin());
+                return;
+            }
+        }
+        vu.queueStore(address, words, laneMask); // full: reported as the interpreter does
+    }
+
+    // the fast FMAC path (VU1Interpreter::execUpperFast calls it with decoded values, generated blocks with
+    // constants): four lanes at once, same results and flags as execUpper; false when an operand or result needs
+    // the generic handling (nothing done then).
+    // Lazy: called from a generated block (lazy flag commits, see above)
+    template <bool Lazy>
+    static VU1_JIT_INLINE bool upperFast(V &vu, uint32_t instr, uint8_t kindValue, uint8_t srcValue, uint8_t bc,
+                                         bool toAcc)
+    {
+        using namespace vu1fast;
+        vu.m_currentUpperInstruction = instr;
+        const FastKind kind = static_cast<FastKind>(kindValue);
+        const FastSrc srcKind = static_cast<FastSrc>(srcValue);
+        const uint8_t dest = DEST(instr);
+        if (dest == 0u)
+            return true;
+        const int lanes = kDestLanes[dest];
+        const __m128 vs = _mm_loadu_ps(vu.m_state.vf[FS(instr)]);
+        if ((abnormalOperandLanes(vs) & lanes) != 0)
+            return false;
+        __m128 src;
+        if (srcKind == SrcVt)
+        {
+            src = _mm_loadu_ps(vu.m_state.vf[FT(instr)]);
+            if ((abnormalOperandLanes(src) & lanes) != 0)
+                return false;
+        }
+        else
+        {
+            const float scalar = srcKind == SrcBc ? vu.m_state.vf[FT(instr)][bc] : srcKind == SrcQ ? vu.m_state.q : vu.m_state.i;
+            if (abnormalScalar(scalar))
+                return false;
+            src = _mm_set1_ps(scalar);
+        }
+        __m128 acc = _mm_setzero_ps();
+        const bool productSum = kind == FastMadd || kind == FastMsub;
+        if (productSum)
+        {
+            acc = _mm_loadu_ps(vu.m_state.acc);
+            if ((abnormalOperandLanes(acc) & lanes) != 0)
+                return false;
+        }
+        __m128 result;
+        switch (kind)
+        {
+        case FastAdd: result = _mm_add_ps(vs, src); break;
+        case FastSub: result = _mm_sub_ps(vs, src); break;
+        case FastMul: result = _mm_mul_ps(vs, src); break;
+        case FastMadd: result = _mm_fmadd_ps(vs, src, acc); break; // the generic loops compile to FMA
+        case FastMsub: result = _mm_fnmadd_ps(vs, src, acc); break;
+        case FastMax: result = _mm_max_ps(vs, src); break;
+        default: result = _mm_min_ps(vs, src); break;
+        }
+        float *target = toAcc ? vu.m_state.acc : vu.m_state.vf[FD(instr)];
+        const __m128 laneMask = _mm_castsi128_ps(_mm_set_epi32((lanes & 8) ? -1 : 0, (lanes & 4) ? -1 : 0,
+                                                               (lanes & 2) ? -1 : 0, (lanes & 1) ? -1 : 0));
+        if (kind == FastMax || kind == FastMini)
+        {
+            _mm_storeu_ps(target, _mm_blendv_ps(_mm_loadu_ps(target), result, laneMask));
+            return true;
+        }
+
+        const auto zeroMask = [](__m128 value)
+        {
+            return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                _mm_and_si128(_mm_castps_si128(value), _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128())));
+        };
+        int bad = outOfRangeLanes(result) & lanes;
+        int zeroLanes = 0;
+        const int zeroOperand = (zeroMask(vs) | zeroMask(src)) & lanes; // lanes where vs*src is exactly zero
+        if (bad != 0)
+        {
+            zeroLanes = zeroMask(result) & lanes;
+            int exactZero = 0;
+            if (kind == FastAdd || kind == FastSub)
+                exactZero = zeroLanes; // a float sum of normal operands is zero exactly when the exact one is
+            else if (kind == FastMul)
+                exactZero = zeroLanes & zeroOperand; // otherwise the product underflowed
+            else
+            {
+                // fused acc +- vs*src is correctly rounded: zero means exact zero when every nonzero exact value
+                // is >= 2^-149, i.e. the product's ulp is (biased exponent sum >= 151) or the product is 0
+                const __m128i expMask = _mm_set1_epi32(0x7F800000);
+                const __m128i expSum = _mm_add_epi32(_mm_srli_epi32(_mm_and_si128(_mm_castps_si128(vs), expMask), 23),
+                                                     _mm_srli_epi32(_mm_and_si128(_mm_castps_si128(src), expMask), 23));
+                const int fine = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(expSum, _mm_set1_epi32(150))));
+                exactZero = zeroLanes & (zeroOperand | fine);
+            }
+            zeroLanes = exactZero;
+            bad &= ~exactZero;
+        }
+        uint32_t extraSticky = 0u;
+        if (bad == 0 && productSum)
+        {
+            const __m128 product = _mm_mul_ps(vs, src);
+            // zero products (zero operand) report Z (and S when negative) into the sticky flags
+            if ((outOfRangeLanes(product) & lanes & ~zeroOperand) != 0 || (zeroMask(product) & lanes & ~zeroOperand) != 0)
+                bad = 1;
+            else
+            {
+                if ((_mm_movemask_ps(product) & lanes) != 0)
+                    extraSticky |= 0x2u;
+                if (zeroOperand != 0)
+                    extraSticky |= 0x1u;
+            }
+        }
+        if (bad != 0)
+        {
+            alignas(16) float out[4];
+            _mm_store_ps(out, result);
+            if (Lazy)
+                flushFlags(vu); // the generic code allocates through allocFlagEntry
+            if (toAcc)
+                vu.applyFmacDestAcc(out, dest);
+            else
+                vu.applyFmacDest(target, out, dest);
+            return true;
+        }
+        // MAC: Z bits 0-3 and S bits 4-7 with x in bit 3 (kDestLanes maps the movemask order both ways)
+        const int signLanes = _mm_movemask_ps(result) & lanes;
+        V::FlagPipelineEntry *entry = Lazy ? allocFlag(vu) : vu.allocFlagEntry();
+        if (!entry)
+        {
+            vu.reportReservedInstruction(true, 0xFFFFFFFFu);
+            return true;
+        }
+        entry->mac = static_cast<uint32_t>(kDestLanes[zeroLanes]) | (static_cast<uint32_t>(kDestLanes[signLanes]) << 4);
+        entry->status = (zeroLanes != 0 ? 0x1u : 0u) | (signLanes != 0 ? 0x2u : 0u);
+        entry->extraSticky = extraSticky;
+        entry->writesMac = true;
+        entry->writesStatus = true;
+        _mm_storeu_ps(target, _mm_blendv_ps(_mm_loadu_ps(target), result, laneMask));
+        return true;
+    }
+
+    // ---- the run loop's per-pair steps ----
+
+    // stall until the pair's operands are ready (VU1Interpreter::run); false: the time slice ended
+    template <class Ready>
+    static VU1_JIT_INLINE bool stall(V &vu, Vu1BlockCtx &c, uint64_t readyCycle, Ready ready)
+    {
+        while (readyCycle > vu.m_cycle)
+        {
+            if (readyCycle >= c.budgetEnd)
+            {
+                advanceTo(vu, c.budgetEnd);
+                break;
+            }
+            advanceTo(vu, readyCycle);
+            readyCycle = ready();
+        }
+        return vu.m_cycle < c.budgetEnd;
+    }
+
+    static VU1_JIT_INLINE void tick(V &vu)
+    {
+        ++vu.m_cycle;
+        vu.m_state.cycles = vu.m_cycle;
+        if (vu.m_cycle >= vu.m_nextCommitCycle)
+            commitDue(vu);
+        if (vu.m_xgkick.active)
+        {
+            flushStores(vu); // PATH1 reads VU memory after this cycle's commits
+            vu.progressXgkick();
+        }
+    }
+
+    // advanceTo for the stall loop: the same cycles through tick
+    static VU1_JIT_INLINE void advanceTo(V &vu, uint64_t target)
+    {
+        while (vu.m_cycle < target)
+            tick(vu);
+    }
+
+    static VU1_JIT_INLINE void branchStep(V &vu)
+    {
+        if (vu.m_state.branchPending)
+        {
+            if (vu.m_state.branchDelay == 0u)
+            {
+                vu.m_state.pc = vu.m_state.branchTarget & 0x3FFFu;
+                vu.m_state.branchPending = false;
+            }
+            else
+                --vu.m_state.branchDelay;
+        }
+    }
+
+    static VU1_JIT_INLINE void resetZero(V &vu)
+    {
+        vu.m_state.vf[0][0] = 0.0f;
+        vu.m_state.vf[0][1] = 0.0f;
+        vu.m_state.vf[0][2] = 0.0f;
+        vu.m_state.vf[0][3] = 1.0f;
+        vu.m_state.vi[0] = 0;
+    }
+
+    static VU1_JIT_INLINE void setVf(V &vu, uint8_t reg, uint8_t lanes, uint64_t ready)
+    {
+        if (lanes & 0x8u)
+            vu.m_vfReady[reg][0] = ready;
+        if (lanes & 0x4u)
+            vu.m_vfReady[reg][1] = ready;
+        if (lanes & 0x2u)
+            vu.m_vfReady[reg][2] = ready;
+        if (lanes & 0x1u)
+            vu.m_vfReady[reg][3] = ready;
+        vu.m_vfRegReady[reg] = std::max(vu.m_vfRegReady[reg], ready);
+    }
+
+    static VU1_JIT_INLINE uint64_t vfReady(const V &vu, uint8_t reg, uint8_t lanes, uint64_t ready)
+    {
+        if (vu.m_vfRegReady[reg] <= ready)
+            return ready;
+        const auto &l = vu.m_vfReady[reg];
+        if (lanes & 0x8u)
+            ready = std::max(ready, l[0]);
+        if (lanes & 0x4u)
+            ready = std::max(ready, l[1]);
+        if (lanes & 0x2u)
+            ready = std::max(ready, l[2]);
+        if (lanes & 0x1u)
+            ready = std::max(ready, l[3]);
+        return ready;
+    }
+
+    static VU1_JIT_INLINE uint64_t accReady(const V &vu, uint8_t lanes, uint64_t ready)
+    {
+        if (lanes & 0x8u)
+            ready = std::max(ready, vu.m_accReady[0]);
+        if (lanes & 0x4u)
+            ready = std::max(ready, vu.m_accReady[1]);
+        if (lanes & 0x2u)
+            ready = std::max(ready, vu.m_accReady[2]);
+        if (lanes & 0x1u)
+            ready = std::max(ready, vu.m_accReady[3]);
+        return ready;
+    }
+
+    static VU1_JIT_INLINE uint64_t waitP(const V &vu, uint64_t ready)
+    {
+        for (const V::ScalarPipelineEntry &entry : vu.m_efu)
+            if (entry.valid)
+                ready = std::max(ready, entry.readyCycle);
+        return ready;
+    }
+
+    // ---- lower instructions (same code as VU1Interpreter::execLower, operands fixed) ----
+
+    static VU1_JIT_INLINE void applyDest(float *dst, const float *src, uint8_t dest)
+    {
+        if (dest & 0x8u)
+            dst[0] = src[0];
+        if (dest & 0x4u)
+            dst[1] = src[1];
+        if (dest & 0x2u)
+            dst[2] = src[2];
+        if (dest & 0x1u)
+            dst[3] = src[3];
+    }
+
+    static VU1_JIT_INLINE void loadQ(V &vu, Vu1BlockCtx &c, uint8_t vfT, uint8_t dest, uint32_t qword)
+    {
+        flushStores(vu);
+        uint32_t addr = qword * 16u;
+        addr &= (c.dataSize - 1);
+        if (addr + 16 <= c.dataSize)
+        {
+            float tmp[4];
+            std::memcpy(tmp, c.vuData + addr, 16);
+            applyDest(vu.m_state.vf[vfT], tmp, dest);
+        }
+    }
+    static VU1_JIT_INLINE void storeQ(V &vu, Vu1BlockCtx &c, uint8_t vfS, uint8_t dest, uint32_t qword)
+    {
+        uint32_t addr = qword * 16u;
+        addr &= (c.dataSize - 1);
+        if (addr + 16 <= c.dataSize)
+        {
+            uint32_t words[4];
+            std::memcpy(words, vu.m_state.vf[vfS], sizeof(words));
+            queueStore(vu, addr, words, dest);
+        }
+    }
+    // LQ / SQ: the address is (VI + imm) as a 32-bit value, in qwords
+    static VU1_JIT_INLINE void lq(V &vu, Vu1BlockCtx &c, uint8_t vfT, uint8_t viS, uint8_t dest, int16_t imm)
+    {
+        loadQ(vu, c, vfT, dest, static_cast<uint32_t>(static_cast<int32_t>(vu.m_state.vi[viS] + imm)));
+    }
+    static VU1_JIT_INLINE void sq(V &vu, Vu1BlockCtx &c, uint8_t vfS, uint8_t viT, uint8_t dest, int16_t imm)
+    {
+        storeQ(vu, c, vfS, dest, static_cast<uint32_t>(static_cast<int32_t>(vu.m_state.vi[viT] + imm)));
+    }
+    static VU1_JIT_INLINE void lqi(V &vu, Vu1BlockCtx &c, uint8_t vfT, uint8_t viS, uint8_t dest)
+    {
+        loadQ(vu, c, vfT, dest, static_cast<uint32_t>(static_cast<uint16_t>(vu.m_state.vi[viS])));
+        if (viS != 0)
+            vu.m_state.vi[viS] = static_cast<int16_t>(vu.m_state.vi[viS] + 1);
+    }
+    static VU1_JIT_INLINE void sqi(V &vu, Vu1BlockCtx &c, uint8_t vfS, uint8_t viT, uint8_t dest)
+    {
+        storeQ(vu, c, vfS, dest, static_cast<uint32_t>(static_cast<uint16_t>(vu.m_state.vi[viT])));
+        if (viT != 0)
+            vu.m_state.vi[viT] = static_cast<int16_t>(vu.m_state.vi[viT] + 1);
+    }
+    static VU1_JIT_INLINE void lqd(V &vu, Vu1BlockCtx &c, uint8_t vfT, uint8_t viS, uint8_t dest)
+    {
+        if (viS != 0)
+            vu.m_state.vi[viS] = static_cast<int16_t>(vu.m_state.vi[viS] - 1);
+        loadQ(vu, c, vfT, dest, static_cast<uint32_t>(static_cast<uint16_t>(vu.m_state.vi[viS])));
+    }
+    static VU1_JIT_INLINE void sqd(V &vu, Vu1BlockCtx &c, uint8_t vfS, uint8_t viT, uint8_t dest)
+    {
+        if (viT != 0)
+            vu.m_state.vi[viT] = static_cast<int16_t>(vu.m_state.vi[viT] - 1);
+        storeQ(vu, c, vfS, dest, static_cast<uint32_t>(static_cast<uint16_t>(vu.m_state.vi[viT])));
+    }
+    static VU1_JIT_INLINE int loadComponent(uint8_t dest)
+    {
+        return (dest & 0x8) ? 0 : (dest & 0x4) ? 1 : (dest & 0x2) ? 2 : 3;
+    }
+    static VU1_JIT_INLINE void ilwAt(V &vu, Vu1BlockCtx &c, uint8_t viT, uint8_t dest, uint32_t qword)
+    {
+        flushStores(vu);
+        uint32_t addr = qword * 16u;
+        addr &= (c.dataSize - 1);
+        if (addr + 16 <= c.dataSize)
+        {
+            uint32_t v;
+            std::memcpy(&v, c.vuData + addr + loadComponent(dest) * 4, 4);
+            if (viT != 0)
+                vu.m_state.vi[viT] = static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFF));
+        }
+    }
+    static VU1_JIT_INLINE void iswAt(V &vu, Vu1BlockCtx &c, uint8_t viT, uint8_t dest, uint32_t qword)
+    {
+        uint32_t addr = qword * 16u;
+        addr &= (c.dataSize - 1);
+        if (addr + 16 <= c.dataSize)
+        {
+            const uint32_t val = static_cast<uint32_t>(static_cast<uint16_t>(vu.m_state.vi[viT] & 0xFFFF));
+            const uint32_t words[4] = {val, val, val, val};
+            queueStore(vu, addr, words, dest);
+        }
+    }
+    static VU1_JIT_INLINE void ilw(V &vu, Vu1BlockCtx &c, uint8_t viT, uint8_t viS, uint8_t dest, int16_t imm)
+    {
+        ilwAt(vu, c, viT, dest, static_cast<uint32_t>(static_cast<int32_t>(vu.m_state.vi[viS] + imm)));
+    }
+    static VU1_JIT_INLINE void isw(V &vu, Vu1BlockCtx &c, uint8_t viT, uint8_t viS, uint8_t dest, int16_t imm)
+    {
+        iswAt(vu, c, viT, dest, static_cast<uint32_t>(static_cast<int32_t>(vu.m_state.vi[viS] + imm)));
+    }
+    static VU1_JIT_INLINE void branchTo(V &vu, uint32_t target)
+    {
+        vu.m_state.branchPending = true;
+        vu.m_state.branchTarget = target;
+        vu.m_state.branchDelay = 1;
+    }
+    static VU1_JIT_INLINE void move(V &vu, uint8_t vfT, uint8_t vfS, uint8_t dest)
+    {
+        float tmp[4];
+        std::memcpy(tmp, vu.m_state.vf[vfS], 16);
+        applyDest(vu.m_state.vf[vfT], tmp, dest);
+    }
+    static VU1_JIT_INLINE void mr32(V &vu, uint8_t vfT, uint8_t vfS, uint8_t dest)
+    {
+        const float tmp[4] = {vu.m_state.vf[vfS][1], vu.m_state.vf[vfS][2], vu.m_state.vf[vfS][3], vu.m_state.vf[vfS][0]};
+        applyDest(vu.m_state.vf[vfT], tmp, dest);
+    }
+    static VU1_JIT_INLINE void mtir(V &vu, uint8_t viT, uint8_t vfS, uint32_t comp)
+    {
+        uint32_t fval;
+        std::memcpy(&fval, &vu.m_state.vf[vfS][comp], 4);
+        if (viT != 0)
+            vu.m_state.vi[viT] = static_cast<int32_t>(static_cast<int16_t>(fval & 0xFFFF));
+    }
+    static VU1_JIT_INLINE void mfir(V &vu, uint8_t vfT, uint8_t viS, uint8_t dest)
+    {
+        float result[4];
+        const int32_t val = static_cast<int32_t>(static_cast<int16_t>(vu.m_state.vi[viS] & 0xFFFF));
+        std::memcpy(&result[0], &val, 4);
+        result[1] = result[0];
+        result[2] = result[0];
+        result[3] = result[0];
+        applyDest(vu.m_state.vf[vfT], result, dest);
+    }
+    static VU1_JIT_INLINE void lowerGeneric(V &vu, Vu1BlockCtx &c, uint32_t lower, uint32_t upper)
+    {
+        flushAll(vu);
+        vu.execLower(lower, c.vuData, c.dataSize, *c.gs, c.memory, upper);
+    }
+    static VU1_JIT_INLINE void upperGeneric(V &vu, uint32_t upper)
+    {
+        flushFlags(vu); // it may allocate flag entries through allocFlagEntry (no lazy flush there)
+        vu.execUpper(upper);
+    }
+    static VU1_JIT_INLINE void setI(V &vu, uint32_t bits)
+    {
+        float immediate;
+        std::memcpy(&immediate, &bits, sizeof(immediate));
+        vu.m_state.i = vu.normalizeOperand(immediate);
+    }
+    static VU1_JIT_INLINE void recordViForBranch(V &vu, uint8_t reg, int32_t oldValue) { vu.recordViWriteForBranch(reg, oldValue); }
+    static VU1_JIT_INLINE int32_t branchVi(const V &vu, uint8_t reg) { return vu.readBranchVi(reg); }
+};
+
+#endif
