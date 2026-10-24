@@ -122,8 +122,10 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
     m_localMemoryStorage = vram;
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
+#ifndef PS2X_NO_GS_GPU // the isolated GS cache tests build the frontend without the OpenGL backend
     if (buzz::g_gsAsyncAllowed && GSGpuBackend::Requested() && !dynamic_cast<GSGpuBackend *>(m_backend.get()))
         m_backend = std::make_unique<GSGpuBackend>();
+#endif
     if (!m_backend)
         m_backend = std::make_unique<GSCpuBackend>();
     m_backend->Initialize(vram, vramSize);
