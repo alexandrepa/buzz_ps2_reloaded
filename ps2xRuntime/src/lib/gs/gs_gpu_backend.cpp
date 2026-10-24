@@ -117,7 +117,10 @@ namespace
     X(PFNGLFLUSHPROC, Flush)                                                                                      \
     X(PFNGLPROVOKINGVERTEXPROC, ProvokingVertex)                                                                  \
     X(PFNGLCLEARCOLORPROC, ClearColor)                                                                            \
-    X(PFNGLCLEARPROC, Clear)
+    X(PFNGLCLEARPROC, Clear)                                                                                      \
+    X(PFNGLFENCESYNCPROC, FenceSync)                                                                              \
+    X(PFNGLCLIENTWAITSYNCPROC, ClientWaitSync)                                                                    \
+    X(PFNGLDELETESYNCPROC, DeleteSync)
 #define BUZZ_GL_DECLARE(type, name) type name = nullptr;
         BUZZ_GL_FUNCS(BUZZ_GL_DECLARE)
 #undef BUZZ_GL_DECLARE
@@ -1294,7 +1297,53 @@ struct GSGpuBackend::Impl
                 break;
             }
         }
+        watch(k, rt, count);
         vertices.clear();
+    }
+
+    // PS2X_GS_GPU_WATCH=<ms>: wait for every batch on the GPU and describe the ones slower than that (GPU hang hunt;
+    // a hung batch is reported before the driver resets the context)
+    void watch(const DrawKey &k, const RenderTarget &rt, GLsizei count)
+    {
+        static const int s_watchMs = std::getenv("PS2X_GS_GPU_WATCH") ? std::atoi(std::getenv("PS2X_GS_GPU_WATCH")) : 0;
+        if (s_watchMs <= 0)
+            return;
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f, smin = 1e30f, smax = -1e30f, qmin = 1e30f, qmax = -1e30f;
+        uint32_t bad = 0;
+        for (const Vertex &v : vertices)
+        {
+            if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) || !std::isfinite(v.s) ||
+                !std::isfinite(v.t) || !std::isfinite(v.q))
+                ++bad;
+            x0 = std::min(x0, v.x), x1 = std::max(x1, v.x), y0 = std::min(y0, v.y), y1 = std::max(y1, v.y);
+            smin = std::min({smin, v.s, v.t}), smax = std::max({smax, v.s, v.t});
+            qmin = std::min(qmin, v.q), qmax = std::max(qmax, v.q);
+        }
+        const auto describe = [&](const char *what, double ms)
+        {
+            std::fprintf(stderr,
+                         "[gs-gpu-watch] %s %.1f ms: verts=%d nonfinite=%u bbox=(%.1f,%.1f)-(%.1f,%.1f) st=[%g,%g] q=[%g,%g] "
+                         "rt fbp=%u fbw=%u psm=%u %ux%u scissor=(%u,%u)-(%u,%u) test=%llx alpha=%llx tme=%u fst=%u tex=%u %ux%u "
+                         "limit=%ux%u clamp=%llx linear=%u tfx=%u zbp=%u zpsm=%u zmask=%u gl_error=%x\n",
+                         what, ms, static_cast<int>(count), bad, x0, y0, x1, y1, smin, smax, qmin, qmax, k.fbp, k.fbw, k.fpsm,
+                         rt.width, rt.height, k.sx0, k.sy0, k.sx1, k.sy1, static_cast<unsigned long long>(k.test),
+                         static_cast<unsigned long long>(k.alpha), k.tme, k.fst, k.texName, k.texW, k.texH, k.limitW, k.limitH,
+                         static_cast<unsigned long long>(k.clamp), k.linear, k.tfx, k.zbp, k.zpsm, k.zmask, gl.GetError());
+        };
+        if (bad)
+            describe("non-finite", 0.0);
+        const auto start = std::chrono::steady_clock::now();
+        GLsync fence = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        const GLenum r = gl.ClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, static_cast<GLuint64>(s_watchMs) * 1000000ull);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (r == GL_TIMEOUT_EXPIRED || r == GL_WAIT_FAILED)
+        {
+            describe(r == GL_TIMEOUT_EXPIRED ? "SLOW (still running)" : "WAIT FAILED", ms);
+            std::fflush(stderr);
+            gl.ClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 30000000000ull);
+            describe("finished after", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+        gl.DeleteSync(fence);
     }
 
     // ---------------------------------------------------------------- presentation and readbacks
