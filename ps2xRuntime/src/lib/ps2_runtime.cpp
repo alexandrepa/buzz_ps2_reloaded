@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_gpu_backend.h"
 #include <pthread.h>
 #include <sched.h>
 #include "ps2_runtime.h"
@@ -739,6 +740,8 @@ bool PS2Runtime::initialize(const char *title)
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
         SetTargetFPS(60);
+        if (GSGpuBackend::Requested())
+            GSGpuBackend::PrepareContext(); // buzz-native: OpenGL context shared with the GS worker
         if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);

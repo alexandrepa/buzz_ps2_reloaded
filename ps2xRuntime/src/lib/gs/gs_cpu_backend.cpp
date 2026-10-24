@@ -2083,6 +2083,65 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
     return static_cast<uint32_t>(_mm_cvtsi128_si32(bytes));
 }
 
+void GSCpuBackend::DecodeTexture(const GSDrawState &state, uint32_t *out)
+{
+    const auto &tex = state.context.tex0;
+    const int texW = 1 << std::min<int>(tex.tw, 10), texH = 1 << std::min<int>(tex.th, 10);
+    for (int v = 0; v < texH; ++v)
+        for (int u = 0; u < texW; ++u)
+        {
+            const uint32_t raw = ReadTextureVramUnlocked(tex.psm, tex.tbp0, tex.tbw, u, v);
+            uint32_t rgba = 0xFFFF00FFu;
+            switch (tex.psm)
+            {
+            case GS_PSM_CT32:
+            case GS_PSM_Z32:
+            case GS_PSM_CT24:
+            case GS_PSM_Z24:
+                rgba = applyTexa(state.texa, tex.psm, raw);
+                break;
+            case GS_PSM_CT16:
+            case GS_PSM_CT16S:
+            case GS_PSM_Z16:
+            case GS_PSM_Z16S:
+                rgba = applyTexa(state.texa, tex.psm, Rgba5551ToRgba8888(raw));
+                break;
+            case GS_PSM_T8:
+            case GS_PSM_T8H:
+            case GS_PSM_T4:
+            case GS_PSM_T4HL:
+            case GS_PSM_T4HH:
+                rgba = LookupCLUT(state, static_cast<u8>(raw), tex.cpsm, tex.csm, tex.csa, tex.psm);
+                break;
+            default:
+                break;
+            }
+            out[static_cast<size_t>(v) * texW + u] = rgba;
+        }
+}
+
+void GSCpuBackend::ReadRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                            uint32_t *out)
+{
+    const ReadVramFunc read = m_readVramFuncs[psm & 0x3Fu];
+    if (!m_vram || !read)
+        return;
+    for (uint32_t row = 0; row < h; ++row)
+        for (uint32_t col = 0; col < w; ++col)
+            out[static_cast<size_t>(row) * w + col] = read(m_vram, baseBlock, bw, x + col, y + row);
+}
+
+void GSCpuBackend::WriteRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                             const uint32_t *in)
+{
+    const WriteVramFunc write = m_writeVramFuncs[psm & 0x3Fu];
+    if (!m_vram || !write)
+        return;
+    for (uint32_t row = 0; row < h; ++row)
+        for (uint32_t col = 0; col < w; ++col)
+            write(m_vram, baseBlock, bw, x + col, y + row, in[static_cast<size_t>(row) * w + col]);
+}
+
 void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
 {
     const GSDrawState &state = batch.state;

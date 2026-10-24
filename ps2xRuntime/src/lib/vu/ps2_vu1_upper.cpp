@@ -89,7 +89,7 @@ void buzzClassifyFastUpper(uint32_t instr, uint8_t &kind, uint8_t &src, uint8_t 
 // generic handling.
 bool VU1Interpreter::execUpperFast(const DecodedInstructionPair &decoded)
 {
-    return Vu1Jit::upperFast<false>(*this, decoded.upper, decoded.fastKind, decoded.fastSrc, decoded.fastBc, decoded.fastToAcc);
+    return Vu1Jit::upperFast<Vu1Jit::FlagsInterp>(*this, decoded.upper, decoded.fastKind, decoded.fastSrc, decoded.fastBc, decoded.fastToAcc);
 }
 
 // ============================================================================

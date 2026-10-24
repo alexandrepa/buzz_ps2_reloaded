@@ -2033,10 +2033,9 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                         }
                     }
                 }
-                if (slot >= 0)
+                blockCtx.pairs = 0;
+                if (slot >= 0 && g_buzzVu1Blocks[slot].fn(*this, blockCtx))
                 {
-                    blockCtx.pairs = 0;
-                    g_buzzVu1Blocks[slot].fn(*this, blockCtx);
                     pairCount += blockCtx.pairs;
                     if (blockCtx.programEnded)
                     {
@@ -2047,7 +2046,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                     continue;
                 }
                 missNext = m_state.pc + 8u;
-                missEnd = m_state.pc + 8u * static_cast<uint32_t>(-3 - slot);
+                missEnd = m_state.pc + 8u * (slot >= 0 ? g_buzzVu1Blocks[slot].pairs : static_cast<uint32_t>(-3 - slot));
             }
         }
 

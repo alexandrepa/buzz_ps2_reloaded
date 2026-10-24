@@ -33,7 +33,7 @@ struct Vu1BlockCtx
     bool programEnded = false;
 };
 
-using Vu1BlockFn = void (*)(VU1Interpreter &, Vu1BlockCtx &);
+using Vu1BlockFn = bool (*)(VU1Interpreter &, Vu1BlockCtx &); // false: not run (interpret it)
 
 struct Vu1BlockEntry
 {
@@ -340,10 +340,18 @@ struct Vu1Jit
     // the fast FMAC path (VU1Interpreter::execUpperFast calls it with decoded values, generated blocks with
     // constants): four lanes at once, same results and flags as execUpper; false when an operand or result needs
     // the generic handling (nothing done then).
-    // Lazy: called from a generated block (lazy flag commits, see above)
-    template <bool Lazy>
+    // Mode: FlagsInterp (VU1Interpreter, flag entry through allocFlagEntry), FlagsLive (generated block: entry
+    // issued at cycle, collecting the sticky bits of the dead entries before it), FlagsDead (generated block: the
+    // entry can never be observed before a later one replaces it, only its sticky bits are kept, in stickyAcc).
+    enum : int
+    {
+        FlagsInterp = 0,
+        FlagsLive = 2,
+        FlagsDead = 3
+    };
+    template <int Mode>
     static VU1_JIT_INLINE bool upperFast(V &vu, uint32_t instr, uint8_t kindValue, uint8_t srcValue, uint8_t bc,
-                                         bool toAcc)
+                                         bool toAcc, uint64_t cycle = 0, uint32_t *stickyAcc = nullptr)
     {
         using namespace vu1fast;
         vu.m_currentUpperInstruction = instr;
@@ -446,8 +454,8 @@ struct Vu1Jit
         {
             alignas(16) float out[4];
             _mm_store_ps(out, result);
-            if (Lazy)
-                flushFlags(vu); // the generic code allocates through allocFlagEntry
+            if (Mode != FlagsInterp)
+                beforeGenericFlags(vu, cycle, *stickyAcc); // the generic code allocates through allocFlagEntry
             if (toAcc)
                 vu.applyFmacDestAcc(out, dest);
             else
@@ -456,19 +464,271 @@ struct Vu1Jit
         }
         // MAC: Z bits 0-3 and S bits 4-7 with x in bit 3 (kDestLanes maps the movemask order both ways)
         const int signLanes = _mm_movemask_ps(result) & lanes;
-        V::FlagPipelineEntry *entry = Lazy ? allocFlag(vu) : vu.allocFlagEntry();
+        const uint32_t current = (zeroLanes != 0 ? 0x1u : 0u) | (signLanes != 0 ? 0x2u : 0u);
+        if (Mode == FlagsDead)
+        {
+            *stickyAcc |= current | extraSticky;
+            _mm_storeu_ps(target, _mm_blendv_ps(_mm_loadu_ps(target), result, laneMask));
+            return true;
+        }
+        V::FlagPipelineEntry *entry = Mode == FlagsInterp ? vu.allocFlagEntry() : allocFlagAt(vu, cycle);
         if (!entry)
         {
             vu.reportReservedInstruction(true, 0xFFFFFFFFu);
             return true;
         }
         entry->mac = static_cast<uint32_t>(kDestLanes[zeroLanes]) | (static_cast<uint32_t>(kDestLanes[signLanes]) << 4);
-        entry->status = (zeroLanes != 0 ? 0x1u : 0u) | (signLanes != 0 ? 0x2u : 0u);
+        entry->status = current;
         entry->extraSticky = extraSticky;
+        if (Mode == FlagsLive)
+        {
+            entry->extraSticky |= *stickyAcc;
+            *stickyAcc = 0u;
+        }
         entry->writesMac = true;
         entry->writesStatus = true;
         _mm_storeu_ps(target, _mm_blendv_ps(_mm_loadu_ps(target), result, laneMask));
         return true;
+    }
+
+    // ---- register-timed blocks (tools/vu1recomp) ----
+    // A generated block keeps its issue cycles in locals (offsets from the entry cycle c0): each pair issues at
+    // max(previous + 1, its operands' ready offsets), the operands written earlier in the block resolved at
+    // generation time, the others read once at entry from m_vfReady/m_viReady/m_accReady. The tables, m_cycle and
+    // the pc are written back at exit; the ticks in between only advance PATH1. Stores are written at issue (they
+    // are only read from the next cycle on: by a later pair or by PATH1 after the tick), flag entries go to the ring
+    // with their issue cycle and are applied lazily as above; FDIV/EFU commit when something reads Q, P or the
+    // status. A block runs whole: it is only entered when its worst case fits in the time slice.
+
+    static VU1_JIT_INLINE int64_t rel(uint64_t ready, uint64_t c0) { return static_cast<int64_t>(ready - c0); }
+
+    // max over lanes of a VF register's ready cycle, relative to c0
+    static VU1_JIT_INLINE int64_t vfLate(const V &vu, uint8_t reg, uint8_t lanes, uint64_t c0)
+    {
+        if (vu.m_vfRegReady[reg] <= c0)
+            return 0;
+        const auto &l = vu.m_vfReady[reg];
+        uint64_t ready = c0;
+        if (lanes & 0x8u)
+            ready = std::max(ready, l[0]);
+        if (lanes & 0x4u)
+            ready = std::max(ready, l[1]);
+        if (lanes & 0x2u)
+            ready = std::max(ready, l[2]);
+        if (lanes & 0x1u)
+            ready = std::max(ready, l[3]);
+        return rel(ready, c0);
+    }
+    static VU1_JIT_INLINE int64_t accLate(const V &vu, uint8_t lanes, uint64_t c0)
+    {
+        uint64_t ready = c0;
+        if (lanes & 0x8u)
+            ready = std::max(ready, vu.m_accReady[0]);
+        if (lanes & 0x4u)
+            ready = std::max(ready, vu.m_accReady[1]);
+        if (lanes & 0x2u)
+            ready = std::max(ready, vu.m_accReady[2]);
+        if (lanes & 0x1u)
+            ready = std::max(ready, vu.m_accReady[3]);
+        return rel(ready, c0);
+    }
+    static VU1_JIT_INLINE int64_t waitPLate(const V &vu, uint64_t c0)
+    {
+        uint64_t ready = c0;
+        for (const V::ScalarPipelineEntry &entry : vu.m_efu)
+            if (entry.valid)
+                ready = std::max(ready, entry.readyCycle);
+        return rel(ready, c0);
+    }
+
+    // n cycles pass (PATH1 moves on each of them)
+    static VU1_JIT_INLINE void ticks(V &vu, int64_t n)
+    {
+        if (vu.m_xgkick.active)
+            for (int64_t i = 0; i < n && vu.m_xgkick.active; ++i)
+                vu.progressXgkick();
+    }
+    // XGKICK cannot issue while PATH1 is busy: one more cycle at a time until it is idle
+    static VU1_JIT_INLINE void waitXgkick(V &vu, int64_t &o)
+    {
+        while (vu.m_xgkick.active)
+        {
+            ++o;
+            vu.progressXgkick();
+        }
+    }
+
+    // flag entry issued at cycle (no commit scheduling: lazy)
+    static VU1_JIT_INLINE V::FlagPipelineEntry *allocFlagAt(V &vu, uint64_t cycle)
+    {
+        if (vu.m_flagCount >= V::kMaxFlagEntries)
+        {
+            vu.m_cycle = cycle;
+            flushFlags(vu);
+            if (vu.m_flagCount >= V::kMaxFlagEntries)
+                return nullptr;
+        }
+        const uint32_t slot = (vu.m_flagHead + vu.m_flagCount) % V::kMaxFlagEntries;
+        ++vu.m_flagCount;
+        vu.m_flagMask |= 1u << slot;
+        V::FlagPipelineEntry &entry = vu.m_flagPipeline[slot];
+        entry.readyCycle = cycle + V::kFmacLatency;
+        entry.issueCycle = cycle;
+        entry.mac = 0u;
+        entry.status = 0u;
+        entry.extraSticky = 0u;
+        entry.clip = 0u;
+        entry.valid = true;
+        entry.writesMac = false;
+        entry.writesStatus = false;
+        entry.writesSticky = false;
+        entry.writesClip = false;
+        return &entry;
+    }
+
+    // before generic code that allocates flag entries itself (allocFlagEntry at m_cycle): the dead entries' sticky
+    // bits go first, in an entry of the same cycle (its current bits are replaced by the next entry's at once)
+    static VU1_JIT_INLINE void beforeGenericFlags(V &vu, uint64_t cycle, uint32_t &stickyAcc)
+    {
+        vu.m_cycle = cycle;
+        flushFlags(vu);
+        if (stickyAcc != 0u)
+        {
+            if (V::FlagPipelineEntry *entry = allocFlagAt(vu, cycle))
+            {
+                entry->extraSticky = stickyAcc;
+                entry->writesStatus = true;
+            }
+            stickyAcc = 0u;
+        }
+    }
+    static VU1_JIT_INLINE void upperGenericAt(V &vu, uint32_t upper, uint64_t cycle, uint32_t &stickyAcc)
+    {
+        beforeGenericFlags(vu, cycle, stickyAcc);
+        vu.execUpper(upper);
+    }
+    // a generic lower instruction at cycle: everything due by then is committed first (it may read Q, P, flags)
+    static VU1_JIT_INLINE void lowerGenericAt(V &vu, Vu1BlockCtx &c, uint32_t lower, uint32_t upper, uint64_t cycle,
+                                              uint32_t pc)
+    {
+        vu.m_cycle = cycle;
+        vu.m_state.pc = pc;
+        commitDue(vu);
+        vu.execLower(lower, c.vuData, c.dataSize, *c.gs, c.memory, upper);
+    }
+    // an upper instruction reading Q at cycle: FDIV's result is visible from its ready cycle on
+    static VU1_JIT_INLINE void commitQ(V &vu, uint64_t cycle)
+    {
+        if (vu.m_fdiv.valid && vu.m_fdiv.readyCycle <= cycle)
+        {
+            vu.m_state.q = vu.m_fdiv.value;
+            const uint32_t currentDi = vu.m_fdiv.statusDi & 0x30u;
+            vu.m_state.status = (vu.m_state.status & 0xFCFu) | currentDi | (currentDi << 6);
+            vu.m_fdiv = {};
+        }
+    }
+
+    // stores written at issue
+    static VU1_JIT_INLINE void storeNow(Vu1BlockCtx &c, const float *src, uint8_t dest, uint32_t qword)
+    {
+        uint32_t addr = qword * 16u;
+        addr &= (c.dataSize - 1);
+        if (addr + 16 <= c.dataSize)
+        {
+            uint32_t words[4];
+            std::memcpy(words, c.vuData + addr, sizeof(words));
+            if (dest & 0x8u)
+                std::memcpy(&words[0], &src[0], 4);
+            if (dest & 0x4u)
+                std::memcpy(&words[1], &src[1], 4);
+            if (dest & 0x2u)
+                std::memcpy(&words[2], &src[2], 4);
+            if (dest & 0x1u)
+                std::memcpy(&words[3], &src[3], 4);
+            std::memcpy(c.vuData + addr, words, sizeof(words));
+        }
+    }
+    static VU1_JIT_INLINE void storeViNow(V &vu, Vu1BlockCtx &c, uint8_t viT, uint8_t dest, uint32_t qword)
+    {
+        uint32_t addr = qword * 16u;
+        addr &= (c.dataSize - 1);
+        if (addr + 16 <= c.dataSize)
+        {
+            const uint32_t val = static_cast<uint32_t>(static_cast<uint16_t>(vu.m_state.vi[viT] & 0xFFFF));
+            uint32_t words[4];
+            std::memcpy(words, c.vuData + addr, sizeof(words));
+            if (dest & 0x8u)
+                words[0] = val;
+            if (dest & 0x4u)
+                words[1] = val;
+            if (dest & 0x2u)
+                words[2] = val;
+            if (dest & 0x1u)
+                words[3] = val;
+            std::memcpy(c.vuData + addr, words, sizeof(words));
+        }
+    }
+    static VU1_JIT_INLINE void loadNow(V &vu, Vu1BlockCtx &c, uint8_t vfT, uint8_t dest, uint32_t qword)
+    {
+        uint32_t addr = qword * 16u;
+        addr &= (c.dataSize - 1);
+        if (addr + 16 <= c.dataSize)
+        {
+            float tmp[4];
+            std::memcpy(tmp, c.vuData + addr, 16);
+            applyDest(vu.m_state.vf[vfT], tmp, dest);
+        }
+    }
+    static VU1_JIT_INLINE void ilwNow(V &vu, Vu1BlockCtx &c, uint8_t viT, uint8_t dest, uint32_t qword)
+    {
+        uint32_t addr = qword * 16u;
+        addr &= (c.dataSize - 1);
+        if (addr + 16 <= c.dataSize)
+        {
+            uint32_t v;
+            std::memcpy(&v, c.vuData + addr + loadComponent(dest) * 4, 4);
+            if (viT != 0)
+                vu.m_state.vi[viT] = static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFF));
+        }
+    }
+    static VU1_JIT_INLINE uint32_t qwordAt(const V &vu, uint8_t vi, int16_t imm)
+    {
+        return static_cast<uint32_t>(static_cast<int32_t>(vu.m_state.vi[vi] + imm));
+    }
+    static VU1_JIT_INLINE uint32_t qwordOf(const V &vu, uint8_t vi)
+    {
+        return static_cast<uint32_t>(static_cast<uint16_t>(vu.m_state.vi[vi]));
+    }
+    static VU1_JIT_INLINE void viInc(V &vu, uint8_t vi, int delta)
+    {
+        if (vi != 0)
+            vu.m_state.vi[vi] = static_cast<int16_t>(vu.m_state.vi[vi] + delta);
+    }
+
+    // entering: the run loop committed what was due; stores never stay pending past their cycle
+    static VU1_JIT_INLINE void enterR(V &vu)
+    {
+        if (vu.m_storeMask != 0u)
+            flushStores(vu);
+    }
+    // leaving at cycle: m_cycle, overdue flag entries, the commit schedule
+    static VU1_JIT_INLINE void exitR(V &vu, uint64_t cycle)
+    {
+        vu.m_cycle = cycle;
+        vu.m_state.cycles = cycle;
+        flushFlags(vu);
+        if (eagerNext(vu) <= cycle) // FDIV/EFU results due by now, as the per-cycle commits would have done
+            commitDue(vu);
+        uint64_t next = eagerNext(vu);
+        if (vu.m_flagCount != 0u)
+            next = std::min(next, vu.m_flagPipeline[vu.m_flagHead].readyCycle);
+        for (uint32_t bits = vu.m_storeMask; bits != 0u; bits &= bits - 1u)
+            next = std::min(next, vu.m_storePipeline[__builtin_ctz(bits)].readyCycle);
+        vu.m_nextCommitCycle = next;
+    }
+    static VU1_JIT_INLINE void setVfReady(V &vu, uint8_t reg, uint8_t lanes, uint64_t ready)
+    {
+        setVf(vu, reg, lanes, ready);
     }
 
     // ---- the run loop's per-pair steps ----

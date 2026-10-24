@@ -1,6 +1,7 @@
 #include <cstdlib>
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_gpu_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -121,6 +122,8 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
     m_localMemoryStorage = vram;
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
+    if (buzz::g_gsAsyncAllowed && GSGpuBackend::Requested() && !dynamic_cast<GSGpuBackend *>(m_backend.get()))
+        m_backend = std::make_unique<GSGpuBackend>();
     if (!m_backend)
         m_backend = std::make_unique<GSCpuBackend>();
     m_backend->Initialize(vram, vramSize);
