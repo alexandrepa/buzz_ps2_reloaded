@@ -645,6 +645,142 @@ struct Vu1Jit
         commitDue(vu);
         vu.execLower(lower, c.vuData, c.dataSize, *c.gs, c.memory, upper);
     }
+    // A lower instruction at cycle that reads only VF/VI registers, Q or the flags. lowerGenericAt commits every
+    // pipeline first; m_nextCommitCycle bounds the eager ones (FDIV, EFU, VF/VI/ACC writes) from below, so when it
+    // is later than cycle only flag entries and stores can be due. Stores are not read here, and flag entries are
+    // applied in order whenever they are flushed: their MAC, CLIP and status bits do not overlap FDIV's D/I bits.
+    static VU1_JIT_INLINE void commitEagerAt(V &vu, uint64_t cycle)
+    {
+        vu.m_cycle = cycle;
+        if (vu.m_nextCommitCycle <= cycle && !commitFdivOnly(vu, cycle))
+            commitDue(vu);
+    }
+    // the flag registers as a reader at cycle sees them
+    static VU1_JIT_INLINE void flagsAt(V &vu, uint64_t cycle)
+    {
+        commitEagerAt(vu, cycle);
+        flushFlags(vu);
+    }
+    // FDIV is often the only eager pipeline in use (a DIV or RSQRT a vertex): its result is then committed alone,
+    // as commitReadyPipelines would, and the bound becomes exact again
+    static VU1_JIT_INLINE bool fdivOnly(const V &vu)
+    {
+        return (vu.m_vfMask | vu.m_viMask | vu.m_accMask) == 0u && !vu.m_efu[0].valid && !vu.m_efu[1].valid;
+    }
+    static VU1_JIT_INLINE bool commitFdivOnly(V &vu, uint64_t cycle)
+    {
+        if (!fdivOnly(vu))
+            return false;
+        commitQ(vu, cycle);
+        vu.m_nextCommitCycle = vu.m_fdiv.valid ? vu.m_fdiv.readyCycle : UINT64_MAX;
+        return true;
+    }
+    // FCEQ, FCAND, FCOR, FCGET, FSEQ, FSAND, FSOR, FMEQ, FMAND, FMOR as execLower does them
+    static VU1_JIT_INLINE void flagReadAt(V &vu, uint32_t instr, uint64_t cycle)
+    {
+        flagsAt(vu, cycle);
+        const uint8_t it = VIT(instr), is = VIS(instr);
+        const uint32_t imm24 = instr & 0xFFFFFFu;
+        const uint32_t imm12 = (((instr >> 21) & 0x1u) << 11) | (instr & 0x7FFu);
+        const uint32_t status = vu.m_state.status & 0xFFFu;
+        switch ((instr >> 25) & 0x7Fu)
+        {
+        case 0x10: vu.m_state.vi[1] = (vu.m_state.clip & 0xFFFFFFu) == imm24 ? 1 : 0; break;
+        case 0x12: vu.m_state.vi[1] = (vu.m_state.clip & imm24) != 0u ? 1 : 0; break;
+        case 0x13: vu.m_state.vi[1] = (vu.m_state.clip | imm24) == 0xFFFFFFu ? 1 : 0; break;
+        case 0x14: if (it != 0) vu.m_state.vi[it] = status == imm12 ? 1 : 0; break;
+        case 0x16: if (it != 0) vu.m_state.vi[it] = static_cast<int32_t>(status & imm12); break;
+        case 0x17: if (it != 0) vu.m_state.vi[it] = static_cast<int32_t>(status | imm12); break;
+        case 0x18:
+            if (it != 0)
+                vu.m_state.vi[it] = (vu.m_state.mac & 0xFFFFu) == static_cast<uint16_t>(vu.m_state.vi[is]) ? 1 : 0;
+            break;
+        case 0x1A:
+            if (it != 0)
+                vu.m_state.vi[it] = static_cast<int32_t>(vu.m_state.mac & static_cast<uint16_t>(vu.m_state.vi[is]));
+            break;
+        case 0x1B:
+            if (it != 0)
+                vu.m_state.vi[it] = static_cast<int32_t>(vu.m_state.mac | static_cast<uint16_t>(vu.m_state.vi[is]));
+            break;
+        case 0x1C: if (it != 0) vu.m_state.vi[it] = static_cast<int32_t>(vu.m_state.clip & 0x0FFFu); break;
+        default: break;
+        }
+    }
+    // DIV, SQRT, RSQRT as execLower does them, issued at cycle
+    static VU1_JIT_INLINE void divAt(V &vu, uint8_t vfS, uint8_t fsf, uint8_t vfT, uint8_t ftf, uint64_t cycle)
+    {
+        commitEagerAt(vu, cycle);
+        const float num = vu.normalizeOperand(vu.m_state.vf[vfS][fsf]);
+        const float den = vu.normalizeOperand(vu.m_state.vf[vfT][ftf]);
+        uint32_t statusDi = 0u;
+        float result;
+        if (den == 0.0f)
+        {
+            statusDi = num == 0.0f ? 0x10u : 0x20u;
+            result = std::signbit(num) != std::signbit(den) ? -std::numeric_limits<float>::max()
+                                                            : std::numeric_limits<float>::max();
+        }
+        else
+            result = num / den;
+        uint32_t ignoredFlags = 0u;
+        result = vu.normalizeResult(result, ignoredFlags);
+        vu.queueQ(result, 7u, statusDi);
+    }
+    static VU1_JIT_INLINE void sqrtAt(V &vu, uint8_t vfT, uint8_t ftf, uint64_t cycle)
+    {
+        commitEagerAt(vu, cycle);
+        const float val = vu.normalizeOperand(vu.m_state.vf[vfT][ftf]);
+        vu.queueQ(std::sqrt(std::fabs(val)), 7u, val < 0.0f ? 0x10u : 0u);
+    }
+    static VU1_JIT_INLINE void rsqrtAt(V &vu, uint8_t vfS, uint8_t fsf, uint8_t vfT, uint8_t ftf, uint64_t cycle)
+    {
+        commitEagerAt(vu, cycle);
+        const float num = vu.normalizeOperand(vu.m_state.vf[vfS][fsf]);
+        const float radicand = vu.normalizeOperand(vu.m_state.vf[vfT][ftf]);
+        const float den = std::sqrt(std::fabs(radicand));
+        uint32_t statusDi = radicand < 0.0f ? 0x10u : 0u;
+        float result;
+        if (den != 0.0f)
+            result = num / den;
+        else
+        {
+            statusDi = num == 0.0f ? 0x10u : 0x20u;
+            result = std::signbit(num) ? -std::numeric_limits<float>::max() : std::numeric_limits<float>::max();
+        }
+        uint32_t ignoredFlags = 0u;
+        result = vu.normalizeResult(result, ignoredFlags);
+        vu.queueQ(result, 13u, statusDi);
+    }
+
+    // CLIP as execUpper does it, its entry issued at cycle. It writes no MAC or status, so the sticky bits of the
+    // dead FMAC entries before it stay in stickyAcc for the next FMAC entry.
+    static VU1_JIT_INLINE void clipAt(V &vu, uint32_t instr, uint64_t cycle)
+    {
+        vu.m_currentUpperInstruction = instr;
+        uint32_t wBits;
+        std::memcpy(&wBits, &vu.m_state.vf[FT(instr)][3], sizeof(wBits));
+        const int32_t limit = (wBits & 0x7F800000u) != 0u ? static_cast<int32_t>(wBits & 0x7FFFFFFFu) : 0x007FFFFF;
+        int32_t bits[3];
+        std::memcpy(bits, vu.m_state.vf[FS(instr)], sizeof(bits));
+        uint32_t flags = 0u;
+        for (int c = 0; c < 3; ++c)
+        {
+            if (bits[c] > limit)
+                flags |= 1u << (2 * c);
+            if (static_cast<int32_t>(static_cast<uint32_t>(bits[c]) ^ 0x80000000u) > limit)
+                flags |= 2u << (2 * c);
+        }
+        vu.m_workingClip = ((vu.m_workingClip << 6) | flags) & 0xFFFFFFu;
+        if (V::FlagPipelineEntry *entry = allocFlagAt(vu, cycle))
+        {
+            entry->clip = vu.m_workingClip;
+            entry->writesClip = true;
+        }
+        else
+            vu.reportReservedInstruction(true, 0xFFFFFFFDu);
+    }
+
     // an upper instruction reading Q at cycle: FDIV's result is visible from its ready cycle on
     static VU1_JIT_INLINE void commitQ(V &vu, uint64_t cycle)
     {
@@ -746,9 +882,18 @@ struct Vu1Jit
         vu.m_cycle = cycle;
         vu.m_state.cycles = cycle;
         flushFlags(vu);
-        if (eagerNext(vu) <= cycle) // FDIV/EFU results due by now, as the per-cycle commits would have done
-            commitDue(vu);
-        uint64_t next = eagerNext(vu);
+        uint64_t next;
+        if (fdivOnly(vu))
+        {
+            commitQ(vu, cycle);
+            next = vu.m_fdiv.valid ? vu.m_fdiv.readyCycle : UINT64_MAX;
+        }
+        else
+        {
+            if (eagerNext(vu) <= cycle) // FDIV/EFU results due by now, as the per-cycle commits would have done
+                commitDue(vu);
+            next = eagerNext(vu);
+        }
         if (vu.m_flagCount != 0u)
             next = std::min(next, vu.m_flagPipeline[vu.m_flagHead].readyCycle);
         for (uint32_t bits = vu.m_storeMask; bits != 0u; bits &= bits - 1u)
