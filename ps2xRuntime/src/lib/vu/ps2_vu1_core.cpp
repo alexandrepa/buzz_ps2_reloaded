@@ -922,10 +922,20 @@ void VU1Interpreter::progressXgkick()
         }
 
         const uint32_t qwordOffset = m_xgkick.copiedBytes;
-        for (uint32_t i = 0; i < 16u; ++i)
+        const uint32_t source = (m_xgkick.sourceAddress + qwordOffset) % m_activeVuDataSize;
+        if (m_activeVuDataSize - source >= 16u)
         {
-            const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
-            m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
+            // The usual aligned VU qword is contiguous. Copy it once instead
+            // of performing a variable-size remainder for every byte.
+            std::memcpy(m_xgkick.packet.data() + qwordOffset, m_activeVuData + source, 16u);
+        }
+        else
+        {
+            for (uint32_t i = 0; i < 16u; ++i)
+            {
+                const uint32_t wrapped = (m_xgkick.sourceAddress + qwordOffset + i) % m_activeVuDataSize;
+                m_xgkick.packet[qwordOffset + i] = m_activeVuData[wrapped];
+            }
         }
         m_xgkick.copiedBytes += 16u;
 

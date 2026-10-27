@@ -120,18 +120,20 @@ namespace vu1fast
     inline int abnormalOperandLanes(__m128 value)
     {
         const __m128i magnitude = _mm_and_si128(_mm_castps_si128(value), _mm_set1_epi32(0x7FFFFFFF));
-        const __m128i denormal = _mm_andnot_si128(_mm_cmpeq_epi32(magnitude, _mm_setzero_si128()),
-                                                  _mm_cmplt_epi32(magnitude, _mm_set1_epi32(0x00800000)));
-        const __m128i special = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x7F7FFFFF));
-        return _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(denormal, special)));
+        // Unsigned range [0x00800000, 0x7F7FFFFF], expressed as one signed
+        // comparison after subtracting its lower bound and flipping the sign.
+        const __m128i biased = _mm_add_epi32(magnitude, _mm_set1_epi32(0x7F800000));
+        const __m128i outside = _mm_cmpgt_epi32(biased, _mm_set1_epi32(-0x01000001));
+        const __m128i nonzero = _mm_andnot_si128(_mm_cmpeq_epi32(magnitude, _mm_setzero_si128()), outside);
+        return _mm_movemask_ps(_mm_castsi128_ps(nonzero));
     }
     // Lanes whose exponent is outside [2, 253] (the range where normalizeFmacResult only reports the sign).
     inline int outOfRangeLanes(__m128 value)
     {
-        const __m128i exponent = _mm_srli_epi32(_mm_and_si128(_mm_castps_si128(value), _mm_set1_epi32(0x7F800000)), 23);
-        const __m128i biased = _mm_sub_epi32(exponent, _mm_set1_epi32(2));
-        const __m128i bad = _mm_or_si128(_mm_cmplt_epi32(biased, _mm_setzero_si128()),
-                                         _mm_cmpgt_epi32(biased, _mm_set1_epi32(251)));
+        // Exponents [2, 253] cover magnitudes [0x01000000, 0x7EFFFFFF].
+        const __m128i magnitude = _mm_and_si128(_mm_castps_si128(value), _mm_set1_epi32(0x7FFFFFFF));
+        const __m128i biased = _mm_add_epi32(magnitude, _mm_set1_epi32(0x7F000000));
+        const __m128i bad = _mm_cmpgt_epi32(biased, _mm_set1_epi32(-0x02000001));
         return _mm_movemask_ps(_mm_castsi128_ps(bad));
     }
     inline bool abnormalScalar(float value)
@@ -349,7 +351,8 @@ struct Vu1Jit
         FlagsLive = 2,
         FlagsDead = 3
     };
-    template <int Mode>
+    enum : uint8_t { NormalVs = 1u, NormalSrc = 2u, NormalAcc = 4u };
+    template <int Mode, uint8_t NormalInputs = 0u>
     static VU1_JIT_INLINE bool upperFast(V &vu, uint32_t instr, uint8_t kindValue, uint8_t srcValue, uint8_t bc,
                                          bool toAcc, uint64_t cycle = 0, uint32_t *stickyAcc = nullptr)
     {
@@ -362,19 +365,19 @@ struct Vu1Jit
             return true;
         const int lanes = kDestLanes[dest];
         const __m128 vs = _mm_loadu_ps(vu.m_state.vf[FS(instr)]);
-        if ((abnormalOperandLanes(vs) & lanes) != 0)
+        if (!(NormalInputs & NormalVs) && (abnormalOperandLanes(vs) & lanes) != 0)
             return false;
         __m128 src;
         if (srcKind == SrcVt)
         {
             src = _mm_loadu_ps(vu.m_state.vf[FT(instr)]);
-            if ((abnormalOperandLanes(src) & lanes) != 0)
+            if (!(NormalInputs & NormalSrc) && (abnormalOperandLanes(src) & lanes) != 0)
                 return false;
         }
         else
         {
             const float scalar = srcKind == SrcBc ? vu.m_state.vf[FT(instr)][bc] : srcKind == SrcQ ? vu.m_state.q : vu.m_state.i;
-            if (abnormalScalar(scalar))
+            if (!(NormalInputs & NormalSrc) && abnormalScalar(scalar))
                 return false;
             src = _mm_set1_ps(scalar);
         }
@@ -383,7 +386,7 @@ struct Vu1Jit
         if (productSum)
         {
             acc = _mm_loadu_ps(vu.m_state.acc);
-            if ((abnormalOperandLanes(acc) & lanes) != 0)
+            if (!(NormalInputs & NormalAcc) && (abnormalOperandLanes(acc) & lanes) != 0)
                 return false;
         }
         __m128 result;

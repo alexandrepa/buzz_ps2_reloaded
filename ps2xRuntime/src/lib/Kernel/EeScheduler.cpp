@@ -4,6 +4,7 @@
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
+#include "Syscalls/System.h"
 
 #include <algorithm>
 #include <cassert>
@@ -80,9 +81,11 @@ namespace
         return std::chrono::nanoseconds(static_cast<int64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count() / hostSpeed()));
     }
-    constexpr auto kVBlankPeriodReal = std::chrono::microseconds(16667);
+    std::chrono::microseconds vblankPeriodReal()
+    {
+        return std::chrono::microseconds(ps2_syscalls::getCrtRefreshRate() == 50u ? 20000u : 16667u);
+    }
     constexpr auto kVBlankDurationReal = std::chrono::microseconds(500);
-#define kVBlankPeriod scaledHost(kVBlankPeriodReal)
 #define kVBlankDuration scaledHost(kVBlankDurationReal)
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -101,7 +104,6 @@ namespace
         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
     }
 
-    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
 
@@ -197,8 +199,9 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+    const auto period = vblankPeriodReal();
+    scheduleEvent(m_eeCycle + microsecondsToEeCycles(period.count()),
+                  std::chrono::steady_clock::now() + scaledHost(period),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -2095,13 +2098,15 @@ void EeScheduler::processDueDeadlines()
                 // does not catch up, so restart the pacing from now when more than two frames behind.
                 auto hostBase = scheduled.hostDeadline;
                 const auto now = std::chrono::steady_clock::now();
-                if (hostBase + 2 * kVBlankPeriod < now)
+                const auto periodReal = vblankPeriodReal();
+                const auto period = scaledHost(periodReal);
+                if (hostBase + 2 * period < now)
                     hostBase = now;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              hostBase + kVBlankPeriod,
+                scheduleEvent(scheduled.deadlineCycle + microsecondsToEeCycles(periodReal.count()),
+                              hostBase + period,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);

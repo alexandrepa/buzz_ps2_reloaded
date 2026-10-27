@@ -508,8 +508,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
                 if (pos + copyBytes <= sizeBytes)
                 {
-                    std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
-                    markVU1CodeModified();
+                    // Re-uploading identical instructions must not discard the
+                    // decoded/recompiled block cache for the whole micro RAM.
+                    const bool changed = std::memcmp(m_vu1Code + destAddr, data + pos, copyBytes) != 0;
+                    if (changed)
+                    {
+                        std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
+                        markVU1CodeModified();
+                    }
+                    static const bool stats = std::getenv("PS2X_VIF_MPG_STATS") != nullptr;
+                    if (stats)
+                    {
+                        static uint64_t uploads = 0u, identical = 0u;
+                        ++uploads;
+                        identical += !changed;
+                        if ((uploads % 1024u) == 0u)
+                            std::fprintf(stderr, "[vif-mpg] uploads=%llu identical=%llu\n",
+                                         (unsigned long long)uploads, (unsigned long long)identical);
+                    }
                 }
             }
             pos += mpgBytes;

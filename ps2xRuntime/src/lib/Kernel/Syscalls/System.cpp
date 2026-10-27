@@ -9,6 +9,15 @@ namespace buzz
 
 namespace ps2_syscalls
 {
+    // The EE scheduler and presentation thread must use the same TV cadence.
+    // Retain the legacy 60 Hz default until the guest selects its CRT mode.
+    static std::atomic<unsigned> g_crtRefreshRate{60u};
+
+    unsigned getCrtRefreshRate()
+    {
+        return g_crtRefreshRate.load(std::memory_order_relaxed);
+    }
+
     float getOsdDisplayAspectRatio()
     {
         ensureOsdConfigInitialized();
@@ -20,8 +29,10 @@ namespace ps2_syscalls
     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         int interlaced = getRegU32(ctx, 4); // $a0 - 0=non-interlaced, 1=interlaced
-        int videoMode = getRegU32(ctx, 5);  // $a1 - 0=NTSC, 1=PAL, 2=VESA, 3=HiVision
+        int videoMode = getRegU32(ctx, 5);  // $a1 - 2=NTSC, 3=PAL (other values select monitor modes)
         int frameMode = getRegU32(ctx, 6);  // $a2 - 0=field, 1=frame
+
+        g_crtRefreshRate.store(videoMode == 3 ? 50u : 60u, std::memory_order_relaxed);
 
         if (runtime)
         {

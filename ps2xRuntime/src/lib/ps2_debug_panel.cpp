@@ -2184,7 +2184,8 @@ void PS2DebugPanel::initialize()
     {
         rlImGuiSetup(true);
         m_initialized = true;
-        // buzz-native: hidden by default (F1 toggles); PS2X_DEBUG_PANEL=1 shows it at start
+        // F1..F4 are the Buzz red buttons. Keep the debugger on a separate key.
+        // Hidden by default; PS2X_DEBUG_PANEL=1 shows it at start.
         m_visible = std::getenv("PS2X_DEBUG_PANEL") != nullptr;
     }
 #endif
@@ -2329,7 +2330,7 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         return;
     }
 
-    if (IsKeyPressed(KEY_F1))
+    if (IsKeyPressed(KEY_F12))
     {
         toggleVisible();
     }

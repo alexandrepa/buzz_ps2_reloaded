@@ -2596,8 +2596,15 @@ void PS2Runtime::run()
         gameThreadFinished.store(true, std::memory_order_release); });
 
     uint64_t tick = 0;
+    unsigned presentationRate = 60u;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
+        const unsigned refreshRate = ps2_syscalls::getCrtRefreshRate();
+        if (refreshRate != presentationRate)
+        {
+            presentationRate = refreshRate;
+            SetTargetFPS(static_cast<int>(presentationRate));
+        }
         PS2_IF_AGRESSIVE_LOGS({
             tick++;
             if ((tick % 120) == 0)
