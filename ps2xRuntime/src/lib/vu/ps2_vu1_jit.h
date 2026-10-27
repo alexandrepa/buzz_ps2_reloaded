@@ -544,20 +544,46 @@ struct Vu1Jit
         return rel(ready, c0);
     }
 
-    // n cycles pass (PATH1 moves on each of them)
-    static VU1_JIT_INLINE void ticks(V &vu, int64_t n)
+    // The regular instruction path keeps PATH1 current. During an idle span
+    // its source memory is unchanged, so qwords can be copied together.
+    static VU1_JIT_INLINE void ticks(V &vu, uint64_t cycle, int64_t n)
     {
         if (vu.m_xgkick.active)
+        {
+            if (n > 1 && vu.m_xgkickEvents)
+            {
+                vu.m_xgkick.progressCycle = cycle - n;
+                vu.advanceXgkickTo(cycle);
+                return;
+            }
             for (int64_t i = 0; i < n && vu.m_xgkick.active; ++i)
                 vu.progressXgkick();
+        }
     }
-    // XGKICK cannot issue while PATH1 is busy: one more cycle at a time until it is idle
-    static VU1_JIT_INLINE void waitXgkick(V &vu, int64_t &o)
+    static VU1_JIT_INLINE void prepareKick(V &vu, uint64_t cycle)
     {
+        vu.m_xgkick.progressCycle = cycle;
+        const uint32_t qwords = vu.m_xgkick.currentTagEnd == 0u ? 1u :
+            (vu.m_xgkick.currentTagEnd - vu.m_xgkick.copiedBytes) / 16u;
+        vu.m_xgkick.nextEventCycle = cycle + qwords * 2ull - vu.m_xgkick.cycleCredit;
+    }
+    // XGKICK cannot issue while PATH1 is busy. No pair executes while waiting.
+    static VU1_JIT_INLINE void waitXgkick(V &vu, uint64_t c0, int64_t &o)
+    {
+        if (vu.m_xgkickEvents && vu.m_xgkick.active)
+            prepareKick(vu, c0 + o);
         while (vu.m_xgkick.active)
         {
-            ++o;
-            vu.progressXgkick();
+            if (vu.m_xgkickEvents)
+            {
+                o = static_cast<int64_t>(vu.m_xgkick.nextEventCycle - c0);
+                vu.advanceXgkickTo(c0 + o);
+            }
+            else
+            {
+                ++o;
+                vu.progressXgkick();
+            }
         }
     }
 

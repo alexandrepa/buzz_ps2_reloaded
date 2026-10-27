@@ -204,6 +204,8 @@ private:
         uint32_t currentTagEnd = 0;
         uint32_t cycleCredit = 0;
         uint64_t issueCycle = 0;
+        uint64_t progressCycle = 0; // PATH1 has consumed memory through this cycle
+        uint64_t nextEventCycle = 0; // next GIF tag read or end of its payload
         bool active = false;
         bool currentTagEop = false;
     };
@@ -265,6 +267,7 @@ private:
     // latency elapses). The normal path writes them at issue: every reader interlocks on m_vfReady/m_viReady/
     // m_accReady, so it sees the same values. PS2X_VU1_VERIFY=N runs every Nth program in both modes and compares.
     bool m_reference = false;
+    bool m_xgkickEvents = true; // PS2X_XGKICK_EVENTS=0 retains per-cycle PATH1
     std::vector<uint8_t> *m_gifCapture = nullptr; // XGKICK packets are appended here when set
     bool m_gifCaptureOnly = false;                // ...and not sent to the GIF
     std::array<uint64_t, 32> m_vfRegReady{};      // upper bound of m_vfReady[reg][*]
@@ -321,6 +324,7 @@ private:
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
     void progressXgkick();
+    void advanceXgkickTo(uint64_t cycle);
     void finishXgkick();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
     void markPairWrites(const DecodedInstructionPair &decoded);

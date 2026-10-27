@@ -74,6 +74,8 @@ VU1Interpreter::VU1Interpreter(Unit unit)
 {
     // buzz-native: PS2X_VU1_EXACT=1 keeps the original cycle-exact interpreter (results queued until writeback)
     m_reference = std::getenv("PS2X_VU1_EXACT") != nullptr;
+    const char *kickEvents = std::getenv("PS2X_XGKICK_EVENTS");
+    m_xgkickEvents = !(kickEvents && std::atoi(kickEvents) == 0);
     reset();
 }
 
@@ -905,6 +907,77 @@ void VU1Interpreter::commitReadyPipelines()
     m_nextCommitCycle = next;
 }
 
+void VU1Interpreter::advanceXgkickTo(uint64_t cycle)
+{
+    if (!m_xgkickEvents || m_reference || !m_xgkick.active || cycle <= m_xgkick.progressCycle)
+        return;
+
+    // No VU memory writes may occur between progressCycle and cycle. Callers
+    // group idle cycles only, stopping before the next LSU writeback. Tags
+    // themselves use the original decoder and are never read ahead.
+    const uint64_t savedCycle = m_cycle;
+    const uint64_t savedStateCycle = m_state.cycles;
+    while (m_xgkick.active)
+    {
+        const uint64_t credit = cycle - m_xgkick.progressCycle + m_xgkick.cycleCredit;
+        if (credit < 2u)
+        {
+            m_xgkick.cycleCredit = static_cast<uint32_t>(credit);
+            m_xgkick.progressCycle = cycle;
+            break;
+        }
+        const uint64_t firstRead = m_xgkick.progressCycle + 2u - m_xgkick.cycleCredit;
+        if (m_xgkick.currentTagEnd == 0u)
+        {
+            m_cycle = firstRead;
+            m_state.cycles = firstRead;
+            m_xgkick.cycleCredit = 1u; // progressXgkick adds the second credit
+            progressXgkick(); // one tag qword, including empty/EOP/error handling
+            m_xgkick.progressCycle = firstRead;
+        }
+        else
+        {
+            const uint32_t qwords = static_cast<uint32_t>(std::min<uint64_t>(
+                credit / 2u, (m_xgkick.currentTagEnd - m_xgkick.copiedBytes) / 16u));
+            uint32_t remaining = qwords * 16u;
+            while (remaining != 0u)
+            {
+                const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes) % m_activeVuDataSize;
+                const uint32_t bytes = std::min(remaining, m_activeVuDataSize - source);
+                std::memcpy(m_xgkick.packet.data() + m_xgkick.copiedBytes, m_activeVuData + source, bytes);
+                m_xgkick.copiedBytes += bytes;
+                remaining -= bytes;
+            }
+            m_xgkick.progressCycle = firstRead + (qwords - 1u) * 2ull;
+            m_xgkick.cycleCredit = 0u;
+            if (m_xgkick.copiedBytes == m_xgkick.currentTagEnd)
+            {
+                if (m_xgkick.currentTagEop)
+                {
+                    m_cycle = m_xgkick.progressCycle;
+                    m_state.cycles = m_cycle;
+                    finishXgkick();
+                }
+                else
+                {
+                    m_xgkick.currentTagEnd = 0u;
+                    m_xgkick.currentTagEop = false;
+                }
+            }
+        }
+        if (m_xgkick.progressCycle == cycle)
+            break;
+    }
+    if (m_xgkick.active)
+    {
+        const uint32_t qwords = m_xgkick.currentTagEnd == 0u ? 1u :
+            (m_xgkick.currentTagEnd - m_xgkick.copiedBytes) / 16u;
+        m_xgkick.nextEventCycle = m_xgkick.progressCycle + qwords * 2ull - m_xgkick.cycleCredit;
+    }
+    m_cycle = savedCycle;
+    m_state.cycles = savedStateCycle;
+}
+
 void VU1Interpreter::progressXgkick()
 {
     if (!m_xgkick.active || !m_activeVuData || m_activeVuDataSize == 0u)
@@ -1062,6 +1135,8 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
     m_xgkick.issueCycle = m_cycle;
+    m_xgkick.progressCycle = m_cycle;
+    m_xgkick.nextEventCycle = m_cycle + 1u;
 }
 
 void VU1Interpreter::advanceOneCycle()
@@ -1079,7 +1154,24 @@ void VU1Interpreter::advanceOneCycle()
 void VU1Interpreter::advanceTo(uint64_t targetCycle)
 {
     while (m_cycle < targetCycle)
+    {
+        if (m_xgkickEvents && !m_reference)
+        {
+            uint64_t next = std::min(targetCycle, m_nextCommitCycle);
+            if (m_xgkick.active)
+            {
+                Vu1Jit::prepareKick(*this, m_cycle);
+                next = std::min(next, m_xgkick.nextEventCycle);
+            }
+            if (next > m_cycle + 1u)
+            {
+                if (m_xgkick.active)
+                    advanceXgkickTo(next - 1u);
+                m_cycle = next - 1u;
+            }
+        }
         advanceOneCycle();
+    }
 }
 
 bool VU1Interpreter::pipelinesPending() const
@@ -1095,7 +1187,21 @@ bool VU1Interpreter::pipelinesPending() const
 void VU1Interpreter::flushPipelines()
 {
     while (pipelinesPending())
+    {
+        // At program end only scheduled writebacks and PATH1 can change state.
+        // Stop at each event so LSU writes still precede same-cycle GIF reads.
+        if (m_xgkickEvents && !m_reference && m_xgkick.active)
+        {
+            Vu1Jit::prepareKick(*this, m_cycle);
+            const uint64_t next = std::min(m_nextCommitCycle, m_xgkick.nextEventCycle);
+            if (next > m_cycle + 1u)
+            {
+                advanceXgkickTo(next - 1u);
+                m_cycle = next - 1u;
+            }
+        }
         advanceOneCycle();
+    }
 }
 
 uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
