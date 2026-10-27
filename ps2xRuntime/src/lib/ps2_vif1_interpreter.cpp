@@ -297,6 +297,68 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
     processVIF1Data(m_rdram + srcPhys, sizeBytes);
 }
 
+// buzz-native: UNPACK without mask and with CL >= WL takes a per-format fast path (PS2X_VIF_FAST_UNPACK=0 disables
+// it; tests/vif_unpack.cpp compares both paths)
+bool g_buzzVifFastUnpack = !(std::getenv("PS2X_VIF_FAST_UNPACK") && std::atoi(std::getenv("PS2X_VIF_FAST_UNPACK")) == 0);
+
+namespace
+{
+    // the general loop's result for one write when the source vector is available and no mask applies: the
+    // decoded lanes (lanes beyond the format keep the destination's), plus ROW in offset/difference mode
+    template <uint32_t Vl, uint32_t Components>
+    inline void unpackFast(uint8_t *vuData, const uint8_t *src, uint32_t writes, uint32_t bytesPerVector, uint32_t vuAddr,
+                           uint32_t cl, uint32_t wl, bool zeroExtend, uint32_t mode, uint32_t (&row)[4])
+    {
+        uint32_t dest = vuAddr, cyclePos = 0u;
+        for (uint32_t w = 0; w < writes; ++w, src += bytesPerVector)
+        {
+            uint8_t *out = vuData + dest * 16u;
+            uint32_t lanes[4];
+            std::memcpy(lanes, out, sizeof(lanes));
+            const auto element = [&](uint32_t c) -> uint32_t
+            {
+                if constexpr (Vl == 0u)
+                {
+                    uint32_t value;
+                    std::memcpy(&value, src + c * 4u, 4);
+                    return value;
+                }
+                else if constexpr (Vl == 1u)
+                {
+                    uint16_t raw;
+                    std::memcpy(&raw, src + c * 2u, 2);
+                    return zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+                }
+                else
+                {
+                    const uint8_t raw = src[c];
+                    return zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+                }
+            };
+            if constexpr (Components == 1u)
+                lanes[0] = lanes[1] = lanes[2] = lanes[3] = element(0);
+            else
+                for (uint32_t c = 0; c < Components; ++c)
+                    lanes[c] = element(c);
+            if (mode == 1u || mode == 2u)
+                for (uint32_t c = 0; c < 4u; ++c)
+                {
+                    lanes[c] += row[c];
+                    if (mode == 2u)
+                        row[c] = lanes[c];
+                }
+            std::memcpy(out, lanes, sizeof(lanes));
+            if (++cyclePos == wl)
+            {
+                cyclePos = 0u;
+                dest = (dest + cl - wl + 1u) & 0x3FFu;
+            }
+            else
+                dest = (dest + 1u) & 0x3FFu;
+        }
+    }
+}
+
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
@@ -619,6 +681,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
+
+            if (g_buzzVifFastUnpack && !maskEnable && cl >= wl && vl != 3u && m_vu1Data && totalBytes > 0 &&
+                pos + totalBytes <= sizeBytes)
+            {
+                const uint32_t mode = vif1_regs.mode & 3u;
+                using Fn = void (*)(uint8_t *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool,
+                                    uint32_t, uint32_t (&)[4]);
+                static constexpr Fn kFast[3][4] = {
+                    {unpackFast<0, 1>, unpackFast<0, 2>, unpackFast<0, 3>, unpackFast<0, 4>},
+                    {unpackFast<1, 1>, unpackFast<1, 2>, unpackFast<1, 3>, unpackFast<1, 4>},
+                    {unpackFast<2, 1>, unpackFast<2, 2>, unpackFast<2, 3>, unpackFast<2, 4>}};
+                kFast[vl][vn](m_vu1Data, data + pos, writeVectorCount, bytesPerVector, vuAddr, cl, wl, zeroExtend, mode,
+                              vif1_regs.row);
+                pos += totalBytes;
+                if (pos > sizeBytes)
+                    break;
+                continue;
+            }
 
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {

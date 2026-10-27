@@ -379,6 +379,25 @@ struct GSGpuBackend::Impl
     std::condition_variable queueCv, idleCv;
     std::deque<Command> queue;
     bool busy = false, stop = false;
+    // buzz-native: upload buffers handed back by the worker, reused by UploadImage instead of new allocations
+    std::mutex spareMutex;
+    std::vector<std::vector<uint8_t>> spareData;
+    std::vector<uint8_t> takeSpare()
+    {
+        std::lock_guard<std::mutex> lock(spareMutex);
+        if (spareData.empty())
+            return {};
+        std::vector<uint8_t> data = std::move(spareData.back());
+        spareData.pop_back();
+        return data;
+    }
+    void giveBackSpares(std::vector<Command> &done)
+    {
+        std::lock_guard<std::mutex> lock(spareMutex);
+        for (Command &command : done)
+            if (command.kind == Command::Kind::Upload && command.data.capacity() != 0u && command.data.capacity() <= (1u << 20) && spareData.size() < 64u)
+                spareData.push_back(std::move(command.data));
+    }
 
     // ---- worker state ----
     bool glReady = false;
@@ -549,11 +568,13 @@ struct GSGpuBackend::Impl
                 // no context (yet): keep the VRAM side right at least
                 for (Command &command : work)
                     processWithoutGl(command);
+                giveBackSpares(work);
                 continue;
             }
             const auto start = std::chrono::steady_clock::now();
             for (Command &command : work)
                 process(command);
+            giveBackSpares(work);
             bool more;
             {
                 std::lock_guard<std::mutex> lock(queueMutex);
@@ -1856,6 +1877,7 @@ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     Impl::Command command;
     command.kind = Impl::Command::Kind::Upload;
+    command.data = m->takeSpare();
     command.data.assign(data, data + sizeBytes);
     m->enqueue(std::move(command));
 }

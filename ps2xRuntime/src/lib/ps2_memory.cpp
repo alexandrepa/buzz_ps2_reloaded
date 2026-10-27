@@ -2252,6 +2252,9 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately, bool singlePacket
 
     auto emit = [&](const uint8_t *data, uint32_t size)
     {
+        // buzz-native: drained at once with nothing queued: processed in place, in the same order as submit + drain
+        if (m_gifArbiter && drainImmediately && m_gifArbiter->processAlone(data, size))
+            return;
         if (m_gifArbiter)
             m_gifArbiter->submit(GifPathId::Path3, data, size, false);
         else if (m_gifPacketCallback)
