@@ -666,7 +666,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
     // Optional bounded packet capture for comparing the guest DMA stream with
     // an emulator GS dump. gstrace arms it together with the register history.
-    if (const char *path = std::getenv("PS2X_GIF_CAPTURE"))
+    static const char *const s_capturePath = std::getenv("PS2X_GIF_CAPTURE"); // read once: this runs per packet
+    if (const char *path = s_capturePath)
     {
         static uint32_t captured = 0;
         if (!m_debugHistoryPaused && captured < 128u)

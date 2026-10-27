@@ -127,6 +127,17 @@ namespace vu1fast
         const __m128i nonzero = _mm_andnot_si128(_mm_cmpeq_epi32(magnitude, _mm_setzero_si128()), outside);
         return _mm_movemask_ps(_mm_castsi128_ps(nonzero));
     }
+    // normalizeOperand on four lanes: denormals become zeros of their sign, Inf/NaN become +-FLT_MAX
+    inline __m128 normalizeLanes(__m128 value)
+    {
+        const __m128i bits = _mm_castps_si128(value);
+        const __m128i exponent = _mm_and_si128(bits, _mm_set1_epi32(0x7F800000));
+        const __m128i sign = _mm_and_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
+        __m128i result = _mm_blendv_epi8(bits, sign, _mm_cmpeq_epi32(exponent, _mm_setzero_si128()));
+        result = _mm_blendv_epi8(result, _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF)),
+                                 _mm_cmpeq_epi32(exponent, _mm_set1_epi32(0x7F800000)));
+        return _mm_castsi128_ps(result);
+    }
     // Lanes whose exponent is outside [2, 253] (the range where normalizeFmacResult only reports the sign).
     inline int outOfRangeLanes(__m128 value)
     {
@@ -364,21 +375,21 @@ struct Vu1Jit
         if (dest == 0u)
             return true;
         const int lanes = kDestLanes[dest];
-        const __m128 vs = _mm_loadu_ps(vu.m_state.vf[FS(instr)]);
+        __m128 vs = _mm_loadu_ps(vu.m_state.vf[FS(instr)]);
         if (!(NormalInputs & NormalVs) && (abnormalOperandLanes(vs) & lanes) != 0)
-            return false;
+            vs = normalizeLanes(vs); // as execUpper does first; the generic fallback below normalizes the same way
         __m128 src;
         if (srcKind == SrcVt)
         {
             src = _mm_loadu_ps(vu.m_state.vf[FT(instr)]);
             if (!(NormalInputs & NormalSrc) && (abnormalOperandLanes(src) & lanes) != 0)
-                return false;
+                src = normalizeLanes(src);
         }
         else
         {
-            const float scalar = srcKind == SrcBc ? vu.m_state.vf[FT(instr)][bc] : srcKind == SrcQ ? vu.m_state.q : vu.m_state.i;
+            float scalar = srcKind == SrcBc ? vu.m_state.vf[FT(instr)][bc] : srcKind == SrcQ ? vu.m_state.q : vu.m_state.i;
             if (!(NormalInputs & NormalSrc) && abnormalScalar(scalar))
-                return false;
+                scalar = vu.normalizeOperand(scalar);
             src = _mm_set1_ps(scalar);
         }
         __m128 acc = _mm_setzero_ps();
@@ -387,7 +398,7 @@ struct Vu1Jit
         {
             acc = _mm_loadu_ps(vu.m_state.acc);
             if (!(NormalInputs & NormalAcc) && (abnormalOperandLanes(acc) & lanes) != 0)
-                return false;
+                acc = normalizeLanes(acc);
         }
         __m128 result;
         switch (kind)
@@ -779,6 +790,43 @@ struct Vu1Jit
         }
         else
             vu.reportReservedInstruction(true, 0xFFFFFFFDu);
+    }
+
+    // ITOF0/4/12/15 and FTOI0/4/12/15 as execUpper does them; they write no flags, so the sticky bits of earlier dead
+    // FMAC entries stay in stickyAcc for the next FMAC entry
+    static VU1_JIT_INLINE void itof(V &vu, uint32_t instr)
+    {
+        static constexpr float kScale[4] = {1.0f, 1.0f / 16.0f, 1.0f / 4096.0f, 1.0f / 32768.0f};
+        vu.m_currentUpperInstruction = instr;
+        const uint8_t dest = DEST(instr);
+        // int -> float rounds in the VU rounding mode as static_cast does; the power-of-two scaling is exact
+        const __m128 value = _mm_mul_ps(_mm_cvtepi32_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(vu.m_state.vf[FS(instr)]))),
+                                        _mm_set1_ps(kScale[instr & 3u]));
+        const __m128 laneMask = _mm_castsi128_ps(_mm_set_epi32((dest & 1) ? -1 : 0, (dest & 2) ? -1 : 0,
+                                                               (dest & 4) ? -1 : 0, (dest & 8) ? -1 : 0));
+        float *target = vu.m_state.vf[FT(instr)];
+        _mm_storeu_ps(target, _mm_blendv_ps(_mm_loadu_ps(target), value, laneMask));
+    }
+    static VU1_JIT_INLINE void ftoi(V &vu, uint32_t instr)
+    {
+        static constexpr double kScale[4] = {1.0, 16.0, 4096.0, 32768.0};
+        vu.m_currentUpperInstruction = instr;
+        const uint8_t dest = DEST(instr);
+        const double scale = kScale[instr & 3u];
+        float result[4];
+        for (int c = 0; c < 4; ++c)
+        {
+            const double scaled = static_cast<double>(vu.normalizeOperand(vu.m_state.vf[FS(instr)][c])) * scale;
+            const int32_t iv = scaled >= static_cast<double>(std::numeric_limits<int32_t>::max()) ? std::numeric_limits<int32_t>::max()
+                             : scaled <= static_cast<double>(std::numeric_limits<int32_t>::min()) ? std::numeric_limits<int32_t>::min()
+                                                                                                  : static_cast<int32_t>(scaled);
+            std::memcpy(&result[c], &iv, 4);
+        }
+        float *target = vu.m_state.vf[FT(instr)];
+        if (dest & 0x8u) target[0] = result[0];
+        if (dest & 0x4u) target[1] = result[1];
+        if (dest & 0x2u) target[2] = result[2];
+        if (dest & 0x1u) target[3] = result[3];
     }
 
     // an upper instruction reading Q at cycle: FDIV's result is visible from its ready cycle on

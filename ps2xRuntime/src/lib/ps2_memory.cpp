@@ -2318,7 +2318,8 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
     {
         if (m_path3Masked)
         {
-            if (const char *dump = std::getenv("PS2X_GIF_MASK_DUMP"))
+            static const char *const s_maskDump = std::getenv("PS2X_GIF_MASK_DUMP");
+            if (const char *dump = s_maskDump)
                 if (FILE *arm = std::fopen((std::string(dump)+".arm").c_str(),"r"))
                 {
                     std::fclose(arm); std::remove((std::string(dump)+".arm").c_str());
@@ -2329,6 +2330,10 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         }
         flushMaskedPath3Packets(false);
     }
+
+    // buzz-native: a packet alone in the arbiter is processed in place (the copy only serves the ordering of a queue)
+    if (m_gifArbiter && drainImmediately && m_gifArbiter->processAlone(data, sizeBytes))
+        return;
 
     if (m_gifArbiter)
         m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);

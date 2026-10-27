@@ -491,9 +491,12 @@ struct GSGpuBackend::Impl
         std::unique_lock<std::mutex> lock(queueMutex);
         // backpressure: the producers must not run arbitrarily far ahead
         idleCv.wait(lock, [&] { return queue.size() < 50000u || stop; });
+        // the worker only sleeps on an empty queue: whoever made it non-empty has already woken it
+        const bool wake = queue.empty();
         queue.push_back(std::move(command));
         lock.unlock();
-        queueCv.notify_one();
+        if (wake)
+            queueCv.notify_one();
     }
     void drain()
     {
