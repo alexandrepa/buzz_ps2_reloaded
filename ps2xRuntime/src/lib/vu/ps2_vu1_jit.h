@@ -205,20 +205,40 @@ struct Vu1Jit
             vu.m_state.clip = entry.clip;
     }
 
+    // the due entries applied in order, as applyFlag does, with MAC, status and CLIP kept in registers meanwhile
+    // (one entry's status read-modify-write no longer waits for the previous entry's store)
     static VU1_JIT_INLINE void flushFlags(V &vu)
     {
-        while (vu.m_flagCount != 0u)
+        uint32_t count = vu.m_flagCount;
+        uint32_t head = vu.m_flagHead;
+        if (count == 0u || vu.m_flagPipeline[head].readyCycle > vu.m_cycle)
+            return;
+        uint32_t mac = vu.m_state.mac, status = vu.m_state.status, clip = vu.m_state.clip, mask = vu.m_flagMask;
+        do
         {
-            const uint32_t index = vu.m_flagHead;
-            V::FlagPipelineEntry &entry = vu.m_flagPipeline[index];
-            if (entry.readyCycle > vu.m_cycle)
-                break;
-            vu.m_flagHead = static_cast<uint8_t>((vu.m_flagHead + 1u) % V::kMaxFlagEntries);
-            --vu.m_flagCount;
-            applyFlag(vu, entry);
+            V::FlagPipelineEntry &entry = vu.m_flagPipeline[head];
+            if (entry.writesMac)
+                mac = entry.mac;
+            if (entry.writesStatus)
+            {
+                const uint32_t current = entry.status & 0xFu;
+                status = (status & 0xFF0u) | current | ((current | entry.extraSticky) << 6);
+            }
+            if (entry.writesSticky)
+                status = (status & 0x03Fu) | (entry.status & 0xFC0u);
+            if (entry.writesClip)
+                clip = entry.clip;
             entry.valid = false;
-            vu.m_flagMask &= ~(1u << index);
-        }
+            mask &= ~(1u << head);
+            head = (head + 1u) % V::kMaxFlagEntries;
+            --count;
+        } while (count != 0u && vu.m_flagPipeline[head].readyCycle <= vu.m_cycle);
+        vu.m_state.mac = mac;
+        vu.m_state.status = status;
+        vu.m_state.clip = clip;
+        vu.m_flagMask = mask;
+        vu.m_flagHead = static_cast<uint8_t>(head);
+        vu.m_flagCount = static_cast<uint8_t>(count);
     }
 
     // ready stores in issue order (all have latency 1, so ready order is issue order)
@@ -376,13 +396,13 @@ struct Vu1Jit
             return true;
         const int lanes = kDestLanes[dest];
         __m128 vs = _mm_loadu_ps(vu.m_state.vf[FS(instr)]);
-        if (!(NormalInputs & NormalVs) && (abnormalOperandLanes(vs) & lanes) != 0)
-            vs = normalizeLanes(vs); // as execUpper does first; the generic fallback below normalizes the same way
+        if (!(NormalInputs & NormalVs))
+            vs = normalizeLanes(vs); // as execUpper does first (a no-op on normal values and zeros)
         __m128 src;
         if (srcKind == SrcVt)
         {
             src = _mm_loadu_ps(vu.m_state.vf[FT(instr)]);
-            if (!(NormalInputs & NormalSrc) && (abnormalOperandLanes(src) & lanes) != 0)
+            if (!(NormalInputs & NormalSrc))
                 src = normalizeLanes(src);
         }
         else
@@ -397,7 +417,7 @@ struct Vu1Jit
         if (productSum)
         {
             acc = _mm_loadu_ps(vu.m_state.acc);
-            if (!(NormalInputs & NormalAcc) && (abnormalOperandLanes(acc) & lanes) != 0)
+            if (!(NormalInputs & NormalAcc))
                 acc = normalizeLanes(acc);
         }
         __m128 result;
@@ -427,7 +447,9 @@ struct Vu1Jit
         };
         int bad = outOfRangeLanes(result) & lanes;
         int zeroLanes = 0;
-        const int zeroOperand = (zeroMask(vs) | zeroMask(src)) & lanes; // lanes where vs*src is exactly zero
+        int zeroOperand = 0; // lanes where vs*src is exactly zero: only needed below
+        if (bad != 0 || productSum)
+            zeroOperand = (zeroMask(vs) | zeroMask(src)) & lanes;
         if (bad != 0)
         {
             zeroLanes = zeroMask(result) & lanes;
