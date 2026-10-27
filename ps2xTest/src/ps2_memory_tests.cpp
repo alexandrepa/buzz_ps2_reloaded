@@ -912,48 +912,35 @@ void register_ps2_memory_tests()
                      "the synthetic FIFO observation should expire at the next EE scheduling boundary");
         });
 
-        tc.Run("PATH3 mask queues packets until unmask", [](TestCase &t)
+        tc.Run("VIF unmask advances one EOP inside a PATH3 DMA chain", [](TestCase &t)
         {
             PS2Memory mem;
             t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
-
             std::vector<std::vector<uint8_t>> captured;
-            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t size)
             {
-                captured.emplace_back(data, data + sizeBytes);
+                captured.emplace_back(data, data + size);
             });
-
-            std::vector<uint8_t> packetA(16u);
-            std::vector<uint8_t> packetB(16u);
-            for (uint32_t i = 0; i < 16u; ++i)
-            {
-                packetA[i] = static_cast<uint8_t>(0x10u + i);
-                packetB[i] = static_cast<uint8_t>(0x40u + i);
-            }
-
-            const uint32_t setMask = makeVifCmd(0x06u, 0u, 0x8000u);
-            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&setMask), sizeof(setMask));
-            t.IsTrue(mem.isPath3Masked(), "PATH3 mask should be enabled");
-
-            mem.submitGifPacket(GifPathId::Path3, packetA.data(), static_cast<uint32_t>(packetA.size()));
-            mem.submitGifPacket(GifPathId::Path3, packetB.data(), static_cast<uint32_t>(packetB.size()));
-            t.Equals(captured.size(), static_cast<size_t>(0u), "masked PATH3 packets should be queued, not dropped/emitted");
-
-            const uint32_t clearMask = makeVifCmd(0x06u, 0u, 0x0000u);
-            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&clearMask), sizeof(clearMask));
-
-            t.Equals(captured.size(), static_cast<size_t>(2u), "unmask should flush queued PATH3 packets");
-            bool firstOk = true;
-            bool secondOk = true;
-            for (uint32_t i = 0; i < 16u; ++i)
-            {
-                if (captured[0][i] != static_cast<uint8_t>(0x10u + i))
-                    firstOk = false;
-                if (captured[1][i] != static_cast<uint8_t>(0x40u + i))
-                    secondOk = false;
-            }
-            t.IsTrue(firstOk, "first queued PATH3 packet should flush in-order");
-            t.IsTrue(secondOk, "second queued PATH3 packet should flush in-order");
+            const uint64_t wordsA[] = {0x1000000000008001ull, 0xeull, 0x10ull, 0x7full};
+            const uint64_t wordsB[] = {0x1000000000008001ull, 0xeull, 0x40ull, 0x7full};
+            const auto *a = reinterpret_cast<const uint8_t *>(wordsA);
+            const auto *b = reinterpret_cast<const uint8_t *>(wordsB);
+            const std::vector<uint8_t> packetA(a, a + sizeof(wordsA));
+            const std::vector<uint8_t> packetB(b, b + sizeof(wordsB));
+            std::vector<uint8_t> chain = packetA;
+            chain.insert(chain.end(), packetB.begin(), packetB.end());
+            const uint32_t mask = makeVifCmd(0x06u, 0u, 0x8000u);
+            const uint32_t unmask = makeVifCmd(0x06u, 0u, 0u);
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&mask), 4u);
+            mem.submitGifPacket(GifPathId::Path3, chain.data(), chain.size());
+            t.Equals(captured.size(), size_t(0), "masked data should remain queued");
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&unmask), 4u);
+            t.Equals(captured.size(), size_t(1), "one unmask must stop at the first GIF EOP");
+            t.IsTrue(captured.size() == 1 && captured[0] == packetA, "the first draw window sees packet A");
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&mask), 4u);
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&unmask), 4u);
+            t.Equals(captured.size(), size_t(2), "the next unmask resumes the same DMA chain");
+            t.IsTrue(captured.size() == 2 && captured[1] == packetB, "the second draw window sees packet B");
         });
 
         tc.Run("GIF arbiter prioritizes PATH1 then PATH2 then PATH3", [](TestCase &t)

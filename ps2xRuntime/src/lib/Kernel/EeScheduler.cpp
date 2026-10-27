@@ -1374,11 +1374,28 @@ uint32_t EeScheduler::invocationStackTop()
     {
         return existing->second;
     }
+    // Deleted guest threads no longer have callbacks using their stack slots.
+    // Reassign those slots before growing the fixed 1 MiB callback arena; games
+    // routinely create new thread IDs for every movie or streamed resource.
+    for (auto it = m_invocationStackTops.begin(); it != m_invocationStackTops.end(); ++it)
+    {
+        const int previousOwner = static_cast<int32_t>(it->first >> 32u);
+        if (!m_threads.contains(previousOwner))
+        {
+            auto slot = m_invocationStackTops.extract(it);
+            const uint32_t top = slot.mapped();
+            slot.key() = key;
+            m_invocationStackTops.insert(std::move(slot));
+            return top;
+        }
+    }
     constexpr uint32_t kInvocationStackSize = 0x4000u;
     const uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
     if (top == 0u)
     {
-        throw std::runtime_error("EE invocation stack space exhausted");
+        throw std::runtime_error("EE invocation stack space exhausted (thread=" +
+                                 std::to_string(owner->id) + ", depth=" + std::to_string(depth) +
+                                 ", slots=" + std::to_string(m_invocationStackTops.size()) + ")");
     }
     m_invocationStackTops.emplace(key, top);
     return top;
@@ -2114,14 +2131,14 @@ void EeScheduler::processEvent(const EeEvent &event)
             const long value = env ? std::atol(env) : 0;
             return env ? static_cast<uint64_t>(value > 1 ? value : 120) : 0ull;
         }();
+        static auto s_lastVsyncLog = std::chrono::steady_clock::now();
         if (s_vsyncLogEvery != 0u && m_vsyncTick % s_vsyncLogEvery == 0u)
         {
-            static auto s_last = std::chrono::steady_clock::now();
             const auto now = std::chrono::steady_clock::now();
             static uint64_t s_lastFinish = 0, s_lastDrain = 0;
             const uint64_t finish = buzz::g_gsFinishCount.load(std::memory_order_relaxed);
             const uint64_t drain = buzz::g_gsDrainNs.load(std::memory_order_relaxed);
-            const double seconds = std::chrono::duration<double>(now - s_last).count();
+            const double seconds = std::chrono::duration<double>(now - s_lastVsyncLog).count();
             std::fprintf(stderr, "[vsync] game-frames/s=%.1f gs-wait=%.0f%% ",
                          static_cast<double>(finish - s_lastFinish) / seconds,
                          100.0 * static_cast<double>(drain - s_lastDrain) * 1e-9 / seconds);
@@ -2207,10 +2224,10 @@ void EeScheduler::processEvent(const EeEvent &event)
             s_lastDrain = drain;
             std::fprintf(stderr, "[vsync] tick %llu: %.1f VBlank/s pc=0x%x ra=0x%x thread=%d\n",
                          static_cast<unsigned long long>(m_vsyncTick),
-                         120.0 / std::chrono::duration<double>(now - s_last).count(),
+                         static_cast<double>(s_vsyncLogEvery) / seconds,
                          m_runtime.m_debugPc.load(std::memory_order_relaxed),
                          m_runtime.m_debugRa.load(std::memory_order_relaxed), m_currentThreadId);
-            s_last = now;
+            s_lastVsyncLog = now;
         }
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)

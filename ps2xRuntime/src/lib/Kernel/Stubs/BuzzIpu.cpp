@@ -450,7 +450,9 @@ namespace buzz::ipu
                             uint16_t pixel = static_cast<uint16_t>((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10));
                             if (belowTh0)
                                 pixel = 0;
-                            else if (!belowTh1)
+                            else if (belowTh1)
+                                // RGB16's A bit encodes the intermediate
+                                // threshold (RGB32 A=0x40), not full A=0x80.
                                 pixel |= 0x8000u;
                             output.push_back(static_cast<uint8_t>(pixel));
                             output.push_back(static_cast<uint8_t>(pixel >> 8));

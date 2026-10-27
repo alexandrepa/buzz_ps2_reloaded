@@ -9,6 +9,14 @@ namespace buzz
 
 namespace ps2_syscalls
 {
+    float getOsdDisplayAspectRatio()
+    {
+        ensureOsdConfigInitialized();
+        std::lock_guard<std::mutex> lock(g_osd_mutex);
+        // ConfigParam.screenType: 0=4:3, 1=full, 2=16:9 (PS2SDK).
+        return ((g_osd_config_raw >> 1u) & 3u) == 2u ? 16.0f/9.0f : 4.0f/3.0f;
+    }
+
     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         int interlaced = getRegU32(ctx, 4); // $a0 - 0=non-interlaced, 1=interlaced

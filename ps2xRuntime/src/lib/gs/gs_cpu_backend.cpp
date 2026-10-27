@@ -939,6 +939,7 @@ void GSCpuBackend::Enqueue(QueuedCommand &&command)
                                         std::memory_order_relaxed);
         }
         m_queue.push_back(std::move(command));
+        ++m_submittedCommands;
     }
     m_queueCv.notify_one();
 }
@@ -950,7 +951,9 @@ void GSCpuBackend::Drain() const
     const auto t0 = std::chrono::steady_clock::now();
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
-        m_idleCv.wait(lock, [&] { return m_queue.empty() && !m_workerBusy; });
+        // Later submissions must not postpone a presentation/readback forever.
+        const uint64_t fence = m_submittedCommands;
+        m_idleCv.wait(lock, [&] { return m_completedCommands >= fence; });
     }
     // debug: PS2X_DEBUG_DRAIN_STALL=N stalls the caller 3 s on every Nth drain (reproduces a long GS stall)
     static const long s_stallEvery = std::getenv("PS2X_DEBUG_DRAIN_STALL") ? std::atol(std::getenv("PS2X_DEBUG_DRAIN_STALL")) : 0;
@@ -991,6 +994,11 @@ void GSCpuBackend::WorkerLoop()
         ProcessCommands(work);
         if (recording)
             RecordSegmentEnd();
+        {
+            std::lock_guard<std::mutex> lock(m_queueMutex);
+            m_completedCommands += work.size();
+        }
+        m_idleCv.notify_all();
         work.clear();
         buzz::g_gsBusyNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - busyStart).count()),
@@ -1534,7 +1542,10 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
             sourceY = static_cast<uint32_t>(texclut.cov);
         }
 
-        const uint32_t raw = ReadTextureVramUnlocked(tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY); 
+        // CLD reloads palette memory independently of the texture cache. A
+        // palette can share a page with a streamed texture; using its cached
+        // page here kept old colours after a new host upload.
+        const uint32_t raw = ReadVramUnlocked(tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY);
         const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
         if (sixteenBit)
         {
@@ -1591,6 +1602,8 @@ void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t 
 {
     Drain();
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_texturePageCache.Invalidate();
+    g_texCacheGeneration.fetch_add(1u, std::memory_order_release);
     WriteVramUnlocked(psm, base, bw, x, y, value);
 }
 
@@ -2171,6 +2184,8 @@ void GSCpuBackend::ReadRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint3
 void GSCpuBackend::WriteRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                              const uint32_t *in)
 {
+    m_texturePageCache.Invalidate();
+    g_texCacheGeneration.fetch_add(1u, std::memory_order_release);
     if (m_vram && ct32Fast(psm, baseBlock, m_vramSize))
     {
         const Ct32PageTable &t = ct32Table();
@@ -2671,6 +2686,10 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
         return;
 
+    // This is a software read cache, not the GS hardware texture cache. New
+    // uploads must not leave its copied page behind for DecodeTexture/CLUT.
+    m_texturePageCache.Invalidate();
+    g_texCacheGeneration.fetch_add(1u, std::memory_order_release);
     const uint32_t dbp = m_transfer.bitbltbuf.dbp;
     const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
     const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
@@ -2784,6 +2803,8 @@ void GSCpuBackend::PerformLocalToLocalTransfer()
         return;
     }
 
+    m_texturePageCache.Invalidate();
+    g_texCacheGeneration.fetch_add(1u, std::memory_order_release);
     for (uint32_t pixel = 0; pixel < total; ++pixel)
     {
         uint32_t x = pixel % rrw;

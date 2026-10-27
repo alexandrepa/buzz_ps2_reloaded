@@ -65,6 +65,7 @@ namespace
     X(PFNGLBINDTEXTUREPROC, BindTexture)                                                                          \
     X(PFNGLTEXIMAGE2DPROC, TexImage2D)                                                                            \
     X(PFNGLTEXSUBIMAGE2DPROC, TexSubImage2D)                                                                      \
+    X(PFNGLCOPYTEXSUBIMAGE2DPROC, CopyTexSubImage2D)                                                                \
     X(PFNGLTEXPARAMETERIPROC, TexParameteri)                                                                      \
     X(PFNGLACTIVETEXTUREPROC, ActiveTexture)                                                                      \
     X(PFNGLPIXELSTOREIPROC, PixelStorei)                                                                          \
@@ -172,6 +173,8 @@ noperspective in vec4 vColor;
 noperspective in float vFog;
 flat in vec4 vFlat;
 uniform sampler2D uTex;
+uniform sampler2D uDest;
+uniform int uDate, uDatm;
 uniform int uTme, uFst, uTfx, uTcc, uIip, uLinear, uFge, uFba, uPabe, uAtst, uAref, uAtPass;
 uniform ivec2 uTexSize;  // 1 << tw, 1 << th: the space the wrap modes work in
 uniform ivec2 uTexLimit; // size of the bound texture
@@ -197,7 +200,8 @@ vec4 texel(int u, int v)
 }
 vec4 sampleTexture()
 {
-    vec2 uv = uFst != 0 ? vTex.xy : vTex.xy / abs(vTex.z) * vec2(uTexSize);
+    float q = abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0;
+    vec2 uv = uFst != 0 ? vTex.xy : vTex.xy / q * vec2(uTexSize);
     if (uLinear == 0)
         return texel(int(uv.x), int(uv.y));
     vec2 s = uv - 0.5;
@@ -221,6 +225,11 @@ bool alphaPasses(int a)
 }
 void main()
 {
+    if (uDate != 0)
+    {
+        float a = texelFetch(uDest, ivec2(gl_FragCoord.xy), 0).a * 255.0;
+        if ((a >= 128.0) != (uDatm != 0)) discard;
+    }
     vec4 c = floor(uIip != 0 ? vColor : vFlat);
     vec4 o = c;
     if (uTme != 0)
@@ -281,6 +290,18 @@ void main()
         case GS_PSM_Z24: return 0x00FFFFFFu;
         default: return 0x0000FFFFu;
         }
+    }
+
+    bool color16(uint8_t psm) { return psm == GS_PSM_CT16 || psm == GS_PSM_CT16S; }
+    uint32_t unpackColor16(uint32_t p)
+    {
+        return ((p & 31u) << 3u) | (((p >> 5u) & 31u) << 11u) |
+               (((p >> 10u) & 31u) << 19u) | ((p & 0x8000u) << 16u);
+    }
+    uint32_t packColor16(uint32_t p)
+    {
+        return ((p >> 3u) & 31u) | (((p >> 11u) & 31u) << 5u) |
+               (((p >> 19u) & 31u) << 10u) | ((p >> 16u) & 0x8000u);
     }
 
     // GS page (8 KiB) size of a pixel format
@@ -366,7 +387,7 @@ struct GSGpuBackend::Impl
     struct Uniforms
     {
         GLint viewport, tex, tme, fst, tfx, tcc, iip, linear, fge, fba, pabe, atst, aref, atPass, texSize, texLimit, wrap,
-            region, fix, fogColor;
+            region, fix, fogColor, dest, date, datm;
     } u{};
 
     struct RenderTarget
@@ -375,8 +396,10 @@ struct GSGpuBackend::Impl
         uint8_t psm = 0;
         GLuint tex = 0;
         uint32_t width = 0, height = 1024u, used = 0; // rows drawn so far (for write-backs and overlap tests)
+        uint32_t dirtyY0 = 1024u, dirtyY1 = 0u; // rows modified since the last write-back
         bool gpuNewer = false;                        // drawn since the last write-back
         bool vramNewer = false;                       // VRAM written since the last upload
+        uint32_t vramY0 = 1024u, vramY1 = 0u;
         uint32_t pageFirst = 0, pageEnd = 0;
     };
     struct DepthTarget
@@ -432,9 +455,11 @@ struct GSGpuBackend::Impl
     bool haveKey = false;
     std::vector<Vertex> vertices;
     GLuint currentTexture = 0;
+    GLuint feedbackTexture = 0;
+    uint32_t feedbackWidth = 0, feedbackHeight = 0;
     uint32_t currentLimitW = 1, currentLimitH = 1;
 
-    std::atomic<uint64_t> drawCalls{0}, prims{0}, decodes{0}, writeBacks{0}, decodedTexels{0}, rtUploads{0}, missNew{0}, missGen{0};
+    std::atomic<uint64_t> drawCalls{0}, prims{0}, decodes{0}, writeBacks{0}, decodedTexels{0}, rtUploads{0}, missNew{0}, missGen{0}, feedbackCopies{0};
 
     Impl()
     {
@@ -442,6 +467,12 @@ struct GSGpuBackend::Impl
     }
     ~Impl()
     {
+        call([this]
+        {
+            if (glReady) flushBatch();
+            if (feedbackTexture) gl.DeleteTextures(1, &feedbackTexture);
+            feedbackTexture = 0;
+        });
         {
             std::lock_guard<std::mutex> lock(queueMutex);
             stop = true;
@@ -466,8 +497,10 @@ struct GSGpuBackend::Impl
     }
     void drain()
     {
-        std::unique_lock<std::mutex> lock(queueMutex);
-        idleCv.wait(lock, [&] { return (queue.empty() && !busy) || stop; });
+        // Wait for commands submitted before this call, not for global idleness:
+        // the EE/VU producers can keep the queue nonempty indefinitely. In
+        // particular, waiting for idleness here starves host presentation.
+        call([] {});
     }
     // run fn on the GL worker after everything queued, wait for it
     void call(std::function<void()> fn)
@@ -538,10 +571,10 @@ struct GSGpuBackend::Impl
                 const double sec = std::chrono::duration<double>(now - s_last).count();
                 if (sec >= 2.0)
                 {
-                    std::fprintf(stderr, "[gs-gpu] per s: prims=%.0f draws=%.0f decodes=%.0f decodedTexels=%.0f writebacks=%.0f rtUploads=%.0f textures=%zu busy=%.0f%%\n",
+                    std::fprintf(stderr, "[gs-gpu] per s: prims=%.0f draws=%.0f decodes=%.0f decodedTexels=%.0f writebacks=%.0f rtUploads=%.0f feedback=%.0f textures=%zu busy=%.0f%%\n",
                                  prims.exchange(0) / sec, drawCalls.exchange(0) / sec, decodes.exchange(0) / sec,
                                  decodedTexels.exchange(0) / sec, writeBacks.exchange(0) / sec, rtUploads.exchange(0) / sec,
-                                 textures.size(), 100.0 * s_busy / 1e9 / sec);
+                                 feedbackCopies.exchange(0) / sec, textures.size(), 100.0 * s_busy / 1e9 / sec);
                     s_last = now;
                     s_busy = 0;
                 }
@@ -614,8 +647,10 @@ struct GSGpuBackend::Impl
         BUZZ_UNIFORM(aref, "uAref") BUZZ_UNIFORM(atPass, "uAtPass") BUZZ_UNIFORM(texSize, "uTexSize")
         BUZZ_UNIFORM(texLimit, "uTexLimit") BUZZ_UNIFORM(wrap, "uWrap") BUZZ_UNIFORM(region, "uRegion") BUZZ_UNIFORM(fix, "uFix")
         BUZZ_UNIFORM(fogColor, "uFogColor")
+        BUZZ_UNIFORM(dest, "uDest") BUZZ_UNIFORM(date, "uDate") BUZZ_UNIFORM(datm, "uDatm")
 #undef BUZZ_UNIFORM
         gl.Uniform1i(u.tex, 0);
+        gl.Uniform1i(u.dest, 1);
         gl.GenVertexArrays(1, &vao);
         gl.BindVertexArray(vao);
         gl.GenBuffers(1, &vbo);
@@ -643,6 +678,14 @@ struct GSGpuBackend::Impl
             break;
         case Command::Kind::LoadClut:
             cpu.LoadClut(command.tex0, command.texclut);
+            if (textureCaptureLeft)
+                if (FILE *f = std::fopen((textureCapturePrefix + "-transfers.log").c_str(), "a"))
+                {
+                    const auto &t = command.tex0;
+                    std::fprintf(f, "clut tbp=%u cbp=%u cld=%u psm=%u colors=", t.tbp0,t.cbp,t.cld,t.psm);
+                    for (unsigned i=0;i<16;++i) std::fprintf(f,"%08x ",unsigned(cpu.ClutData()[i])|(unsigned(cpu.ClutData()[i+256])<<16));
+                    std::fprintf(f,"\n"); std::fclose(f);
+                }
             texturesDirty = true;
             break;
         case Command::Kind::BeginTransfer:
@@ -652,6 +695,8 @@ struct GSGpuBackend::Impl
             upload(command.data);
             break;
         case Command::Kind::TextureFlush:
+            cpu.TextureFlush();
+            texturesDirty = true;
             break;
         case Command::Kind::Call:
             flushBatch();
@@ -667,7 +712,15 @@ struct GSGpuBackend::Impl
     void beginTransfer(const GSTransferCommand &command)
     {
         transfer = command;
-        const uint32_t dir = command.trxpos.dir;
+        if (textureCaptureLeft)
+            if (FILE *f = std::fopen((textureCapturePrefix + "-transfers.log").c_str(), "a"))
+            {
+                std::fprintf(f,"transfer dir=%u dbp=%u dbw=%u psm=%u x=%u y=%u w=%u h=%u\n",command.direction,command.bitbltbuf.dbp,command.bitbltbuf.dbw,command.bitbltbuf.dpsm,command.trxpos.dsax,command.trxpos.dsay,command.trxreg.rrw,command.trxreg.rrh);
+                std::fclose(f);
+            }
+        // TRXDIR selects host/local transfer direction. TRXPOS.dir only
+        // controls the pixel traversal order for a local copy.
+        const uint32_t dir = command.direction;
         if (dir == 0u) // host -> local: pages written by the coming uploads
         {
             pageRange(command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm,
@@ -699,6 +752,13 @@ struct GSGpuBackend::Impl
 
     void upload(const std::vector<uint8_t> &data)
     {
+        if (textureCaptureLeft)
+            if (FILE *f = std::fopen((textureCapturePrefix + "-transfers.log").c_str(), "a"))
+            {
+                std::fprintf(f,"upload bytes=%zu data=",data.size());
+                for (unsigned i=0;i<std::min<size_t>(64,data.size());++i) std::fprintf(f,"%02x",data[i]);
+                std::fprintf(f,"\n"); std::fclose(f);
+            }
         cpu.UploadImage(data.data(), static_cast<uint32_t>(data.size()));
         vramChanged(transferFirst, transferEnd);
     }
@@ -711,8 +771,21 @@ struct GSGpuBackend::Impl
             pageDirty[page] = 1u;
         texturesDirty = true;
         for (RenderTarget &rt : targets)
-            if (rt.pageFirst < end && first < rt.pageEnd)
-                rt.vramNewer = true;
+            markTargetVram(rt, first, end);
+    }
+    void markTargetVram(RenderTarget &rt, uint32_t first, uint32_t end)
+    {
+        uint32_t pw, ph;
+        pageSize(rt.psm, pw, ph);
+        const uint32_t perRow = std::max(1u, (rt.fbw*64u + pw-1u)/pw);
+        const uint32_t base = rt.fbp;
+        const uint32_t limit = std::min(512u, base + ((rt.height+ph-1u)/ph)*perRow);
+        first = std::max(first, base);
+        end = std::min(end, limit);
+        if (first >= end) return;
+        rt.vramY0 = std::min(rt.vramY0, ((first-base)/perRow)*ph);
+        rt.vramY1 = std::max(rt.vramY1, std::min(rt.height, ((end-base+perRow-1u)/perRow)*ph));
+        rt.vramNewer = true;
     }
     void refreshPage(uint32_t page)
     {
@@ -727,11 +800,26 @@ struct GSGpuBackend::Impl
         }
     }
 
+    bool dirtyRange(const RenderTarget &rt, uint32_t &first, uint32_t &end) const
+    {
+        if (!rt.gpuNewer || rt.dirtyY0 >= rt.dirtyY1)
+            return false;
+        uint32_t pw, ph;
+        pageSize(rt.psm, pw, ph);
+        const uint32_t perRow = std::max<uint32_t>(1u, (rt.fbw * 64u + pw - 1u) / pw);
+        pageRange(GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, rt.psm, rt.dirtyY1, first, end);
+        first = std::min<uint32_t>(512u, first + (rt.dirtyY0 / ph) * perRow);
+        return first < end;
+    }
+
     bool overlapsTargets(uint32_t first, uint32_t end) const
     {
         for (const RenderTarget &rt : targets)
-            if (rt.pageFirst < end && first < rt.pageEnd)
+        {
+            uint32_t dirtyFirst, dirtyEnd;
+            if (dirtyRange(rt, dirtyFirst, dirtyEnd) && dirtyFirst < end && first < dirtyEnd)
                 return true;
+        }
         return false;
     }
 
@@ -740,15 +828,28 @@ struct GSGpuBackend::Impl
         if (!rt.gpuNewer || rt.used == 0u)
             return;
         flushBatch();
-        std::vector<uint32_t> pixels(static_cast<size_t>(rt.width) * rt.used);
+        uint32_t dirtyFirst, dirtyEnd;
+        if (!dirtyRange(rt, dirtyFirst, dirtyEnd))
+            return;
+        const uint32_t rows = rt.dirtyY1 - rt.dirtyY0;
+        std::vector<uint32_t> pixels(static_cast<size_t>(rt.width) * rows);
         bindFramebuffer(rt.tex, 0);
         gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
-        gl.ReadPixels(0, 0, rt.width, rt.used, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-        cpu.WriteRect(rt.psm, GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, 0, 0, rt.width, rt.used, pixels.data());
+        gl.ReadPixels(0, rt.dirtyY0, rt.width, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        if (color16(rt.psm))
+            for (uint32_t &p : pixels) p=packColor16(p);
+        cpu.WriteRect(rt.psm, GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, 0, rt.dirtyY0, rt.width, rows, pixels.data());
+        rt.dirtyY0 = rt.height;
+        rt.dirtyY1 = 0;
+        // Different GPU textures can represent the same PS2 VRAM (another
+        // base, stride or format). They must observe this write on reuse.
+        for (RenderTarget &other : targets)
+            if (&other != &rt)
+                markTargetVram(other, dirtyFirst, dirtyEnd);
         rt.gpuNewer = false;
         writeBacks.fetch_add(1u, std::memory_order_relaxed);
         // the write-back is VRAM content too (textures reading it are decoded again)
-        for (uint32_t page = rt.pageFirst; page < rt.pageEnd; ++page)
+        for (uint32_t page = dirtyFirst; page < dirtyEnd; ++page)
             pageDirty[page] = 1u;
         texturesDirty = true;
     }
@@ -756,21 +857,57 @@ struct GSGpuBackend::Impl
     void writeBackOverlapping(uint32_t first, uint32_t end)
     {
         for (RenderTarget &rt : targets)
-            if (rt.pageFirst < end && first < rt.pageEnd)
+        {
+            uint32_t dirtyFirst, dirtyEnd;
+            if (dirtyRange(rt, dirtyFirst, dirtyEnd) && dirtyFirst < end && first < dirtyEnd)
                 writeBack(rt);
+        }
     }
 
-    void uploadTarget(RenderTarget &rt)
+    void uploadTarget(RenderTarget &rt, uint32_t y0, uint32_t y1)
     {
         flushBatch();
-        std::vector<uint32_t> pixels(static_cast<size_t>(rt.width) * rt.height);
-        cpu.ReadRect(rt.psm, GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, 0, 0, rt.width, rt.height, pixels.data());
+        const uint32_t rows = y1-y0;
+        std::vector<uint32_t> pixels(static_cast<size_t>(rt.width)*rows);
+        cpu.ReadRect(rt.psm, GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, 0, y0, rt.width, rows, pixels.data());
+        if (color16(rt.psm))
+            for (uint32_t &p : pixels) p=unpackColor16(p);
         rtUploads.fetch_add(1u, std::memory_order_relaxed);
         gl.BindTexture(GL_TEXTURE_2D, rt.tex);
-        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, rt.width, rt.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, rt.width, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
         currentTexture = 0;
-        rt.gpuNewer = false;
-        rt.vramNewer = false;
+        if (y0 == rt.vramY0) rt.vramY0 = y1;
+        else if (y1 == rt.vramY1) rt.vramY1 = y0;
+        // A middle interval can leave two dirty ranges. Keep their enclosing
+        // interval conservatively; a subsequent sync will retain GPU writes.
+        rt.vramNewer = rt.vramY0 < rt.vramY1;
+        if (!rt.vramNewer) { rt.vramY0=rt.height; rt.vramY1=0u; }
+    }
+
+    void syncTarget(RenderTarget &rt, uint32_t y0=0u, uint32_t y1=1024u)
+    {
+        y0=std::min(y0,rt.height); y1=std::min(y1,rt.height);
+        if (y0 >= y1) return;
+        uint32_t first, end, pw, ph;
+        pageSize(rt.psm,pw,ph);
+        const uint32_t perRow=std::max(1u,(rt.fbw*64u+pw-1u)/pw);
+        pageRange(GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, rt.psm, y1, first, end);
+        first=std::min(512u,first+(y0/ph)*perRow);
+        for (RenderTarget &other : targets)
+        {
+            uint32_t dirtyFirst, dirtyEnd;
+            if (&other != &rt && dirtyRange(other, dirtyFirst, dirtyEnd) && dirtyFirst < end && first < dirtyEnd)
+                writeBack(other);
+        }
+        const uint32_t uploadY0=std::max(y0,rt.vramY0), uploadY1=std::min(y1,rt.vramY1);
+        if (rt.vramNewer && uploadY0 < uploadY1)
+        {
+            // Palette uploads commonly touch unused rows of a cached target.
+            // Preserve unrelated GPU rows in place, without a full readback.
+            if (rt.gpuNewer && rt.dirtyY0 < uploadY1 && uploadY0 < rt.dirtyY1)
+                writeBack(rt);
+            uploadTarget(rt,uploadY0,uploadY1);
+        }
     }
 
     // ---------------------------------------------------------------- targets
@@ -791,8 +928,10 @@ struct GSGpuBackend::Impl
         gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, rt.width, rt.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         currentTexture = 0;
         pageRange(GSInternal::framePageBaseToBlock(fbp), rt.fbw, psm, 1u, rt.pageFirst, rt.pageEnd);
+        rt.vramNewer = true;
+        rt.vramY0 = 0u; rt.vramY1 = rt.height;
         targets.push_back(rt);
-        uploadTarget(targets.back());
+        syncTarget(targets.back());
         return targets.back();
     }
 
@@ -846,6 +985,106 @@ struct GSGpuBackend::Impl
         }
     }
 
+    unsigned textureCaptureLeft = 0, textureCaptureIndex = 0;
+    std::unordered_map<uint64_t, bool> textureCaptureSeen;
+    std::string textureCapturePrefix;
+
+    void armTextureCapture()
+    {
+        const char *prefix = std::getenv("PS2X_GS_TEX_CAPTURE");
+        if (!prefix) return;
+        if (FILE *f = std::fopen(prefix, "r"))
+        {
+            unsigned count = 64;
+            std::fscanf(f, "%u", &count);
+            std::fclose(f);
+            std::remove(prefix);
+            textureCaptureLeft = std::min(count, 1000u);
+            textureCaptureSeen.clear();
+            textureCapturePrefix = prefix;
+            std::fprintf(stderr, "[texture-capture] armed %u textures: %s\n", textureCaptureLeft, prefix);
+        }
+    }
+
+    void captureTexture(const GSDrawState &state, const TextureKey &key)
+    {
+        if (!textureCaptureLeft) return;
+        const uint64_t hash = hashBytes(reinterpret_cast<const uint8_t *>(&key), sizeof(key));
+        if (!textureCaptureSeen.emplace(hash, true).second) return;
+        --textureCaptureLeft;
+        const auto &t = state.context.tex0;
+        const uint32_t w = 1u << std::min<unsigned>(t.tw, 10), h = 1u << std::min<unsigned>(t.th, 10);
+        std::vector<uint32_t> pixels(static_cast<size_t>(w)*h);
+        cpu.DecodeTexture(state, pixels.data());
+        char suffix[180];
+        std::snprintf(suffix, sizeof(suffix), "_%04u_tbp%u_psm%u_%ux%u_cb%u",
+                      textureCaptureIndex++, t.tbp0, t.psm, w, h, t.cbp);
+        const std::string base = textureCapturePrefix + suffix;
+        if (FILE *f = std::fopen((base + ".ppm").c_str(), "wb"))
+        {
+            std::fprintf(f, "P6\n%u %u\n255\n", w*2, h);
+            for (uint32_t y = 0; y < h; ++y)
+            {
+                for (uint32_t x = 0; x < w; ++x)
+                {
+                    const uint32_t p = pixels[y*w+x];
+                    const uint8_t rgb[] = {uint8_t(p),uint8_t(p>>8),uint8_t(p>>16)};
+                    std::fwrite(rgb, 3, 1, f);
+                }
+                for (uint32_t x = 0; x < w; ++x)
+                {
+                    const uint8_t a = std::min(255u, (pixels[y*w+x]>>24)*2u);
+                    const uint8_t rgb[] = {a,a,a};
+                    std::fwrite(rgb, 3, 1, f);
+                }
+            }
+            std::fclose(f);
+        }
+        if (FILE *f = std::fopen((base + ".vram").c_str(), "wb"))
+        {
+            uint32_t first, end;
+            pageRange(t.tbp0, t.tbw, t.psm, h, first, end);
+            const uint32_t range[] = {first*8192u, (end-first)*8192u};
+            std::fwrite(range, sizeof(range), 1, f);
+            std::fwrite(vram + range[0], range[1], 1, f);
+            std::fclose(f);
+        }
+        if (FILE *f = std::fopen((base + ".state").c_str(), "wb"))
+        {
+            std::fwrite(&state, sizeof(state), 1, f);
+            std::fwrite(cpu.ClutData(), 1024, 1, f);
+            std::fclose(f);
+        }
+    }
+
+    // Reading from the colour attachment being rendered is undefined in GL 3.3.
+    // Copy on the GPU after earlier primitives have been flushed, before binding
+    // the attachment for the next draw. No framebuffer readback is needed.
+    GLuint snapshotFeedback(const RenderTarget &rt, uint32_t x0=0u, uint32_t y0=0u,
+                            uint32_t x1=UINT32_MAX, uint32_t y1=UINT32_MAX)
+    {
+        bindFramebuffer(rt.tex, 0);
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+        gl.ActiveTexture(GL_TEXTURE0);
+        if (!feedbackTexture) gl.GenTextures(1, &feedbackTexture);
+        gl.BindTexture(GL_TEXTURE_2D, feedbackTexture);
+        if (feedbackWidth != rt.width || feedbackHeight != rt.height)
+        {
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, rt.width, rt.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            feedbackWidth = rt.width; feedbackHeight = rt.height;
+        }
+        x0=std::min(x0,rt.width); x1=std::min(x1,rt.width);
+        y0=std::min(y0,rt.height); y1=std::min(y1,rt.height);
+        if (x0 < x1 && y0 < y1)
+        {
+            gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x0, y0, x1-x0, y1-y0);
+            feedbackCopies.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return feedbackTexture;
+    }
+
     // ---------------------------------------------------------------- textures
     // texture for the draw's TEX0: a render target sampled in place, or a decoded (cached) copy of VRAM
     GLuint resolveTexture(const GSDrawState &state, uint32_t &limitW, uint32_t &limitH)
@@ -860,10 +1099,24 @@ struct GSGpuBackend::Impl
                 continue;
             if (tex.psm == rt.psm && (tex.tbp0 & 31u) == 0u && tex.tbp0 / 32u == rt.fbp && tex.tbw == rt.fbw)
             {
-                if (rt.vramNewer)
-                    uploadTarget(rt);
+                syncTarget(rt,0u,1u << th);
+                if (tex.psm != GS_PSM_CT32)
+                {
+                    // CPU decoding expands packed RGB16 and applies TEXA to
+                    // RGB16/RGB24. A raw colour attachment has neither TEXA
+                    // substitution nor the implicit RGB16 quantization.
+                    writeBack(rt);
+                    break;
+                }
                 limitW = rt.width;
                 limitH = rt.height;
+                if (rt.fbp == state.context.frame.fbp && rt.fbw == std::max<uint32_t>(1u, state.context.frame.fbw) &&
+                    rt.psm == state.context.frame.psm)
+                {
+                    syncTarget(rt);
+                    flushBatch();
+                    return snapshotFeedback(rt);
+                }
                 return rt.tex;
             }
             writeBack(rt); // reinterpreted: decode it from VRAM
@@ -901,6 +1154,7 @@ struct GSGpuBackend::Impl
             content = (content ^ pageHash[page]) * 0x100000001B3ull + page;
         }
         k.contentHash = content;
+        captureTexture(state, k);
         CachedTexture &entry = textures[k];
         const bool valid = entry.tex != 0;
         if (!valid)
@@ -960,8 +1214,10 @@ struct GSGpuBackend::Impl
             unsupported(0);
             return;
         }
-        if (((ctx.test >> 14) & 1u) != 0u)
-            unsupported(1);
+        // DATE observes destination alpha before each primitive. A preceding
+        // primitive may have changed it, even when every draw register matches.
+        if (((ctx.test >> 14) & 1u) != 0u && ctx.frame.psm != GS_PSM_CT24)
+            flushBatch();
 
         DrawKey k{};
         k.fbp = ctx.frame.fbp;
@@ -988,7 +1244,8 @@ struct GSGpuBackend::Impl
         k.colclamp = static_cast<uint32_t>(state.colclamp & 1u);
         if (k.tme)
         {
-            if (texturesDirty || !haveKey || !key.tme || std::memcmp(&lastTex0, &ctx.tex0, sizeof(lastTex0)) != 0 ||
+            if (texturesDirty || !haveKey || !key.tme || (feedbackTexture && lastTexName == feedbackTexture) ||
+                std::memcmp(&lastTex0, &ctx.tex0, sizeof(lastTex0)) != 0 ||
                 std::memcmp(&lastTexa, &state.texa, sizeof(lastTexa)) != 0)
             {
                 lastTexName = resolveTexture(state, lastLimitW, lastLimitH);
@@ -1015,18 +1272,38 @@ struct GSGpuBackend::Impl
 
         // frame and depth targets (created on first use, from VRAM)
         RenderTarget &rt = target(k.fbp, k.fbw, static_cast<uint8_t>(k.fpsm));
-        if (rt.vramNewer)
-            uploadTarget(rt); // flushes the batch first
-        rt.gpuNewer = true;
+        syncTarget(rt,ctx.scissor.y0,uint32_t(ctx.scissor.y1)+1u); // synchronize only rows the draw can access
 
         const int ofx = ctx.xyoffset.ofx >> 4, ofy = ctx.xyoffset.ofy >> 4;
         // rows the primitive can touch (bottom vertex, clipped by the scissor): the target's extent in VRAM
         {
-            float maxY = 0.0f;
+            float minY = static_cast<float>(rt.height), maxY = 0.0f;
             for (int i = 0; i < (sprite ? 2 : 3); ++i)
-                maxY = std::max(maxY, batch.vertices[i].y - static_cast<float>(ofy));
+            {
+                const float y = batch.vertices[i].y - static_cast<float>(ofy);
+                minY = std::min(minY, y);
+                maxY = std::max(maxY, y);
+            }
+            // Integer bottom edges are exclusive, as in the emitted triangles.
+            // Counting an extra row crosses a whole GS page at a buffer boundary
+            // and needlessly invalidates the next frame buffer.
+            const float bottom = sprite ? std::max(float(static_cast<int>(maxY)), float(static_cast<int>(minY) + 1))
+                                        : std::ceil(maxY);
             const uint32_t rows = std::min<uint32_t>(
-                std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, maxY)) + 1u, static_cast<uint32_t>(k.sy1) + 1u), rt.height);
+                std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, bottom)), static_cast<uint32_t>(k.sy1) + 1u), rt.height);
+            const uint32_t firstRow = std::max<uint32_t>(static_cast<uint32_t>(std::max(0.0f, minY)), k.sy0);
+            if (firstRow < rows)
+            {
+                // Dirty GPU rows are kept as one enclosing interval. Growing
+                // it across a pending VRAM upload would later write stale
+                // pixels from the gap over that upload. Synchronize the gap
+                // before including it, even when it is outside this scissor.
+                if (rt.vramNewer && rt.gpuNewer)
+                    syncTarget(rt, std::min(rt.dirtyY0, firstRow), std::max(rt.dirtyY1, rows));
+                rt.dirtyY0 = std::min(rt.dirtyY0, firstRow);
+                rt.dirtyY1 = std::max(rt.dirtyY1, rows);
+                rt.gpuNewer = true;
+            }
             if (rows > rt.used)
             {
                 rt.used = rows;
@@ -1050,7 +1327,13 @@ struct GSGpuBackend::Impl
                 out.g = v.g;
                 out.b = v.b;
                 out.a = v.a;
-                if (k.fst)
+                if (!k.tme)
+                {
+                    // Unused STQ can contain arbitrary floats. Do not feed
+                    // them into the hardware interpolator for a solid draw.
+                    out.s=out.t=0.0f; out.q=1.0f;
+                }
+                else if (k.fst)
                 {
                     out.s = static_cast<float>(v.u) / 16.0f;
                     out.t = static_cast<float>(v.v) / 16.0f;
@@ -1091,8 +1374,8 @@ struct GSGpuBackend::Impl
             }
             else
             {
-                const float q0 = std::fabs(v0.q) < 1e-30f ? 1e-30f : std::fabs(v0.q);
-                const float q1 = std::fabs(v1.q) < 1e-30f ? 1e-30f : std::fabs(v1.q);
+                const float q0 = std::fabs(v0.q) > 1e-8f ? v0.q : 1.0f;
+                const float q1 = std::fabs(v1.q) > 1e-8f ? v1.q : 1.0f;
                 u0 = v0.s / q0;
                 vv0 = v0.t / q0;
                 u1 = v1.s / q1;
@@ -1210,6 +1493,27 @@ struct GSGpuBackend::Impl
             unsupported(4);
         if (!k.colclamp)
             unsupported(5);
+        // Also guard a cached texture when only FRAME changed since resolution.
+        const bool date = ((k.test >> 14) & 1u) != 0u && rt.psm != GS_PSM_CT24;
+        uint32_t copyX0=0u, copyY0=0u, copyX1=rt.width, copyY1=rt.height;
+        if (date && !(k.tme && (k.texName == rt.tex || (feedbackTexture && k.texName == feedbackTexture))))
+        {
+            // DATE fetches only the pixels covered by this primitive. A small
+            // mask should not copy an entire 1024-row colour attachment.
+            float x0=float(rt.width), y0=float(rt.height), x1=0.0f, y1=0.0f;
+            for (const Vertex &v : vertices)
+            {
+                x0=std::min(x0,v.x); y0=std::min(y0,v.y);
+                x1=std::max(x1,v.x); y1=std::max(y1,v.y);
+            }
+            copyX0=std::max<uint32_t>(k.sx0,uint32_t(std::max(0.0f,std::floor(x0))));
+            copyY0=std::max<uint32_t>(k.sy0,uint32_t(std::max(0.0f,std::floor(y0))));
+            copyX1=std::min<uint32_t>(uint32_t(k.sx1)+1u,uint32_t(std::max(0.0f,std::ceil(x1))));
+            copyY1=std::min<uint32_t>(uint32_t(k.sy1)+1u,uint32_t(std::max(0.0f,std::ceil(y1))));
+        }
+        const GLuint destinationCopy = date ? snapshotFeedback(rt,copyX0,copyY0,copyX1,copyY1) : 0;
+        const GLuint sampledTexture = k.tme && k.texName == rt.tex ?
+            (destinationCopy ? destinationCopy : snapshotFeedback(rt)) : k.texName;
         bindFramebuffer(rt.tex, dt.tex);
         gl.Viewport(0, 0, rt.width, rt.height);
         gl.Enable(GL_SCISSOR_TEST);
@@ -1223,12 +1527,20 @@ struct GSGpuBackend::Impl
         gl.Uniform1i(u.fge, k.fge);
         gl.Uniform1i(u.fba, k.fba);
         gl.Uniform1i(u.pabe, k.pabe);
+        gl.Uniform1i(u.date, date);
+        gl.Uniform1i(u.datm, (k.test >> 15) & 1u);
+        if (date)
+        {
+            gl.ActiveTexture(GL_TEXTURE1);
+            gl.BindTexture(GL_TEXTURE_2D, destinationCopy);
+        }
+        gl.ActiveTexture(GL_TEXTURE0);
         gl.Uniform3f(u.fogColor, static_cast<float>(k.fogRgb & 0xFF), static_cast<float>((k.fogRgb >> 8) & 0xFF),
                      static_cast<float>((k.fogRgb >> 16) & 0xFF));
         if (k.tme)
         {
             gl.ActiveTexture(GL_TEXTURE0);
-            gl.BindTexture(GL_TEXTURE_2D, k.texName);
+            gl.BindTexture(GL_TEXTURE_2D, sampledTexture);
             gl.Uniform1i(u.tfx, k.tfx);
             gl.Uniform1i(u.tcc, k.tcc);
             gl.Uniform1i(u.linear, k.linear);
@@ -1238,6 +1550,8 @@ struct GSGpuBackend::Impl
             gl.Uniform4i(u.region, static_cast<int>((k.clamp >> 4) & 0x3FFu), static_cast<int>((k.clamp >> 14) & 0x3FFu),
                          static_cast<int>((k.clamp >> 24) & 0x3FFu), static_cast<int>((k.clamp >> 34) & 0x3FFu));
         }
+        else
+            gl.BindTexture(GL_TEXTURE_2D, 0); // no stale render-target binding for an untextured draw
         const uint32_t C = (k.alpha >> 4) & 3u;
         gl.Uniform1f(u.fix, k.abe && C == 2u ? static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f : -1.0f);
         setBlend(k);
@@ -1369,9 +1683,65 @@ struct GSGpuBackend::Impl
         }
     }
 
+    // Optional on-demand capture, performed on the GL worker after pending draws.
+    // Create the file named by PS2X_GS_GPU_DIAG to request a dump with that prefix.
+    void dumpPresentation(const GSPresentationRequest &request)
+    {
+        const char *prefix = std::getenv("PS2X_GS_GPU_DIAG");
+        if (!prefix)
+            return;
+        static uint64_t lastTick = 0;
+        if (request.vsyncTick < lastTick + 60u)
+            return;
+        lastTick = request.vsyncTick;
+        FILE *trigger = std::fopen(prefix, "rb");
+        if (!trigger)
+            return;
+        std::fclose(trigger);
+        std::remove(prefix);
+        const std::string base(prefix);
+        FILE *meta = std::fopen((base + ".txt").c_str(), "w");
+        if (!meta)
+            return;
+        std::fprintf(meta, "tick=%llu pmode=%llx smode2=%llx dispfb1=%llx display1=%llx dispfb2=%llx display2=%llx preferred=%u src=%u/%u/%u dest=%u\n",
+                     (unsigned long long)request.vsyncTick, (unsigned long long)request.pmode,
+                     (unsigned long long)request.smode2, (unsigned long long)request.dispfb1,
+                     (unsigned long long)request.display1, (unsigned long long)request.dispfb2,
+                     (unsigned long long)request.display2, request.hasPreferredSource,
+                     request.preferredSource.fbp, request.preferredSource.fbw, request.preferredSource.psm,
+                     request.preferredDestFbp);
+        for (auto &rt : targets)
+        {
+            std::fprintf(meta, "target fbp=%u fbw=%u psm=%u used=%u gpuNewer=%u vramNewer=%u pages=%u..%u\n",
+                         rt.fbp, rt.fbw, rt.psm, rt.used, rt.gpuNewer, rt.vramNewer, rt.pageFirst, rt.pageEnd);
+            if (!rt.used)
+                continue;
+            std::vector<uint32_t> pixels(static_cast<size_t>(rt.width) * rt.used);
+            bindFramebuffer(rt.tex, 0);
+            gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+            gl.ReadPixels(0, 0, rt.width, rt.used, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            const std::string path = base + "_fb" + std::to_string(rt.fbp) + "_w" + std::to_string(rt.fbw) +
+                                     "_psm" + std::to_string(rt.psm) + ".ppm";
+            if (FILE *f = std::fopen(path.c_str(), "wb"))
+            {
+                std::fprintf(f, "P6\n%u %u\n255\n", rt.width, rt.used);
+                for (uint32_t pixel : pixels)
+                {
+                    const uint8_t rgb[] = {uint8_t(pixel), uint8_t(pixel >> 8), uint8_t(pixel >> 16)};
+                    std::fwrite(rgb, 3, 1, f);
+                }
+                std::fclose(f);
+            }
+        }
+        std::fclose(meta);
+        std::fprintf(stderr, "[gs-gpu] presentation dump: %s\n", prefix);
+    }
+
     PresentationFrame present(const GSPresentationRequest &request)
     {
         flushBatch();
+        armTextureCapture();
+        dumpPresentation(request);
         // write back the targets the display circuits read
         const uint32_t fbps[3] = {static_cast<uint32_t>(request.dispfb1 & 0x1FFu), static_cast<uint32_t>(request.dispfb2 & 0x1FFu),
                                   request.hasPreferredSource ? request.preferredSource.fbp : 0xFFFFFFFFu};
@@ -1443,7 +1813,12 @@ void GSGpuBackend::Reset()
                 m->vertices.clear();
                 m->haveKey = false;
                 for (auto &rt : m->targets)
-                    if (m->glReady) m->uploadTarget(rt);
+                {
+                    rt.gpuNewer = false;
+                    rt.dirtyY0 = rt.height; rt.dirtyY1 = 0u;
+                    rt.vramY0 = 0u; rt.vramY1 = rt.height;
+                    if (m->glReady) m->uploadTarget(rt,0u,rt.height);
+                }
                 m->texturesDirty = true; });
 }
 
@@ -1470,7 +1845,7 @@ void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
     c.kind = Impl::Command::Kind::BeginTransfer;
     c.transfer = command;
     m->enqueue(std::move(c));
-    if (command.trxpos.dir == 1u) // local -> host: the data is read right after
+    if (command.direction == 1u) // local -> host: the data is read right after
         m->drain();
 }
 

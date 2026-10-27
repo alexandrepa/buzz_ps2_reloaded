@@ -333,7 +333,7 @@ public:
     const uint8_t *getVU0Data() const { return m_vu0Data; }
 
     bool isPath3Masked() const { return m_path3Masked; }
-    void flushMaskedPath3Packets(bool drainImmediately = true);
+    void flushMaskedPath3Packets(bool drainImmediately = true, bool singlePacket = false);
 
     void submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately = true, bool path2DirectHl = false);
     void processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount);
@@ -411,6 +411,7 @@ public:
     uint32_t m_vif1PendingPath2ImageQwc = 0u;
     bool m_vif1PendingPath2DirectHl = false;
     std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
+    uint32_t m_path3MaskedOffset = 0u;
 
     struct PendingTransfer
     {

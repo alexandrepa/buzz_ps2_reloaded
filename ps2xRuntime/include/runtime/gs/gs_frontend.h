@@ -232,8 +232,8 @@ private:
     uint64_t m_nativeImageUploadCount = 0;
     uint64_t m_nativePackedGIFPacketCount = 0;
 
-    static constexpr size_t kDebugHistoryCapacity = 512;
-    std::array<GSDebugHistoryEntry, kDebugHistoryCapacity> m_debugHistory{};
+    static constexpr size_t kDebugHistoryCapacity = 65536;
+    std::vector<GSDebugHistoryEntry> m_debugHistory;
     size_t m_debugHistoryWrite = 0;
     size_t m_debugHistoryCount = 0;
     uint64_t m_debugNextSeq = 1;

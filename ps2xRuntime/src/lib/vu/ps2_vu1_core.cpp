@@ -944,13 +944,28 @@ void VU1Interpreter::progressXgkick()
                 tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
             else if (format == 1u)
                 tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
-            else if (format == 2u)
-                tagBytes += static_cast<uint64_t>(nloop) * 16u;
             else
             {
-                reportReservedInstruction(false, 0xFFFFFFF8u);
-                m_xgkick.active = false;
-                return;
+                // GIF FLG=3 is IMAGE2, with the same qword count as IMAGE.
+                tagBytes += static_cast<uint64_t>(nloop) * 16u;
+                if (format == 3u)
+                {
+                    static const char *prefix = std::getenv("PS2X_GIF_IMAGE2_DUMP");
+                    static unsigned captures = 0;
+                    if (prefix && captures < 4u)
+                    {
+                        char path[1024];
+                        std::snprintf(path, sizeof(path), "%s_%u.bin", prefix, captures++);
+                        if (FILE *f = std::fopen(path, "wb"))
+                        {
+                            std::fwrite(m_activeVuData, m_activeVuDataSize, 1, f);
+                            std::fclose(f);
+                        }
+                        std::fprintf(stderr, "[gif-image2] pc=%x src=%x offset=%x tag=%016llx vu-data=%s\n",
+                                     m_state.pc, m_xgkick.sourceAddress, qwordOffset,
+                                     static_cast<unsigned long long>(tagLo), path);
+                    }
+                }
             }
 
             if (tagBytes > XgkickPipeline::kBufferSize - qwordOffset)

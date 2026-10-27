@@ -15,6 +15,7 @@
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
+#include "Kernel/Syscalls/System.h"
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -52,7 +53,7 @@ static constexpr int HOST_WINDOW_WIDTH = 960;
 static constexpr int HOST_WINDOW_HEIGHT = 544;
 #else
 static constexpr int HOST_WINDOW_WIDTH = FB_WIDTH;
-static constexpr int HOST_WINDOW_HEIGHT = DEFAULT_DISPLAY_HEIGHT;
+static constexpr int HOST_WINDOW_HEIGHT = FB_WIDTH * 3 / 4;
 #endif
 struct ElfHeader
 {
@@ -459,6 +460,44 @@ namespace
                                 std::fclose(f);
                                 reply = "ok " + std::to_string(w) + " " + std::to_string(h);
                             }
+                    }
+                    else if (cmd == "ramdump")
+                    {
+                        std::string path;
+                        line >> path;
+                        if (FILE *f = std::fopen(path.c_str(), "wb"))
+                        {
+                            std::fwrite(rt->memory().getRDRAM(), PS2_RAM_SIZE, 1, f);
+                            std::fclose(f);
+                            reply = "ok";
+                        }
+                    }
+                    else if (cmd == "gstrace")
+                    {
+                        rt->gs().clearDebugHistory();
+                        rt->gs().setDebugHistoryPaused(false);
+                        reply = "ok";
+                    }
+                    else if (cmd == "gsdump")
+                    {
+                        std::string path;
+                        line >> path;
+                        rt->gs().setDebugHistoryPaused(true);
+                        const auto state = rt->gs().getDebugSnapshot();
+                        const auto history = rt->gs().getDebugHistory();
+                        // Uploaded texture memory, not a framebuffer/depth readback:
+                        // avoid changing GPU cache state while diagnosing an asset.
+                        const uint32_t header[] = {0x31444742u, sizeof(state), sizeof(GSDebugHistoryEntry),
+                                                   static_cast<uint32_t>(history.size()), PS2_GS_VRAM_SIZE, 1u};
+                        if (FILE *f = std::fopen(path.c_str(), "wb"))
+                        {
+                            std::fwrite(header, sizeof(header), 1, f);
+                            std::fwrite(&state, sizeof(state), 1, f);
+                            std::fwrite(history.data(), sizeof(GSDebugHistoryEntry), history.size(), f);
+                            std::fwrite(rt->memory().getGSVRAM(), PS2_GS_VRAM_SIZE, 1, f);
+                            std::fclose(f);
+                            reply = "ok " + std::to_string(history.size());
+                        }
                     }
                     else if (cmd == "read")
                     {
@@ -2601,9 +2640,11 @@ void PS2Runtime::run()
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-        const float dstWidth = srcWidth * scale;
-        const float dstHeight = srcHeight * scale;
+        // GS buffers use non-square TV pixels (e.g. PAL 640x512). Fit the
+        // console's display aspect rather than the ratio of stored samples.
+        const float aspect = ps2_syscalls::getOsdDisplayAspectRatio();
+        const float dstHeight = std::min(screenWidth / aspect, screenHeight);
+        const float dstWidth = dstHeight * aspect;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         const Rectangle dstRect{
             (screenWidth - dstWidth) * 0.5f,

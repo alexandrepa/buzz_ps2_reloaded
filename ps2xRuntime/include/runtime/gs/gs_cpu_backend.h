@@ -86,6 +86,8 @@ private:
     mutable std::condition_variable m_queueCv;
     mutable std::condition_variable m_idleCv;
     std::vector<QueuedCommand> m_queue;
+    uint64_t m_submittedCommands = 0; // guarded by m_queueMutex
+    uint64_t m_completedCommands = 0;
     bool m_workerBusy = false;
     bool m_stopWorker = false;
 

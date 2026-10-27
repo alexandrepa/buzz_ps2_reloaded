@@ -314,6 +314,8 @@ bool GS::isDebugHistoryPaused() const
 void GS::setDebugHistoryPaused(bool paused)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (!paused && m_debugHistory.empty())
+        m_debugHistory.resize(kDebugHistoryCapacity);
     m_debugHistoryPaused = paused;
 }
 
@@ -662,6 +664,21 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!data || sizeBytes < 16 || !m_backend)
         return;
 
+    // Optional bounded packet capture for comparing the guest DMA stream with
+    // an emulator GS dump. gstrace arms it together with the register history.
+    if (const char *path = std::getenv("PS2X_GIF_CAPTURE"))
+    {
+        static uint32_t captured = 0;
+        if (!m_debugHistoryPaused && captured < 128u)
+            if (FILE *f = std::fopen(path, captured ? "ab" : "wb"))
+            {
+                std::fwrite(&sizeBytes, sizeof(sizeBytes), 1, f);
+                std::fwrite(data, sizeBytes, 1, f);
+                std::fclose(f);
+                ++captured;
+            }
+    }
+
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;
 
@@ -704,7 +721,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);
 
         bool pre = ((tagLo >> 46) & 1) != 0;
-        if (pre)
+        if (pre && flg == GIF_FMT_PACKED && nloop != 0u)
         {
             writeRegisterUnlocked(GS_REG_PRIM, (tagLo >> 47) & 0x7FF);
         }
@@ -743,7 +760,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             if ((nloop * nreg) & 1)
                 offset += 8;
         }
-        else if (flg == GIF_FMT_IMAGE)
+        else if (flg >= GIF_FMT_IMAGE) // IMAGE and IMAGE2
         {
             uint32_t imageBytes = nloop * 16;
             if (offset + imageBytes > sizeBytes)
@@ -770,7 +787,7 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         recordGifTagDebugEventUnlocked(sizeBytes, tag.nloop, GIF_FMT_PACKED, tag.nreg);
 
         const bool pre = ((tag.lo >> 46u) & 1u) != 0u;
-        if (pre)
+        if (pre && tag.nloop != 0u)
             writeRegisterUnlocked(GS_REG_PRIM, (tag.lo >> 47u) & 0x7FFu);
 
         uint32_t offset = tag.payloadOffset;
@@ -878,7 +895,7 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
     const uint64_t imageTagLo = loadLE64(data + offset);
     const uint8_t imageFlg = static_cast<uint8_t>((imageTagLo >> 58u) & 0x3u);
     const uint32_t imageNloop = static_cast<uint32_t>(imageTagLo & 0x7FFFu);
-    if (imageFlg != GIF_FMT_IMAGE || imageNloop == 0u)
+    if (imageFlg < GIF_FMT_IMAGE || imageNloop == 0u)
         return false;
 
     offset += 16u;

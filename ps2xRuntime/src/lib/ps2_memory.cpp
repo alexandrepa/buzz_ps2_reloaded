@@ -348,6 +348,7 @@ bool PS2Memory::initialize(size_t ramSize)
     m_codeRegions.clear();
     m_path3Masked = false;
     m_path3MaskedFifo.clear();
+    m_path3MaskedOffset = 0u;
     m_vif1PendingPath2ImageQwc = 0u;
     m_vif1PendingPath2DirectHl = false;
     resetEeTimers();
@@ -2244,25 +2245,65 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
     return causes;
 }
 
-void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
+void PS2Memory::flushMaskedPath3Packets(bool drainImmediately, bool singlePacket)
 {
     if (m_path3Masked || m_path3MaskedFifo.empty())
         return;
 
-    auto emit = [&](const uint8_t *packetData, uint32_t packetSize)
+    auto emit = [&](const uint8_t *data, uint32_t size)
     {
         if (m_gifArbiter)
-            m_gifArbiter->submit(GifPathId::Path3, packetData, packetSize, false);
+            m_gifArbiter->submit(GifPathId::Path3, data, size, false);
         else if (m_gifPacketCallback)
-            m_gifPacketCallback(packetData, packetSize);
+            m_gifPacketCallback(data, size);
     };
 
-    for (const auto &packet : m_path3MaskedFifo)
+    if (singlePacket)
     {
-        if (packet.size() >= 16u)
-            emit(packet.data(), static_cast<uint32_t>(packet.size()));
+        // A VIF unmask opens an arbitration window before the following VIF
+        // commands can mask PATH3 again. Advance to one GIF EOP, rather than
+        // consuming a whole DMA chain. RenderWare streams many textures through
+        // overlapping VRAM allocations and draws between these windows.
+        const auto &data = m_path3MaskedFifo.front();
+        const uint32_t start = m_path3MaskedOffset;
+        uint32_t end = start;
+        while (end + 16u <= data.size())
+        {
+            uint64_t tag = 0u;
+            std::memcpy(&tag, data.data() + end, sizeof(tag));
+            const uint32_t nloop = tag & 0x7fffu;
+            const uint32_t nreg = ((tag >> 60u) & 15u) ? ((tag >> 60u) & 15u) : 16u;
+            const uint32_t format = (tag >> 58u) & 3u;
+            const uint32_t bytes = format == 0u ? nloop * nreg * 16u :
+                format == 1u ? ((nloop * nreg * 8u + 15u) & ~15u) : nloop * 16u;
+            if (bytes > data.size() - end - 16u)
+            {
+                end = data.size();
+                break;
+            }
+            end += 16u + bytes;
+            if (tag & 0x8000u)
+                break;
+        }
+        if (end > start)
+            emit(data.data() + start, end - start);
+        m_path3MaskedOffset = end;
+        if (end == data.size())
+        {
+            m_path3MaskedFifo.erase(m_path3MaskedFifo.begin());
+            m_path3MaskedOffset = 0u;
+        }
     }
-    m_path3MaskedFifo.clear();
+    else
+    {
+        for (const auto &data : m_path3MaskedFifo)
+        {
+            if (data.size() >= m_path3MaskedOffset + 16u)
+                emit(data.data() + m_path3MaskedOffset, data.size() - m_path3MaskedOffset);
+            m_path3MaskedOffset = 0u;
+        }
+        m_path3MaskedFifo.clear();
+    }
 
     if (m_gifArbiter && drainImmediately)
         m_gifArbiter->drain();
@@ -2277,6 +2318,12 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
     {
         if (m_path3Masked)
         {
+            if (const char *dump = std::getenv("PS2X_GIF_MASK_DUMP"))
+                if (FILE *arm = std::fopen((std::string(dump)+".arm").c_str(),"r"))
+                {
+                    std::fclose(arm); std::remove((std::string(dump)+".arm").c_str());
+                    if (FILE *f=std::fopen(dump,"wb")) { std::fwrite(data,sizeBytes,1,f); std::fclose(f); }
+                }
             m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
             return;
         }
@@ -2330,12 +2377,14 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    static const bool disabled = std::getenv("PS2X_GIF_FAST") && std::atoi(std::getenv("PS2X_GIF_FAST")) == 0;
+    if (disabled) return false;
     syncVuWorker();
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (!m_rdram || !m_gsVRAM || m_path3Masked)
+    if (!m_rdram || !m_gsVRAM || m_path3Masked || !m_path3MaskedFifo.empty())
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
@@ -2444,7 +2493,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
         return false;
 
     const uint64_t imageTagLo = loadScalar<uint64_t>(imageGifTag, 0u, 16u, "native gif image tag", imageTagDmaAddr + 16u);
-    if (gifTagFlg(imageTagLo) != GIF_FMT_IMAGE)
+    if (gifTagFlg(imageTagLo) < GIF_FMT_IMAGE) // IMAGE or IMAGE2
         return false;
 
     const uint32_t imageQwc = gifTagNloop(imageTagLo);
@@ -2523,12 +2572,14 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
 
 bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    static const bool disabled = std::getenv("PS2X_GIF_FAST") && std::atoi(std::getenv("PS2X_GIF_FAST")) == 0;
+    if (disabled) return false;
     syncVuWorker();
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (!m_rdram || !m_gsVRAM || m_path3Masked)
+    if (!m_rdram || !m_gsVRAM || m_path3Masked || !m_path3MaskedFifo.empty())
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
