@@ -130,6 +130,9 @@ public:
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
     void latchHostPresentationFrame();
+    // buzz-native: the latched frame when it is a GPU texture (main thread): its fence, if not taken yet, becomes the
+    // caller's (wait for it, then delete it). False when the latched frame is CPU pixels or there is none.
+    bool takeLatchedGpuFrame(uint32_t &texture, void *&fence, uint32_t &width, uint32_t &height);
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -229,6 +232,11 @@ private:
     uint32_t m_hostPresentationSourceFbp = 0;
     bool m_hostPresentationUsedPreferred = false;
     bool m_hasHostPresentationFrame = false;
+    // buzz-native: GPU presentation (PresentationFrame::gpuTexture): the latched texture and its fence, taken by the
+    // main thread (takeLatchedGpuFrame); the request is kept to rebuild CPU pixels for screenshots
+    uint32_t m_hostGpuTexture = 0;
+    void *m_hostGpuFence = nullptr;
+    GSPresentationRequest m_hostPresentationRequest{};
     uint64_t m_nativeImageUploadCount = 0;
     uint64_t m_nativePackedGIFPacketCount = 0;
 

@@ -28,6 +28,7 @@
 #include <mutex>
 #include <thread>
 #include <pthread.h>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -66,6 +67,7 @@ namespace
     X(PFNGLTEXIMAGE2DPROC, TexImage2D)                                                                            \
     X(PFNGLTEXSUBIMAGE2DPROC, TexSubImage2D)                                                                      \
     X(PFNGLCOPYTEXSUBIMAGE2DPROC, CopyTexSubImage2D)                                                                \
+    X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer)                                                                  \
     X(PFNGLTEXPARAMETERIPROC, TexParameteri)                                                                      \
     X(PFNGLACTIVETEXTUREPROC, ActiveTexture)                                                                      \
     X(PFNGLPIXELSTOREIPROC, PixelStorei)                                                                          \
@@ -626,10 +628,20 @@ struct GSGpuBackend::Impl
                 const double sec = std::chrono::duration<double>(now - s_last).count();
                 if (sec >= 2.0)
                 {
-                    std::fprintf(stderr, "[gs-gpu] per s: prims=%.0f draws=%.0f decodes=%.0f decodedTexels=%.0f writebacks=%.0f rtUploads=%.0f feedback=%.0f textures=%zu busy=%.0f%%\n",
+                    std::fprintf(stderr, "[gs-gpu] per s: prims=%.0f draws=%.0f decodes=%.0f decodedTexels=%.0f writebacks=%.0f rtUploads=%.0f feedback=%.0f textures=%zu gpuPresents=%.0f busy=%.0f%%\n",
                                  prims.exchange(0) / sec, drawCalls.exchange(0) / sec, decodes.exchange(0) / sec,
                                  decodedTexels.exchange(0) / sec, writeBacks.exchange(0) / sec, rtUploads.exchange(0) / sec,
-                                 feedbackCopies.exchange(0) / sec, textures.size(), 100.0 * s_busy / 1e9 / sec);
+                                 feedbackCopies.exchange(0) / sec, textures.size(), static_cast<double>(gpuPresents) / sec,
+                                 100.0 * s_busy / 1e9 / sec);
+                    gpuPresents = 0;
+                    std::string causes;
+                    for (const auto &[tag, n] : wbCount)
+                        causes += " wb[" + tag + "]=" + std::to_string(n);
+                    for (const auto &[tag, n] : upCount)
+                        causes += " up[" + tag + "]=" + std::to_string(n);
+                    wbCount.clear();
+                    upCount.clear();
+                    std::fprintf(stderr, "[gs-gpu] causes over %.1f s:%s\n", sec, causes.c_str());
                     s_last = now;
                     s_busy = 0;
                 }
@@ -783,6 +795,7 @@ struct GSGpuBackend::Impl
             if (overlapsTargets(transferFirst, transferEnd))
             {
                 flushBatch();
+                wbTag = "host->local";
                 writeBackOverlapping(transferFirst, transferEnd);
             }
             cpu.BeginTransfer(command);
@@ -793,11 +806,13 @@ struct GSGpuBackend::Impl
         uint32_t sf, se;
         pageRange(command.bitbltbuf.sbp, command.bitbltbuf.sbw, command.bitbltbuf.spsm, command.trxpos.ssay + command.trxreg.rrh,
                   sf, se);
+        wbTag = dir == 2u ? "local->local src" : "local->host";
         writeBackOverlapping(sf, se);
         if (dir == 2u)
         {
             pageRange(command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm,
                       command.trxpos.dsay + command.trxreg.rrh, transferFirst, transferEnd);
+            wbTag = "local->local dst";
             writeBackOverlapping(transferFirst, transferEnd);
         }
         cpu.BeginTransfer(command);
@@ -903,6 +918,9 @@ struct GSGpuBackend::Impl
                 markTargetVram(other, dirtyFirst, dirtyEnd);
         rt.gpuNewer = false;
         writeBacks.fetch_add(1u, std::memory_order_relaxed);
+        ++wbCount[std::string(wbTag) + " fbp=" + std::to_string(rt.fbp) + "/" + std::to_string(rt.fbw) + "/" + std::to_string(rt.psm) +
+                  " rows " + std::to_string(rows)];
+        wbTag = "?";
         // the write-back is VRAM content too (textures reading it are decoded again)
         for (uint32_t page = dirtyFirst; page < dirtyEnd; ++page)
             pageDirty[page] = 1u;
@@ -928,6 +946,9 @@ struct GSGpuBackend::Impl
         if (color16(rt.psm))
             for (uint32_t &p : pixels) p=unpackColor16(p);
         rtUploads.fetch_add(1u, std::memory_order_relaxed);
+        ++upCount[std::string(upTag) + " fbp=" + std::to_string(rt.fbp) + "/" + std::to_string(rt.fbw) + "/" + std::to_string(rt.psm) +
+                  " rows " + std::to_string(y0) + "-" + std::to_string(y1)];
+        upTag = "?";
         gl.BindTexture(GL_TEXTURE_2D, rt.tex);
         gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, rt.width, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
         currentTexture = 0;
@@ -952,7 +973,10 @@ struct GSGpuBackend::Impl
         {
             uint32_t dirtyFirst, dirtyEnd;
             if (&other != &rt && dirtyRange(other, dirtyFirst, dirtyEnd) && dirtyFirst < end && first < dirtyEnd)
+            {
+                wbTag = "sync other target";
                 writeBack(other);
+            }
         }
         const uint32_t uploadY0=std::max(y0,rt.vramY0), uploadY1=std::min(y1,rt.vramY1);
         if (rt.vramNewer && uploadY0 < uploadY1)
@@ -960,7 +984,11 @@ struct GSGpuBackend::Impl
             // Palette uploads commonly touch unused rows of a cached target.
             // Preserve unrelated GPU rows in place, without a full readback.
             if (rt.gpuNewer && rt.dirtyY0 < uploadY1 && uploadY0 < rt.dirtyY1)
+            {
+                wbTag = "sync self";
                 writeBack(rt);
+            }
+            upTag = "sync";
             uploadTarget(rt,uploadY0,uploadY1);
         }
     }
@@ -1160,6 +1188,7 @@ struct GSGpuBackend::Impl
                     // CPU decoding expands packed RGB16 and applies TEXA to
                     // RGB16/RGB24. A raw colour attachment has neither TEXA
                     // substitution nor the implicit RGB16 quantization.
+                    wbTag = "texture non-CT32";
                     writeBack(rt);
                     break;
                 }
@@ -1174,6 +1203,7 @@ struct GSGpuBackend::Impl
                 }
                 return rt.tex;
             }
+            wbTag = "texture reinterpreted";
             writeBack(rt); // reinterpreted: decode it from VRAM
         }
         const bool indexed = tex.psm == GS_PSM_T8 || tex.psm == GS_PSM_T8H || tex.psm == GS_PSM_T4 ||
@@ -1327,7 +1357,6 @@ struct GSGpuBackend::Impl
 
         // frame and depth targets (created on first use, from VRAM)
         RenderTarget &rt = target(k.fbp, k.fbw, static_cast<uint8_t>(k.fpsm));
-        syncTarget(rt,ctx.scissor.y0,uint32_t(ctx.scissor.y1)+1u); // synchronize only rows the draw can access
 
         const int ofx = ctx.xyoffset.ofx >> 4, ofy = ctx.xyoffset.ofy >> 4;
         // rows the primitive can touch (bottom vertex, clipped by the scissor): the target's extent in VRAM
@@ -1347,6 +1376,12 @@ struct GSGpuBackend::Impl
             const uint32_t rows = std::min<uint32_t>(
                 std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, bottom)), static_cast<uint32_t>(k.sy1) + 1u), rt.height);
             const uint32_t firstRow = std::max<uint32_t>(static_cast<uint32_t>(std::max(0.0f, minY)), k.sy0);
+            // Synchronize only these rows: a primitive reads and writes its own pixels (blending, destination alpha
+            // test), textures are synchronized when resolved. Syncing the whole scissor (Buzz draws with rows
+            // 0-2047) reached into the other frame buffer at every draw and forced a write-back and an upload of
+            // both buffers each frame.
+            if (firstRow < rows)
+                syncTarget(rt, firstRow, rows);
             if (firstRow < rows)
             {
                 // Dirty GPU rows are kept as one enclosing interval. Growing
@@ -1718,6 +1753,7 @@ struct GSGpuBackend::Impl
     // ---------------------------------------------------------------- presentation and readbacks
     void writeBackAll()
     {
+        wbTag = "all";
         flushBatch();
         for (RenderTarget &rt : targets)
             writeBack(rt);
@@ -1792,9 +1828,108 @@ struct GSGpuBackend::Impl
         std::fprintf(stderr, "[gs-gpu] presentation dump: %s\n", prefix);
     }
 
+    // ---------------------------------------------------------------- GPU presentation
+    // The display circuit as GSCpuBackend::PresentFromLocalMemory does it for one enabled circuit reading a render
+    // target (Buzz: circuit 2, interlaced FRAME mode, 640x256 buffers line-doubled), done on the GPU: the displayed
+    // rows are blitted (nearest, rows doubled) into an RGB texture of the presentation ring (opaque, as the CPU path
+    // forces alpha to 255) that the main thread draws once the fence is signalled. Any other setup, a preferred
+    // source or a request for CPU pixels uses the CPU path. Differs from it only in the black-frame fallback of
+    // PresentFromLocalMemory (a black frame at FBP 0 replaced by a context frame), which is not reproduced here.
+    // causes of the write-backs and target uploads (PS2X_GS_GPU_STATS)
+    const char *wbTag = "?", *upTag = "?";
+    std::unordered_map<std::string, uint64_t> wbCount, upCount;
+    static constexpr unsigned kPresentRing = 3u;
+    GLuint presentTex[kPresentRing] = {}, presentFbo[kPresentRing] = {};
+    uint32_t presentW[kPresentRing] = {}, presentH[kPresentRing] = {};
+    unsigned presentNext = 0;
+    uint64_t gpuPresents = 0;
+
+    bool presentOnGpu(const GSPresentationRequest &request, PresentationFrame &frame)
+    {
+        static const bool disabled = std::getenv("PS2X_GS_GPU_PRESENT") && std::atoi(std::getenv("PS2X_GS_GPU_PRESENT")) == 0;
+        if (disabled || request.cpuPixels || request.hasPreferredSource)
+            return false;
+        const auto hasSetup = [](uint64_t display, uint64_t dispfb)
+        {
+            return ((dispfb >> 9) & 0x3Fu) != 0u || ((display >> 32) & 0x0FFFu) != 0u || ((display >> 44) & 0x07FFu) != 0u ||
+                   ((display >> 23) & 0x0Fu) != 0u;
+        };
+        const bool valid1 = (request.pmode & 1u) != 0u && hasSetup(request.display1, request.dispfb1);
+        const bool valid2 = (request.pmode & 2u) != 0u && hasSetup(request.display2, request.dispfb2);
+        if (valid1 == valid2)
+            return false;
+        const bool interlaced = (request.smode2 & 1u) != 0u, frameMode = (request.smode2 & 2u) != 0u;
+        if (interlaced && !frameMode)
+            return false; // field mode: the CPU path picks alternate lines
+        const uint64_t dispfb = valid1 ? request.dispfb1 : request.dispfb2;
+        const uint64_t display = valid1 ? request.display1 : request.display2;
+        const uint32_t fbp = static_cast<uint32_t>(dispfb & 0x1FFu), fbw = static_cast<uint32_t>((dispfb >> 9) & 0x3Fu);
+        const uint8_t psm = static_cast<uint8_t>((dispfb >> 15) & 0x1Fu);
+        const uint32_t ox = static_cast<uint32_t>((dispfb >> 32) & 0x7FFu), oy = static_cast<uint32_t>((dispfb >> 43) & 0x7FFu);
+        const uint32_t magh = static_cast<uint32_t>((display >> 23) & 0x0Fu);
+        const uint32_t width = (static_cast<uint32_t>((display >> 32) & 0x0FFFu) + 1u) / (magh + 1u);
+        const uint32_t height = static_cast<uint32_t>((display >> 44) & 0x07FFu) + 1u;
+        if (width < 64u || height < 64u || width > 640u || height > 512u)
+            return false; // the CPU path's defaults and clamps
+        if (psm != GS_PSM_CT32 && psm != GS_PSM_CT24 && psm != GS_PSM_CT16 && psm != GS_PSM_CT16S)
+            return false;
+        const bool halfHeight = interlaced && frameMode;
+        const uint32_t readHeight = halfHeight ? height / 2u : height;
+        RenderTarget *rt = nullptr;
+        for (RenderTarget &candidate : targets)
+            if (candidate.fbp == fbp && candidate.fbw == fbw && candidate.psm == psm)
+                rt = &candidate;
+        if (!rt || ox + width > rt->width || oy + readHeight > rt->height)
+            return false;
+        syncTarget(*rt, oy, oy + readHeight); // VRAM written since the last upload
+
+        const unsigned i = presentNext;
+        presentNext = (presentNext + 1u) % kPresentRing;
+        if (!presentTex[i] || presentW[i] != width || presentH[i] != height)
+        {
+            if (!presentTex[i])
+            {
+                gl.GenTextures(1, &presentTex[i]);
+                gl.GenFramebuffers(1, &presentFbo[i]);
+            }
+            gl.BindTexture(GL_TEXTURE_2D, presentTex[i]);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); // as the CPU path's frame texture
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+            currentTexture = 0;
+            gl.BindFramebuffer(GL_FRAMEBUFFER, presentFbo[i]);
+            gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, presentTex[i], 0);
+            presentW[i] = width;
+            presentH[i] = height;
+        }
+        bindFramebuffer(rt->tex, 0);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
+        gl.Disable(GL_SCISSOR_TEST);
+        gl.BlitFramebuffer(static_cast<GLint>(ox), static_cast<GLint>(oy), static_cast<GLint>(ox + width),
+                           static_cast<GLint>(oy + readHeight), 0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
+                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        frame.gpuFence = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.Flush(); // the fence must reach the GPU before another context waits for it
+        frame.gpuTexture = presentTex[i];
+        frame.width = width;
+        frame.height = height;
+        frame.displayFbp = fbp;
+        frame.sourceFbp = fbp;
+        ++gpuPresents;
+        return true;
+    }
+
     PresentationFrame present(const GSPresentationRequest &request)
     {
         flushBatch();
+        {
+            PresentationFrame frame;
+            if (presentOnGpu(request, frame))
+                return frame;
+        }
         armTextureCapture();
         dumpPresentation(request);
         // write back the targets the display circuits read
@@ -1807,7 +1942,10 @@ struct GSGpuBackend::Impl
                     uint32_t first, end;
                     pageRange(GSInternal::framePageBaseToBlock(fbp), rt.fbw, rt.psm, 512u, first, end);
                     if (rt.pageFirst < end && first < rt.pageEnd)
+                    {
+                        wbTag = "present (CPU path)";
                         writeBack(rt);
+                    }
                 }
         return cpu.Present(request);
     }
@@ -1872,6 +2010,7 @@ void GSGpuBackend::Reset()
                     rt.gpuNewer = false;
                     rt.dirtyY0 = rt.height; rt.dirtyY1 = 0u;
                     rt.vramY0 = 0u; rt.vramY1 = rt.height;
+                    m->upTag = "reset";
                     if (m->glReady) m->uploadTarget(rt,0u,rt.height);
                 }
                 m->texturesDirty = true; });

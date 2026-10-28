@@ -288,6 +288,7 @@ struct GSPresentationRequest
     GSFrameReg preferredSource{};
     uint32_t preferredDestFbp = 0;
     bool hasPreferredSource = false;
+    bool cpuPixels = false; // buzz-native: the pixels are wanted on the CPU (screenshots), not a GPU texture
 };
 
 struct PresentationFrame
@@ -298,10 +299,14 @@ struct PresentationFrame
     uint32_t displayFbp = 0;
     uint32_t sourceFbp = 0;
     bool usedPreferred = false;
+    // buzz-native: GPU presentation (GSGpuBackend): an RGB texture of the window's OpenGL share group, width x
+    // height, readable once gpuFence (a GLsync) is waited for; pixels stay empty then
+    uint32_t gpuTexture = 0;
+    void *gpuFence = nullptr;
 
     explicit operator bool() const
     {
-        return !pixels.empty() && width != 0u && height != 0u;
+        return (!pixels.empty() || gpuTexture != 0u) && width != 0u && height != 0u;
     }
 };
 

@@ -545,8 +545,34 @@ namespace
     }
 }
 
-static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
+extern "C" void *glfwGetProcAddress(const char *procname);
+
+// buzz-native: GPU presentation (GSGpuBackend): the latched frame is a texture of the window's share group, drawn
+// directly once the GS worker's fence is passed (server-side wait). 0 when the frame came as CPU pixels.
+static uint32_t TakeGpuFrame(PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
+    using WaitSyncFn = void (*)(void *, unsigned, uint64_t);
+    using DeleteSyncFn = void (*)(void *);
+    static const auto waitSync = reinterpret_cast<WaitSyncFn>(glfwGetProcAddress("glWaitSync"));
+    static const auto deleteSync = reinterpret_cast<DeleteSyncFn>(glfwGetProcAddress("glDeleteSync"));
+    uint32_t texture = 0, width = 0, height = 0;
+    void *fence = nullptr;
+    if (!rt->gs().takeLatchedGpuFrame(texture, fence, width, height))
+        return 0u;
+    if (fence && waitSync && deleteSync)
+    {
+        waitSync(fence, 0u, 0xFFFFFFFFFFFFFFFFull); // GL_TIMEOUT_IGNORED
+        deleteSync(fence);
+    }
+    outWidth = width;
+    outHeight = height;
+    return texture;
+}
+
+static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight, uint32_t &outGpuTexture)
+{
+    static uint32_t s_gpuTexture = 0u;
+    outGpuTexture = 0u;
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
     static bool s_hasLatchedInitialFrame = false;
     static uint32_t s_lastDisplayFbp = std::numeric_limits<uint32_t>::max();
@@ -565,6 +591,22 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         rt->gs().latchHostPresentationFrame();
         s_lastPresentationTick = currentTick;
         s_hasLatchedInitialFrame = true;
+        uint32_t gpuWidth = 0u, gpuHeight = 0u;
+        s_gpuTexture = TakeGpuFrame(rt, gpuWidth, gpuHeight);
+        if (s_gpuTexture != 0u)
+        {
+            s_lastWidth = outWidth = gpuWidth;
+            s_lastHeight = outHeight = gpuHeight;
+            outGpuTexture = s_gpuTexture;
+            return;
+        }
+    }
+    else if (s_gpuTexture != 0u)
+    {
+        outWidth = s_lastWidth;
+        outHeight = s_lastHeight;
+        outGpuTexture = s_gpuTexture;
+        return;
     }
     else if (s_hasUploadedFrame)
     {
@@ -2644,7 +2686,8 @@ void PS2Runtime::run()
         });
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
-        UploadFrame(frameTex, this, presentWidth, presentHeight);
+        uint32_t gpuFrameTexture = 0u;
+        UploadFrame(frameTex, this, presentWidth, presentHeight, gpuFrameTexture);
 
         BeginDrawing();
         ClearBackground(BLACK);
@@ -2663,7 +2706,11 @@ void PS2Runtime::run()
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        Texture2D drawTexture = frameTex;
+        if (gpuFrameTexture != 0u)
+            drawTexture = Texture2D{gpuFrameTexture, static_cast<int>(presentWidth), static_cast<int>(presentHeight), 1,
+                                    PIXELFORMAT_UNCOMPRESSED_R8G8B8};
+        DrawTexturePro(drawTexture, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);

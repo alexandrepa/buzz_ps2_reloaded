@@ -572,6 +572,12 @@ void GS::latchHostPresentationFrame()
     }
 
     const bool hasFrame = static_cast<bool>(frame);
+    {
+        std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        m_hostGpuTexture = frame.gpuTexture;
+        m_hostGpuFence = frame.gpuFence; // a fence not taken by the main thread is dropped (it owns the GL context)
+        m_hostPresentationRequest = request;
+    }
     const uint32_t displayFbp = frame.displayFbp;
     const uint32_t sourceFbp = frame.sourceFbp;
     const uint32_t width = frame.width;
@@ -595,6 +601,19 @@ void GS::latchHostPresentationFrame()
     }
 }
 
+bool GS::takeLatchedGpuFrame(uint32_t &texture, void *&fence, uint32_t &width, uint32_t &height)
+{
+    std::lock_guard<std::mutex> lock(m_presentationMutex);
+    if (!m_hasHostPresentationFrame || m_hostGpuTexture == 0u)
+        return false;
+    texture = m_hostGpuTexture;
+    fence = m_hostGpuFence;
+    m_hostGpuFence = nullptr;
+    width = m_hostPresentationWidth;
+    height = m_hostPresentationHeight;
+    return true;
+}
+
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -602,6 +621,43 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t *outSourceFbp,
                                           bool *outUsedPreferred) const
 {
+    {
+        // a GPU-presented frame: the same request again, rendered by the CPU path (screenshots only)
+        GSPresentationRequest request{};
+        bool gpuFrame = false;
+        {
+            std::lock_guard<std::mutex> lock(m_presentationMutex);
+            gpuFrame = m_hasHostPresentationFrame && m_hostGpuTexture != 0u;
+            request = m_hostPresentationRequest;
+        }
+        if (gpuFrame)
+        {
+            request.cpuPixels = true;
+            PresentationFrame frame{};
+            {
+                std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+                if (m_backend)
+                    frame = m_backend->Present(request);
+            }
+            if (!frame || frame.pixels.empty())
+                return false;
+            outWidth = frame.width;
+            outHeight = frame.height;
+            if (outDisplayFbp)
+                *outDisplayFbp = frame.displayFbp;
+            if (outSourceFbp)
+                *outSourceFbp = frame.sourceFbp;
+            if (outUsedPreferred)
+                *outUsedPreferred = frame.usedPreferred;
+            const size_t rowBytes = static_cast<size_t>(outWidth) * 4u;
+            if (outWidth > kHostFrameWidth || frame.pixels.size() < static_cast<size_t>(outHeight - 1u) * kHostFrameWidth * 4u + rowBytes)
+                return false;
+            outPixels.resize(rowBytes * outHeight);
+            for (uint32_t y = 0; y < outHeight; ++y)
+                std::memcpy(outPixels.data() + y * rowBytes, frame.pixels.data() + static_cast<size_t>(y) * kHostFrameWidth * 4u, rowBytes);
+            return true;
+        }
+    }
     std::lock_guard<std::mutex> lock(m_presentationMutex);
     if (!m_hasHostPresentationFrame || m_hostPresentationFrame.empty())
     {
