@@ -377,7 +377,7 @@ struct GSGpuBackend::Impl
     std::thread worker;
     std::mutex queueMutex;
     std::condition_variable queueCv, idleCv;
-    std::deque<Command> queue;
+    std::vector<Command> queue; // buzz-native: handed to the worker whole (swap), buffers circulate without reallocation
     bool busy = false, stop = false;
     // buzz-native: upload buffers handed back by the worker, reused by UploadImage instead of new allocations
     std::mutex spareMutex;
@@ -505,16 +505,51 @@ struct GSGpuBackend::Impl
     }
 
     // ---------------------------------------------------------------- producer side
+    // buzz-native: draws (one per primitive) are grouped on the producer side and handed over 64 at a time, or
+    // before any other command (drain, call and every synchronous path go through one): one lock of the queue the
+    // worker also takes per group instead of per primitive, in the same global order
+    std::mutex pendingMutex;
+    std::vector<Command> pending;
     void enqueue(Command &&command)
+    {
+        std::lock_guard<std::mutex> producer(pendingMutex);
+        if (command.kind == Command::Kind::Draw)
+        {
+            pending.push_back(std::move(command));
+            if (pending.size() >= 64u)
+                handOver(nullptr);
+            return;
+        }
+        handOver(&command);
+    }
+    void enqueueDraw(const GSPrimitiveBatch &batch) // as enqueue, built in place
+    {
+        std::lock_guard<std::mutex> producer(pendingMutex);
+        Command &command = pending.emplace_back();
+        command.kind = Command::Kind::Draw;
+        command.batch = batch;
+        if (pending.size() >= 64u)
+            handOver(nullptr);
+    }
+    // pendingMutex held
+    void handOver(Command *last)
     {
         std::unique_lock<std::mutex> lock(queueMutex);
         // backpressure: the producers must not run arbitrarily far ahead
         idleCv.wait(lock, [&] { return queue.size() < 50000u || stop; });
         // the worker only sleeps on an empty queue: whoever made it non-empty has already woken it
         const bool wake = queue.empty();
-        queue.push_back(std::move(command));
+        if (queue.empty())
+            queue.swap(pending); // the common case: no command moves
+        else
+            for (Command &command : pending)
+                queue.push_back(std::move(command));
+        pending.clear();
+        if (last)
+            queue.push_back(std::move(*last));
+        const bool any = !queue.empty();
         lock.unlock();
-        if (wake)
+        if (wake && any)
             queueCv.notify_one();
     }
     void drain()
@@ -556,11 +591,7 @@ struct GSGpuBackend::Impl
                     return;
                 busy = true;
                 work.clear();
-                while (!queue.empty() && work.size() < 4096u)
-                {
-                    work.push_back(std::move(queue.front()));
-                    queue.pop_front();
-                }
+                work.swap(queue); // everything queued, in order
             }
             idleCv.notify_all(); // room in the queue
             if (!glReady && !initGl())
@@ -1848,10 +1879,7 @@ void GSGpuBackend::Reset()
 
 void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
-    Impl::Command command;
-    command.kind = Impl::Command::Kind::Draw;
-    command.batch = batch;
-    m->enqueue(std::move(command));
+    m->enqueueDraw(batch);
 }
 
 void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)

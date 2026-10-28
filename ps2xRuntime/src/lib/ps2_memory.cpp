@@ -1977,7 +1977,13 @@ void PS2Memory::executeTransfers(std::vector<PendingTransfer> &gif, std::vector<
         {
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-            submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
+            // buzz-native: a chain gathered for a masked PATH3 becomes the masked queue's entry itself (submitGifPacket
+            // would copy it there); with PS2X_GIF_MASK_DUMP the copying path keeps its capture
+            static const bool s_maskDump = std::getenv("PS2X_GIF_MASK_DUMP") != nullptr;
+            if (m_path3Masked && !s_maskDump && p.chainData.size() >= 16u)
+                m_path3MaskedFifo.push_back(std::move(p.chainData));
+            else
+                submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
         }
         else if (p.qwc > 0)
         {
