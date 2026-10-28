@@ -701,6 +701,7 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+        m_memory.setGsPacketSink(nullptr); // the GS frontend thread uses m_gs, destroyed before m_memory
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -837,8 +838,12 @@ bool PS2Runtime::syncCoreSubsystems()
     }
 
     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
+    // buzz-native: packets released on the VU worker are processed by the GS frontend thread (PS2Memory::GsFeeder)
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
-                                    { m_gs.processGIFPacket(data, size); });
+                                    {
+                                        if (!m_memory.queueGsPacket(data, size))
+                                            m_gs.processGIFPacket(data, size); });
+    m_memory.setGsPacketSink([this](const uint8_t *data, uint32_t size) { m_gs.processGIFPacket(data, size); });
     m_memory.setGifArbiter(&m_gifArbiter);
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {

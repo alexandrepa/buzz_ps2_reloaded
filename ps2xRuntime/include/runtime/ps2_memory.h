@@ -317,6 +317,11 @@ public:
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
+    // buzz-native: the GIF packets the arbiter releases on the VU worker are handed to a thread of their own (the GS
+    // frontend, sink = GS::processGIFPacket); syncVuWorker waits for it too. Null stops that thread.
+    void setGsPacketSink(std::function<void(const uint8_t *, uint32_t)> sink);
+    // true when the packet was queued for that thread (called on the VU worker), false: process it here
+    bool queueGsPacket(const uint8_t *data, uint32_t size);
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
@@ -424,6 +429,8 @@ public:
     // worker thread (ps2_memory.cpp); the EE side waits for it (syncVuWorker) before touching GIF/VIF1/GS state itself
     struct VuWorker;
     std::shared_ptr<VuWorker> m_vuWorker;
+    struct GsFeeder;
+    std::shared_ptr<GsFeeder> m_gsFeeder;
     bool vuWorkerWanted();
     void materializeTransfers(std::vector<PendingTransfer> &list);
     void enqueueTransferJob(std::vector<PendingTransfer> gif, std::vector<PendingTransfer> vif1);

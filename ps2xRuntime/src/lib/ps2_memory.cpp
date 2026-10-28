@@ -266,6 +266,7 @@ PS2Memory::PS2Memory()
 PS2Memory::~PS2Memory()
 {
     m_vuWorker.reset(); // buzz-native: the VU worker uses the memory below
+    m_gsFeeder.reset();
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -1934,6 +1935,127 @@ struct PS2Memory::VuWorker
     }
 };
 
+// buzz-native: GS frontend thread. Fed only by the VU worker, in order; every buffer is recycled.
+struct PS2Memory::GsFeeder
+{
+    std::function<void(const uint8_t *, uint32_t)> sink;
+    std::thread thread;
+    std::thread::id id;
+    std::mutex mutex;
+    std::condition_variable cv, idleCv;
+    std::vector<std::vector<uint8_t>> queue, spare;
+    bool busy = false, stop = false;
+    std::atomic<bool> idle{true};
+    std::atomic<uint32_t> queued{0};
+    std::atomic<bool> stopping{false};
+    static constexpr int kSpin = 4000;
+
+    explicit GsFeeder(std::function<void(const uint8_t *, uint32_t)> fn) : sink(std::move(fn))
+    {
+        thread = std::thread([this] { loop(); });
+        id = thread.get_id();
+    }
+    ~GsFeeder()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+            stopping.store(true, std::memory_order_relaxed);
+        }
+        cv.notify_all();
+        if (thread.joinable())
+            thread.join();
+    }
+    void loop()
+    {
+        pthread_setname_np(pthread_self(), "GsFeeder");
+        std::vector<std::vector<uint8_t>> work;
+        for (;;)
+        {
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                for (auto &buffer : work)
+                    if (spare.size() < 256u && buffer.capacity() <= (1u << 20))
+                        spare.push_back(std::move(buffer));
+                work.clear();
+                busy = false;
+                if (queue.empty())
+                    idle.store(true, std::memory_order_release);
+                idleCv.notify_all();
+                if (queue.empty() && !stop)
+                {
+                    lock.unlock();
+                    for (int i = 0; i < kSpin && queued.load(std::memory_order_acquire) == 0u &&
+                                    !stopping.load(std::memory_order_relaxed); ++i)
+                        _mm_pause();
+                    lock.lock();
+                }
+                cv.wait(lock, [&] { return !queue.empty() || stop; });
+                if (queue.empty())
+                    return; // stop, everything processed
+                work.swap(queue);
+                queued.store(0u, std::memory_order_relaxed);
+                busy = true;
+                idle.store(false, std::memory_order_relaxed);
+            }
+            idleCv.notify_all(); // room in the queue
+            for (const auto &packet : work)
+                sink(packet.data(), static_cast<uint32_t>(packet.size()));
+        }
+    }
+    void push(const uint8_t *data, uint32_t size)
+    {
+        std::vector<uint8_t> buffer;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!spare.empty())
+            {
+                buffer = std::move(spare.back());
+                spare.pop_back();
+            }
+        }
+        buffer.assign(data, data + size);
+        std::unique_lock<std::mutex> lock(mutex);
+        idleCv.wait(lock, [&] { return queue.size() < 8192u; }); // bounded run-ahead
+        queue.push_back(std::move(buffer));
+        idle.store(false, std::memory_order_relaxed);
+        queued.store(static_cast<uint32_t>(queue.size()), std::memory_order_release);
+        lock.unlock();
+        cv.notify_one();
+    }
+    void drain()
+    {
+        if (std::this_thread::get_id() == id)
+            return;
+        for (int i = 0; i < kSpin; ++i)
+        {
+            if (idle.load(std::memory_order_acquire))
+                return;
+            _mm_pause();
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        idleCv.wait(lock, [&] { return queue.empty() && !busy; });
+    }
+};
+
+void PS2Memory::setGsPacketSink(std::function<void(const uint8_t *, uint32_t)> sink)
+{
+    if (m_vuWorker)
+        m_vuWorker->drain();
+    m_gsFeeder.reset(); // processes what is queued, then stops
+    static const bool wanted = !(std::getenv("PS2X_GS_FEEDER") && std::atoi(std::getenv("PS2X_GS_FEEDER")) == 0);
+    if (sink && wanted)
+        m_gsFeeder = std::make_shared<GsFeeder>(std::move(sink));
+}
+
+bool PS2Memory::queueGsPacket(const uint8_t *data, uint32_t size)
+{
+    if (!m_gsFeeder || !m_vuWorker || std::this_thread::get_id() != m_vuWorker->id)
+        return false;
+    m_gsFeeder->push(data, size);
+    return true;
+}
+
 bool PS2Memory::vuWorkerWanted()
 {
     static const bool wanted = []
@@ -1994,8 +2116,12 @@ void PS2Memory::enqueueTransferJob(std::vector<PendingTransfer> gif, std::vector
 
 void PS2Memory::syncVuWorker()
 {
+    if (m_gsFeeder && std::this_thread::get_id() == m_gsFeeder->id)
+        return; // the GS frontend thread never waits for its own producer
     if (m_vuWorker)
         m_vuWorker->drain();
+    if (m_gsFeeder && !(m_vuWorker && std::this_thread::get_id() == m_vuWorker->id))
+        m_gsFeeder->drain(); // what the VU worker produced has reached the GS too
 }
 
 void PS2Memory::executeTransfers(std::vector<PendingTransfer> &gif, std::vector<PendingTransfer> &vif0,
