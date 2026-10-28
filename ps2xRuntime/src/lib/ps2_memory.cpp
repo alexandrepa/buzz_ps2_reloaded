@@ -1949,7 +1949,8 @@ struct PS2Memory::GsFeeder
     std::atomic<bool> idle{true};
     std::atomic<uint32_t> queued{0};
     std::atomic<bool> stopping{false};
-    static inline const int kSpin = std::getenv("PS2X_FEEDER_SPIN") ? std::atoi(std::getenv("PS2X_FEEDER_SPIN")) : 4000;
+    // 200 _mm_pause iterations (PS2X_FEEDER_SPIN): as fluid as 4000 in the heaviest round, GsFeeder 51 -> 22 % CPU
+    static inline const int kSpin = std::getenv("PS2X_FEEDER_SPIN") ? std::atoi(std::getenv("PS2X_FEEDER_SPIN")) : 200;
 
     explicit GsFeeder(std::function<void(const uint8_t *, uint32_t)> fn) : sink(std::move(fn))
     {
