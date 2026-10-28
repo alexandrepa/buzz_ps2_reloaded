@@ -32,7 +32,9 @@ namespace ps2_syscalls
         int videoMode = getRegU32(ctx, 5);  // $a1 - 2=NTSC, 3=PAL (other values select monitor modes)
         int frameMode = getRegU32(ctx, 6);  // $a2 - 0=field, 1=frame
 
-        g_crtRefreshRate.store(videoMode == 3 ? 50u : 60u, std::memory_order_relaxed);
+        // buzz-native: PS2X_FORCE_60HZ=1 runs a PAL mode at 60 Hz (VSync interrupts, EE cycles per field, presentation)
+        static const bool force60 = std::getenv("PS2X_FORCE_60HZ") && std::atoi(std::getenv("PS2X_FORCE_60HZ")) != 0;
+        g_crtRefreshRate.store(videoMode == 3 && !force60 ? 50u : 60u, std::memory_order_relaxed);
 
         if (runtime)
         {

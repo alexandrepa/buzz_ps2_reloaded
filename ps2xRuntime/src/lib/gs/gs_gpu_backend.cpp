@@ -180,6 +180,7 @@ uniform int uDate, uDatm;
 uniform int uTme, uFst, uTfx, uTcc, uIip, uLinear, uFge, uFba, uPabe, uAtst, uAref, uAtPass;
 uniform ivec2 uTexSize;  // 1 << tw, 1 << th: the space the wrap modes work in
 uniform ivec2 uTexLimit; // size of the bound texture
+uniform ivec2 uTexScale; // render targets sampled as textures are stored at the internal scale (x, y)
 uniform ivec4 uWrap;     // WMS, WMT
 uniform ivec4 uRegion;   // MINU, MAXU, MINV, MAXV
 uniform float uFix;      // FIX / 128 when the blend uses FIX, -1 for As
@@ -194,18 +195,35 @@ int wrapc(int c, int size, int mode, int mn, int mx)
     if (mode == 2) return min(max(c, mn), mx);
     return (c & mn) | mx;
 }
-vec4 texel(int u, int v)
+vec4 texelAt(int u, int v, ivec2 sub)
 {
     u = wrapc(u, uTexSize.x, uWrap.x, uRegion.x, uRegion.y);
     v = wrapc(v, uTexSize.y, uWrap.y, uRegion.z, uRegion.w);
-    return texelFetch(uTex, clamp(ivec2(u, v), ivec2(0), uTexLimit - 1), 0) * 255.0;
+    return texelFetch(uTex, clamp(ivec2(u, v), ivec2(0), uTexLimit - 1) * uTexScale + sub, 0) * 255.0;
+}
+vec4 texel(int u, int v) { return texelAt(u, v, uTexScale / 2); }
+// a texel of the upscaled grid (q in fine texels)
+vec4 fineTexel(ivec2 q)
+{
+    ivec2 coarse = ivec2(floor(vec2(q) / vec2(uTexScale)));
+    return texelAt(coarse.x, coarse.y, q - coarse * uTexScale);
 }
 vec4 sampleTexture()
 {
     float q = abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0;
     vec2 uv = uFst != 0 ? vTex.xy : vTex.xy / q * vec2(uTexSize);
-    if (uLinear == 0)
-        return texel(int(uv.x), int(uv.y));
+    if (uLinear == 0) // an upscaled render target is sampled at the fragment's own sub-texel
+        return texelAt(int(uv.x), int(uv.y), min(ivec2(fract(uv) * vec2(uTexScale)), uTexScale - 1));
+    if (uTexScale != ivec2(1)) // bilinear on the upscaled grid
+    {
+        vec2 fs = uv * vec2(uTexScale) - 0.5;
+        ivec2 q0 = ivec2(floor(fs));
+        vec2 ff = fs - vec2(q0);
+        vec4 d00 = fineTexel(q0), d10 = fineTexel(q0 + ivec2(1, 0)), d01 = fineTexel(q0 + ivec2(0, 1)), d11 = fineTexel(q0 + ivec2(1, 1));
+        vec4 ftop = (d10 - d00) * ff.x + d00, fbottom = (d11 - d01) * ff.x + d01;
+        vec4 fvalue = (fbottom - ftop) * ff.y + ftop;
+        return clamp(sign(fvalue) * floor(abs(fvalue) + 0.5), 0.0, 255.0);
+    }
     vec2 s = uv - 0.5;
     ivec2 i0 = ivec2(floor(s));
     vec2 f = s - vec2(i0);
@@ -272,6 +290,31 @@ void main()
     if (uPabe != 0 && o.a < 128.0)
         factor = 1.0;
     oFactor = vec4(0.0, 0.0, 0.0, factor);
+}
+)";
+
+    // deinterlacing of interlaced FRAME mode fields (presentOnGpu): output line L (of the 2 x field height) comes from
+    // field line L / 2 of the top field (even L) and of the bottom field (odd L) for weave, from both averaged for blend
+    const char *kPresentVertexShader = R"(#version 330 core
+void main()
+{
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+    const char *kPresentFragmentShader = R"(#version 330 core
+uniform sampler2D uTop, uBottom;
+uniform ivec2 uTopOrigin, uBottomOrigin;
+uniform int uScale, uMode;
+out vec4 oColor;
+void main()
+{
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    int line = p.y / uScale, sub = p.y - line * uScale;
+    int row = (line >> 1) * uScale + sub;
+    vec3 top = texelFetch(uTop, uTopOrigin + ivec2(p.x, row), 0).rgb;
+    vec3 bottom = texelFetch(uBottom, uBottomOrigin + ivec2(p.x, row), 0).rgb;
+    oColor = vec4(uMode == 2 ? (top + bottom) * 0.5 : ((line & 1) == 0 ? top : bottom), 1.0);
 }
 )";
 
@@ -405,9 +448,14 @@ struct GSGpuBackend::Impl
     bool glReady = false;
     GLFWwindow *context = nullptr;
     GLuint program = 0, vao = 0, vbo = 0;
+    GLuint presentProgram = 0, presentVao = 0;
+    struct
+    {
+        GLint topOrigin = -1, bottomOrigin = -1, scale = -1, mode = -1;
+    } pu;
     struct Uniforms
     {
-        GLint viewport, tex, tme, fst, tfx, tcc, iip, linear, fge, fba, pabe, atst, aref, atPass, texSize, texLimit, wrap,
+        GLint viewport, tex, tme, fst, tfx, tcc, iip, linear, fge, fba, pabe, atst, aref, atPass, texSize, texLimit, texScale, wrap,
             region, fix, fogColor, dest, date, datm;
     } u{};
 
@@ -422,6 +470,7 @@ struct GSGpuBackend::Impl
         bool vramNewer = false;                       // VRAM written since the last upload
         uint32_t vramY0 = 1024u, vramY1 = 0u;
         uint32_t pageFirst = 0, pageEnd = 0;
+        bool halfLine = false; // last drawn with a half-pixel OFY (the second field of an interlaced pair)
     };
     struct DepthTarget
     {
@@ -468,7 +517,7 @@ struct GSGpuBackend::Impl
         uint16_t sx0, sx1, sy0, sy1;
         uint64_t test, alpha, clamp;
         uint32_t tme, fst, iip, abe, fge, pabe, fba, linear, tfx, tcc;
-        uint32_t texName, texW, texH, limitW, limitH;
+        uint32_t texName, texW, texH, limitW, limitH, texScale;
         uint32_t fogRgb, colclamp;
         bool operator==(const DrawKey &o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
     };
@@ -478,6 +527,83 @@ struct GSGpuBackend::Impl
     GLuint currentTexture = 0;
     GLuint feedbackTexture = 0;
     uint32_t feedbackWidth = 0, feedbackHeight = 0;
+    // Internal resolution (PS2X_GS_SCALE, 1-8, 2 by default): render targets, depth buffers and their copies are scale times larger
+    // than the GS's; vertices stay in GS pixels (the viewport scales them). VRAM keeps native pixels: write-backs
+    // sample one pixel of each scale x scale block, uploads replicate each pixel.
+    const uint32_t scale = []
+    {
+        const char *env = std::getenv("PS2X_GS_SCALE");
+        return env ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, static_cast<uint32_t>(std::atoi(env)))) : 2u;
+    }();
+    // PS2X_GS_PROGRESSIVE (on by default, =0 disables): twice the vertical scale. Buzz renders a 640x512 frame and filters it down into a
+    // 640x256 field (a 2:1 bilinear copy) that the display line-doubles: with twice the rows, the field keeps every
+    // line of the frame and is presented at full height.
+    const uint32_t scaleY = scale * (std::getenv("PS2X_GS_PROGRESSIVE") && std::atoi(std::getenv("PS2X_GS_PROGRESSIVE")) == 0 ? 1u : 2u);
+    // native-size copies for write-backs and uploads when scale > 1
+    GLuint nativeTex = 0, nativeFbo = 0;
+    uint32_t nativeW = 0, nativeH = 0;
+    void bindNative(uint32_t width, uint32_t height)
+    {
+        if (!nativeTex || nativeW < width || nativeH < height)
+        {
+            if (!nativeTex)
+            {
+                gl.GenTextures(1, &nativeTex);
+                gl.GenFramebuffers(1, &nativeFbo);
+            }
+            nativeW = std::max(nativeW, width);
+            nativeH = std::max(nativeH, height);
+            gl.BindTexture(GL_TEXTURE_2D, nativeTex);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, nativeW, nativeH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            gl.BindFramebuffer(GL_FRAMEBUFFER, nativeFbo);
+            gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, nativeTex, 0);
+            currentTexture = 0;
+        }
+    }
+    // rows [y0, y0 + rows) of a colour target at native size into pixels (RGBA8)
+    void readTargetRows(GLuint tex, uint32_t width, uint32_t y0, uint32_t rows, void *pixels)
+    {
+        bindFramebuffer(tex, 0);
+        if (scale != 1u || scaleY != 1u)
+        {
+            bindNative(width, rows);
+            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, nativeFbo);
+            gl.Disable(GL_SCISSOR_TEST);
+            gl.BlitFramebuffer(0, static_cast<GLint>(y0 * scaleY), static_cast<GLint>(width * scale),
+                               static_cast<GLint>((y0 + rows) * scaleY), 0, 0, static_cast<GLint>(width),
+                               static_cast<GLint>(rows), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            gl.BindFramebuffer(GL_FRAMEBUFFER, nativeFbo);
+            y0 = 0u;
+        }
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+        gl.ReadPixels(0, static_cast<GLint>(y0), static_cast<GLint>(width), static_cast<GLint>(rows), GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    }
+    // native pixels (RGBA8) into rows [y0, y0 + rows) of a colour target
+    void writeTargetRows(GLuint tex, uint32_t width, uint32_t y0, uint32_t rows, const void *pixels)
+    {
+        if (scale == 1u && scaleY == 1u)
+        {
+            gl.BindTexture(GL_TEXTURE_2D, tex);
+            gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, static_cast<GLint>(y0), static_cast<GLint>(width), static_cast<GLint>(rows),
+                             GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            currentTexture = 0;
+            return;
+        }
+        bindNative(width, rows);
+        gl.BindTexture(GL_TEXTURE_2D, nativeTex);
+        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLint>(width), static_cast<GLint>(rows), GL_RGBA,
+                         GL_UNSIGNED_BYTE, pixels);
+        currentTexture = 0;
+        bindFramebuffer(tex, 0);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, nativeFbo);
+        gl.Disable(GL_SCISSOR_TEST);
+        gl.BlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(rows), 0, static_cast<GLint>(y0 * scaleY),
+                           static_cast<GLint>(width * scale), static_cast<GLint>((y0 + rows) * scaleY), GL_COLOR_BUFFER_BIT,
+                           GL_NEAREST);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
     uint32_t currentLimitW = 1, currentLimitH = 1;
 
     std::atomic<uint64_t> drawCalls{0}, prims{0}, decodes{0}, writeBacks{0}, decodedTexels{0}, rtUploads{0}, missNew{0}, missGen{0}, feedbackCopies{0};
@@ -634,7 +760,8 @@ struct GSGpuBackend::Impl
                                  feedbackCopies.exchange(0) / sec, textures.size(), static_cast<double>(gpuPresents) / sec,
                                  100.0 * s_busy / 1e9 / sec);
                     gpuPresents = 0;
-                    std::string causes;
+                    std::string causes = " weaves=" + std::to_string(weaves);
+                    weaves = 0;
                     for (const auto &[tag, n] : wbCount)
                         causes += " wb[" + tag + "]=" + std::to_string(n);
                     for (const auto &[tag, n] : upCount)
@@ -706,13 +833,36 @@ struct GSGpuBackend::Impl
             std::fprintf(stderr, "[gs-gpu] link: %s\n", log);
             return false;
         }
+        presentProgram = gl.CreateProgram();
+        gl.AttachShader(presentProgram, compile(GL_VERTEX_SHADER, kPresentVertexShader));
+        gl.AttachShader(presentProgram, compile(GL_FRAGMENT_SHADER, kPresentFragmentShader));
+        gl.LinkProgram(presentProgram);
+        gl.GetProgramiv(presentProgram, GL_LINK_STATUS, &linked);
+        if (!linked)
+        {
+            char log[2048];
+            gl.GetProgramInfoLog(presentProgram, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[gs-gpu] present link: %s\n", log);
+            presentProgram = 0;
+        }
+        else
+        {
+            gl.UseProgram(presentProgram);
+            gl.Uniform1i(gl.GetUniformLocation(presentProgram, "uTop"), 0);
+            gl.Uniform1i(gl.GetUniformLocation(presentProgram, "uBottom"), 1);
+            pu.topOrigin = gl.GetUniformLocation(presentProgram, "uTopOrigin");
+            pu.bottomOrigin = gl.GetUniformLocation(presentProgram, "uBottomOrigin");
+            pu.scale = gl.GetUniformLocation(presentProgram, "uScale");
+            pu.mode = gl.GetUniformLocation(presentProgram, "uMode");
+            gl.GenVertexArrays(1, &presentVao);
+        }
         gl.UseProgram(program);
 #define BUZZ_UNIFORM(field, name) u.field = gl.GetUniformLocation(program, name);
         BUZZ_UNIFORM(viewport, "uViewport") BUZZ_UNIFORM(tex, "uTex") BUZZ_UNIFORM(tme, "uTme") BUZZ_UNIFORM(fst, "uFst")
         BUZZ_UNIFORM(tfx, "uTfx") BUZZ_UNIFORM(tcc, "uTcc") BUZZ_UNIFORM(iip, "uIip") BUZZ_UNIFORM(linear, "uLinear")
         BUZZ_UNIFORM(fge, "uFge") BUZZ_UNIFORM(fba, "uFba") BUZZ_UNIFORM(pabe, "uPabe") BUZZ_UNIFORM(atst, "uAtst")
         BUZZ_UNIFORM(aref, "uAref") BUZZ_UNIFORM(atPass, "uAtPass") BUZZ_UNIFORM(texSize, "uTexSize")
-        BUZZ_UNIFORM(texLimit, "uTexLimit") BUZZ_UNIFORM(wrap, "uWrap") BUZZ_UNIFORM(region, "uRegion") BUZZ_UNIFORM(fix, "uFix")
+        BUZZ_UNIFORM(texLimit, "uTexLimit") BUZZ_UNIFORM(texScale, "uTexScale") BUZZ_UNIFORM(wrap, "uWrap") BUZZ_UNIFORM(region, "uRegion") BUZZ_UNIFORM(fix, "uFix")
         BUZZ_UNIFORM(fogColor, "uFogColor")
         BUZZ_UNIFORM(dest, "uDest") BUZZ_UNIFORM(date, "uDate") BUZZ_UNIFORM(datm, "uDatm")
 #undef BUZZ_UNIFORM
@@ -903,9 +1053,7 @@ struct GSGpuBackend::Impl
             return;
         const uint32_t rows = rt.dirtyY1 - rt.dirtyY0;
         std::vector<uint32_t> pixels(static_cast<size_t>(rt.width) * rows);
-        bindFramebuffer(rt.tex, 0);
-        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
-        gl.ReadPixels(0, rt.dirtyY0, rt.width, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        readTargetRows(rt.tex, rt.width, rt.dirtyY0, rows, pixels.data());
         if (color16(rt.psm))
             for (uint32_t &p : pixels) p=packColor16(p);
         cpu.WriteRect(rt.psm, GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, 0, rt.dirtyY0, rt.width, rows, pixels.data());
@@ -949,9 +1097,7 @@ struct GSGpuBackend::Impl
         ++upCount[std::string(upTag) + " fbp=" + std::to_string(rt.fbp) + "/" + std::to_string(rt.fbw) + "/" + std::to_string(rt.psm) +
                   " rows " + std::to_string(y0) + "-" + std::to_string(y1)];
         upTag = "?";
-        gl.BindTexture(GL_TEXTURE_2D, rt.tex);
-        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, rt.width, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-        currentTexture = 0;
+        writeTargetRows(rt.tex, rt.width, y0, rows, pixels.data());
         if (y0 == rt.vramY0) rt.vramY0 = y1;
         else if (y1 == rt.vramY1) rt.vramY1 = y0;
         // A middle interval can leave two dirty ranges. Keep their enclosing
@@ -1008,7 +1154,7 @@ struct GSGpuBackend::Impl
         gl.BindTexture(GL_TEXTURE_2D, rt.tex);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, rt.width, rt.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, rt.width * scale, rt.height * scaleY, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         currentTexture = 0;
         pageRange(GSInternal::framePageBaseToBlock(fbp), rt.fbw, psm, 1u, rt.pageFirst, rt.pageEnd);
         rt.vramNewer = true;
@@ -1030,15 +1176,17 @@ struct GSGpuBackend::Impl
         d.width = std::min<uint32_t>(d.fbw * 64u, 2048u);
         std::vector<uint32_t> raw(static_cast<size_t>(d.width) * d.height);
         cpu.ReadRect(psm, GSInternal::framePageBaseToBlock(zbp), d.fbw, 0, 0, d.width, d.height, raw.data());
-        std::vector<float> depth(raw.size());
-        const double scale = 1.0 / static_cast<double>(zMax(psm));
-        for (size_t i = 0; i < raw.size(); ++i)
-            depth[i] = static_cast<float>(static_cast<double>(raw[i] & zMax(psm)) * scale);
+        std::vector<float> depth(raw.size() * scale * scaleY);
+        const double unit = 1.0 / static_cast<double>(zMax(psm));
+        for (uint32_t y = 0; y < d.height * scaleY; ++y)
+            for (uint32_t x = 0; x < d.width * scale; ++x)
+                depth[static_cast<size_t>(y) * d.width * scale + x] = static_cast<float>(
+                    static_cast<double>(raw[static_cast<size_t>(y / scaleY) * d.width + x / scale] & zMax(psm)) * unit);
         gl.GenTextures(1, &d.tex);
         gl.BindTexture(GL_TEXTURE_2D, d.tex);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, d.width, d.height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, d.width * scale, d.height * scaleY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
         currentTexture = 0;
         depths.push_back(d);
         return depths.back();
@@ -1155,14 +1303,14 @@ struct GSGpuBackend::Impl
         {
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, rt.width, rt.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, rt.width * scale, rt.height * scaleY, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
             feedbackWidth = rt.width; feedbackHeight = rt.height;
         }
         x0=std::min(x0,rt.width); x1=std::min(x1,rt.width);
         y0=std::min(y0,rt.height); y1=std::min(y1,rt.height);
         if (x0 < x1 && y0 < y1)
         {
-            gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x0, y0, x1-x0, y1-y0);
+            gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, x0 * scale, y0 * scaleY, x0 * scale, y0 * scaleY, (x1 - x0) * scale, (y1 - y0) * scaleY);
             feedbackCopies.fetch_add(1u, std::memory_order_relaxed);
         }
         return feedbackTexture;
@@ -1334,12 +1482,19 @@ struct GSGpuBackend::Impl
                 std::memcmp(&lastTexa, &state.texa, sizeof(lastTexa)) != 0)
             {
                 lastTexName = resolveTexture(state, lastLimitW, lastLimitH);
+                lastTexScale = 0u; // decoded textures are native, render targets (and their copies) upscaled
+                if (lastTexName == feedbackTexture)
+                    lastTexScale = 1u;
+                for (const RenderTarget &candidate : targets)
+                    if (candidate.tex == lastTexName)
+                        lastTexScale = 1u;
                 lastTex0 = ctx.tex0;
                 lastTexa = state.texa;
                 texturesDirty = false;
             }
             k.texName = lastTexName;
             k.limitW = lastLimitW;
+            k.texScale = lastTexScale;
             k.limitH = lastLimitH;
             k.texW = 1u << std::min<uint32_t>(ctx.tex0.tw, 10u);
             k.texH = 1u << std::min<uint32_t>(ctx.tex0.th, 10u);
@@ -1359,12 +1514,16 @@ struct GSGpuBackend::Impl
         RenderTarget &rt = target(k.fbp, k.fbw, static_cast<uint8_t>(k.fpsm));
 
         const int ofx = ctx.xyoffset.ofx >> 4, ofy = ctx.xyoffset.ofy >> 4;
+        if ((ctx.xyoffset.ofy & 15u) == 8u)
+            rt.halfLine = true;
+        else if ((ctx.xyoffset.ofy & 15u) == 0u && !sprite)
+            rt.halfLine = false;
         // rows the primitive can touch (bottom vertex, clipped by the scissor): the target's extent in VRAM
         {
             float minY = static_cast<float>(rt.height), maxY = 0.0f;
             for (int i = 0; i < (sprite ? 2 : 3); ++i)
             {
-                const float y = batch.vertices[i].y - static_cast<float>(ofy);
+                const float y = batch.vertices[i].y - (sprite ? static_cast<float>(ofy) : static_cast<float>(ctx.xyoffset.ofy) / 16.0f);
                 minY = std::min(minY, y);
                 maxY = std::max(maxY, y);
             }
@@ -1410,8 +1569,9 @@ struct GSGpuBackend::Impl
             {
                 const GSVertex &v = batch.vertices[i];
                 Vertex out;
-                out.x = v.x - static_cast<float>(ofx);
-                out.y = v.y - static_cast<float>(ofy);
+                // the offset with its 1/16 pixel fraction (as GSCpuBackend's triangles)
+                out.x = v.x - static_cast<float>(ctx.xyoffset.ofx) / 16.0f;
+                out.y = v.y - static_cast<float>(ctx.xyoffset.ofy) / 16.0f;
                 out.z = depthOf(v.z);
                 out.r = v.r;
                 out.g = v.g;
@@ -1472,6 +1632,23 @@ struct GSGpuBackend::Impl
                 vv1 = v1.t / q1;
             }
         }
+        // Progressive presentation (scaleY = 2 scale): a 2:1 vertical bilinear copy of a render target (Buzz filters
+        // its 640x512 frame into the 640x256 field this way) alternates its first source row between fields, the
+        // interlaced output's flicker filter; on a progressive display that is a one-line jitter. The first row is
+        // snapped to an even one, the same for both phases.
+        if (scaleY == 2u * scale && k.tme && k.texScale && k.linear && spanY > 0)
+        {
+            const float texH = static_cast<float>(k.texH);
+            const float unit = k.fst ? 1.0f : texH; // texels per t unit
+            const float rows = (vv1 - vv0) * unit;
+            if (std::fabs(std::fabs(rows) - 2.0f * static_cast<float>(spanY)) < 1.0f)
+            {
+                const float first = vv0 * unit;
+                const float delta = (std::round(first * 0.5f) * 2.0f - first) / unit;
+                vv0 += delta;
+                vv1 += delta;
+            }
+        }
         const float z = depthOf(static_cast<double>(static_cast<uint32_t>(v1.z)));
         const auto corner = [&](int x, int y, float s, float t)
         {
@@ -1498,7 +1675,7 @@ struct GSGpuBackend::Impl
     GSTex0Reg lastTex0{};
     GSTexaReg lastTexa{};
     GLuint lastTexName = 0;
-    uint32_t lastLimitW = 1, lastLimitH = 1;
+    uint32_t lastLimitW = 1, lastLimitH = 1, lastTexScale = 0; // texScale: 1 when the texture is upscaled
 
     // GS blend (A - B) * C + D onto dual-source blending; false when not expressible
     bool setBlend(const DrawKey &k)
@@ -1605,10 +1782,10 @@ struct GSGpuBackend::Impl
         const GLuint sampledTexture = k.tme && k.texName == rt.tex ?
             (destinationCopy ? destinationCopy : snapshotFeedback(rt)) : k.texName;
         bindFramebuffer(rt.tex, dt.tex);
-        gl.Viewport(0, 0, rt.width, rt.height);
+        gl.Viewport(0, 0, rt.width * scale, rt.height * scaleY);
         gl.Enable(GL_SCISSOR_TEST);
-        gl.Scissor(k.sx0, k.sy0, std::max(0, static_cast<int>(k.sx1) - static_cast<int>(k.sx0) + 1),
-                   std::max(0, static_cast<int>(k.sy1) - static_cast<int>(k.sy0) + 1));
+        gl.Scissor(k.sx0 * scale, k.sy0 * scaleY, std::max(0, static_cast<int>(k.sx1) - static_cast<int>(k.sx0) + 1) * scale,
+                   std::max(0, static_cast<int>(k.sy1) - static_cast<int>(k.sy0) + 1) * scaleY);
         gl.UseProgram(program);
         gl.Uniform2f(u.viewport, static_cast<float>(rt.width), static_cast<float>(rt.height));
         gl.Uniform1i(u.tme, k.tme);
@@ -1636,6 +1813,7 @@ struct GSGpuBackend::Impl
             gl.Uniform1i(u.linear, k.linear);
             gl.Uniform2i(u.texSize, k.texW, k.texH);
             gl.Uniform2i(u.texLimit, k.limitW, k.limitH);
+            gl.Uniform2i(u.texScale, k.texScale ? static_cast<GLint>(scale) : 1, k.texScale ? static_cast<GLint>(scaleY) : 1);
             gl.Uniform4i(u.wrap, static_cast<int>(k.clamp & 3u), static_cast<int>((k.clamp >> 2) & 3u), 0, 0);
             gl.Uniform4i(u.region, static_cast<int>((k.clamp >> 4) & 0x3FFu), static_cast<int>((k.clamp >> 14) & 0x3FFu),
                          static_cast<int>((k.clamp >> 24) & 0x3FFu), static_cast<int>((k.clamp >> 34) & 0x3FFu));
@@ -1762,13 +1940,15 @@ struct GSGpuBackend::Impl
             if (!d.gpuNewer)
                 continue;
             d.used = 1024u;
-            std::vector<float> depth(static_cast<size_t>(d.width) * d.used);
+            std::vector<float> depth(static_cast<size_t>(d.width) * d.used * scale * scaleY);
             bindFramebuffer(target(d.zbp, d.fbw, GS_PSM_CT32).tex, d.tex); // any colour attachment will do
-            gl.ReadPixels(0, 0, d.width, d.used, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
-            std::vector<uint32_t> raw(depth.size());
+            gl.ReadPixels(0, 0, d.width * scale, d.used * scaleY, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
+            std::vector<uint32_t> raw(static_cast<size_t>(d.width) * d.used);
             const double zmax = static_cast<double>(zMax(d.psm));
-            for (size_t i = 0; i < depth.size(); ++i)
-                raw[i] = static_cast<uint32_t>(static_cast<double>(depth[i]) * zmax + 0.5);
+            for (uint32_t y = 0; y < d.used; ++y) // one sample (the block's centre) per native pixel
+                for (uint32_t x = 0; x < d.width; ++x)
+                    raw[static_cast<size_t>(y) * d.width + x] = static_cast<uint32_t>(
+                        static_cast<double>(depth[(static_cast<size_t>(y) * scaleY + scaleY / 2u) * d.width * scale + x * scale + scale / 2u]) * zmax + 0.5);
             cpu.WriteRect(d.psm, GSInternal::framePageBaseToBlock(d.zbp), d.fbw, 0, 0, d.width, d.used, raw.data());
             d.gpuNewer = false;
         }
@@ -1810,7 +1990,7 @@ struct GSGpuBackend::Impl
             std::vector<uint32_t> pixels(static_cast<size_t>(rt.width) * rt.used);
             bindFramebuffer(rt.tex, 0);
             gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
-            gl.ReadPixels(0, 0, rt.width, rt.used, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            readTargetRows(rt.tex, rt.width, 0u, rt.used, pixels.data());
             const std::string path = base + "_fb" + std::to_string(rt.fbp) + "_w" + std::to_string(rt.fbw) +
                                      "_psm" + std::to_string(rt.psm) + ".ppm";
             if (FILE *f = std::fopen(path.c_str(), "wb"))
@@ -1842,7 +2022,10 @@ struct GSGpuBackend::Impl
     GLuint presentTex[kPresentRing] = {}, presentFbo[kPresentRing] = {};
     uint32_t presentW[kPresentRing] = {}, presentH[kPresentRing] = {};
     unsigned presentNext = 0;
-    uint64_t gpuPresents = 0;
+    uint64_t gpuPresents = 0, weaves = 0;
+    GLuint fieldTex = 0, fieldFbo = 0;  // the previous field (deinterlacing)
+    GLint fieldW0 = 0, fieldH0 = 0;
+    bool fieldValid = false, fieldHalfLine = false;
 
     bool presentOnGpu(const GSPresentationRequest &request, PresentationFrame &frame)
     {
@@ -1873,8 +2056,8 @@ struct GSGpuBackend::Impl
             return false; // the CPU path's defaults and clamps
         if (psm != GS_PSM_CT32 && psm != GS_PSM_CT24 && psm != GS_PSM_CT16 && psm != GS_PSM_CT16S)
             return false;
-        const bool halfHeight = interlaced && frameMode;
-        const uint32_t readHeight = halfHeight ? height / 2u : height;
+        bool halfHeight = interlaced && frameMode;
+        uint32_t readHeight = halfHeight ? height / 2u : height;
         RenderTarget *rt = nullptr;
         for (RenderTarget &candidate : targets)
             if (candidate.fbp == fbp && candidate.fbw == fbw && candidate.psm == psm)
@@ -1885,7 +2068,7 @@ struct GSGpuBackend::Impl
 
         const unsigned i = presentNext;
         presentNext = (presentNext + 1u) % kPresentRing;
-        if (!presentTex[i] || presentW[i] != width || presentH[i] != height)
+        if (!presentTex[i] || presentW[i] != width * scale || presentH[i] != height * scale)
         {
             if (!presentTex[i])
             {
@@ -1893,29 +2076,101 @@ struct GSGpuBackend::Impl
                 gl.GenFramebuffers(1, &presentFbo[i]);
             }
             gl.BindTexture(GL_TEXTURE_2D, presentTex[i]);
-            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); // as the CPU path's frame texture
-            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            // nearest at native size, as the CPU path's frame texture; filtered when upscaled
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, scale != 1u ? GL_LINEAR : GL_NEAREST);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, scale != 1u ? GL_LINEAR : GL_NEAREST);
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width * scale, height * scale, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
             currentTexture = 0;
             gl.BindFramebuffer(GL_FRAMEBUFFER, presentFbo[i]);
             gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, presentTex[i], 0);
-            presentW[i] = width;
-            presentH[i] = height;
+            presentW[i] = width * scale;
+            presentH[i] = height * scale;
         }
         bindFramebuffer(rt->tex, 0);
         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
         gl.Disable(GL_SCISSOR_TEST);
-        gl.BlitFramebuffer(static_cast<GLint>(ox), static_cast<GLint>(oy), static_cast<GLint>(ox + width),
-                           static_cast<GLint>(oy + readHeight), 0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
-                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        // Interlaced FRAME mode fields (half height): PS2X_GS_DEINTERLACE=0 line-doubles the field (bob, as the CPU
+        // path), 1 weaves it with the previous field of the other parity (full height, still images stable), 2
+        // blends both. The previous field is a copy taken at its own presentation: the game may already be drawing
+        // the next field into the other buffer when this one is presented. The top field is the one drawn without the
+        // half-pixel OFY.
+        static const int deinterlace = []
+        {
+            const char *env = std::getenv("PS2X_GS_DEINTERLACE");
+            return env ? std::atoi(env) : 1;
+        }();
+        const GLint fieldW = static_cast<GLint>(width * scale), fieldH = static_cast<GLint>(readHeight * scaleY);
+        const GLint srcX = static_cast<GLint>(ox * scale), srcY = static_cast<GLint>(oy * scaleY);
+        // (a progressive field, scaleY = 2 scale, already has the full height: no weave)
+        const bool weave = halfHeight && scaleY == scale && deinterlace != 0 && presentProgram != 0 && fieldValid &&
+                           fieldHalfLine != rt->halfLine && fieldW0 == fieldW && fieldH0 == fieldH;
+        if (weave)
+        {
+            gl.BindFramebuffer(GL_FRAMEBUFFER, presentFbo[i]);
+            gl.Viewport(0, 0, static_cast<GLint>(width * scale), static_cast<GLint>(height * scale));
+            gl.Disable(GL_BLEND);
+            gl.Disable(GL_DEPTH_TEST);
+            gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            gl.UseProgram(presentProgram);
+            const bool currentTop = !rt->halfLine;
+            gl.ActiveTexture(currentTop ? GL_TEXTURE0 : GL_TEXTURE1);
+            gl.BindTexture(GL_TEXTURE_2D, rt->tex);
+            gl.ActiveTexture(currentTop ? GL_TEXTURE1 : GL_TEXTURE0);
+            gl.BindTexture(GL_TEXTURE_2D, fieldTex);
+            gl.ActiveTexture(GL_TEXTURE0);
+            currentTexture = 0;
+            gl.Uniform2i(pu.topOrigin, currentTop ? srcX : 0, currentTop ? srcY : 0);
+            gl.Uniform2i(pu.bottomOrigin, currentTop ? 0 : srcX, currentTop ? 0 : srcY);
+            gl.Uniform1i(pu.scale, static_cast<GLint>(scale));
+            gl.Uniform1i(pu.mode, deinterlace);
+            gl.BindVertexArray(presentVao);
+            gl.DrawArrays(GL_TRIANGLES, 0, 3);
+            gl.BindVertexArray(vao);
+            ++weaves;
+        }
+        else
+        {
+            bindFramebuffer(rt->tex, 0);
+            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
+            gl.BlitFramebuffer(srcX, srcY, srcX + fieldW, srcY + fieldH, 0, 0, static_cast<GLint>(width * scale),
+                               static_cast<GLint>(height * scale), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+        if (halfHeight && scaleY == scale && deinterlace != 0 && presentProgram != 0)
+        {
+            // this field, for the next presentation
+            if (!fieldTex || fieldW0 != fieldW || fieldH0 != fieldH)
+            {
+                if (!fieldTex)
+                {
+                    gl.GenTextures(1, &fieldTex);
+                    gl.GenFramebuffers(1, &fieldFbo);
+                }
+                gl.BindTexture(GL_TEXTURE_2D, fieldTex);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fieldW, fieldH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                currentTexture = 0;
+                gl.BindFramebuffer(GL_FRAMEBUFFER, fieldFbo);
+                gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fieldTex, 0);
+                fieldW0 = fieldW;
+                fieldH0 = fieldH;
+            }
+            bindFramebuffer(rt->tex, 0);
+            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, fieldFbo);
+            gl.BlitFramebuffer(srcX, srcY, srcX + fieldW, srcY + fieldH, 0, 0, fieldW, fieldH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            fieldValid = true;
+            fieldHalfLine = rt->halfLine;
+        }
+        else
+            fieldValid = false;
         gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
         frame.gpuFence = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         gl.Flush(); // the fence must reach the GPU before another context waits for it
         frame.gpuTexture = presentTex[i];
-        frame.width = width;
-        frame.height = height;
+        frame.width = width * scale;
+        frame.height = height * scale;
         frame.displayFbp = fbp;
         frame.sourceFbp = fbp;
         ++gpuPresents;

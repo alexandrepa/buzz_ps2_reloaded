@@ -1184,7 +1184,7 @@ void GSCpuBackend::ProcessCommands(std::vector<QueuedCommand> &work)
             minVy = std::min(minVy, command.batch.vertices[i].y);
             maxVy = std::max(maxVy, command.batch.vertices[i].y);
         }
-        const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+        const float ofy = static_cast<float>(ctx.xyoffset.ofy) / 16.0f;
         const int rowLo = std::clamp(static_cast<int>(std::floor(minVy - ofy)) - 1, static_cast<int>(ctx.scissor.y0),
                                      static_cast<int>(ctx.scissor.y1));
         const int rowHi = std::clamp(static_cast<int>(std::ceil(maxVy - ofy)) + 1, static_cast<int>(ctx.scissor.y0),
@@ -2365,15 +2365,17 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
     const GSVertex &v2 = batch.vertices[2];
     const auto &ctx = state.context;
 
-    int ofx = ctx.xyoffset.ofx >> 4;
-    int ofy = ctx.xyoffset.ofy >> 4;
+    // buzz-native: the offset keeps its 1/16 pixel fraction, as the vertices do (Buzz draws its second field with
+    // Y and OFY both half a pixel higher: truncating OFY alone shifted that field by half a line)
+    const float ofx = static_cast<float>(ctx.xyoffset.ofx) / 16.0f;
+    const float ofy = static_cast<float>(ctx.xyoffset.ofy) / 16.0f;
 
-    float fx0 = v0.x - static_cast<float>(ofx);
-    float fy0 = v0.y - static_cast<float>(ofy);
-    float fx1 = v1.x - static_cast<float>(ofx);
-    float fy1 = v1.y - static_cast<float>(ofy);
-    float fx2 = v2.x - static_cast<float>(ofx);
-    float fy2 = v2.y - static_cast<float>(ofy);
+    float fx0 = v0.x - ofx;
+    float fy0 = v0.y - ofy;
+    float fx1 = v1.x - ofx;
+    float fy1 = v1.y - ofy;
+    float fx2 = v2.x - ofx;
+    float fy2 = v2.y - ofy;
 
     int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
     int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));

@@ -952,6 +952,9 @@ bool PS2Runtime::initialize(const char *title)
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+        // buzz-native: borderless full screen by default (PS2X_FULLSCREEN=0: a window); F11 toggles it
+        if (!(std::getenv("PS2X_FULLSCREEN") && std::atoi(std::getenv("PS2X_FULLSCREEN")) == 0))
+            ToggleBorderlessWindowed();
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
@@ -2689,6 +2692,8 @@ void PS2Runtime::run()
         uint32_t gpuFrameTexture = 0u;
         UploadFrame(frameTex, this, presentWidth, presentHeight, gpuFrameTexture);
 
+        if (IsKeyPressed(KEY_F11))
+            ToggleBorderlessWindowed();
         BeginDrawing();
         ClearBackground(BLACK);
         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));

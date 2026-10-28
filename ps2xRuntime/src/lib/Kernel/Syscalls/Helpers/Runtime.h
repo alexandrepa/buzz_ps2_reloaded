@@ -314,7 +314,9 @@ static void ensureOsdConfigInitialized()
 
     int tz = clampTimezoneOffset(getTimezoneOffsetMinutes());
     uint32_t spdifMode = 1;   // disabled
-    uint32_t screenType = 0;  // 4:3
+    // buzz-native: the console's screen type is 16:9 (PS2X_WIDESCREEN=0: 4:3); Buzz then renders anamorphic 16:9
+    // and the window shows the frame at 16:9
+    uint32_t screenType = std::getenv("PS2X_WIDESCREEN") && std::atoi(std::getenv("PS2X_WIDESCREEN")) == 0 ? 0u : 2u;
     uint32_t videoOutput = 0; // RGB
     uint32_t japLanguage = 1; // non-japanese
     uint32_t ps1drvConfig = 0;
