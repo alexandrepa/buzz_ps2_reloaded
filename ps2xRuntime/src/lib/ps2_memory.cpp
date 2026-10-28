@@ -11,6 +11,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <immintrin.h>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1844,6 +1845,13 @@ struct PS2Memory::VuWorker
     std::deque<Job> jobs;
     bool busy = false, stop = false;
     std::thread::id id;
+    // buzz-native: the EE polls DMA state hundreds of times a frame and waits for this worker each time (drain), and
+    // the worker then waits for the next job: both sides spin briefly before sleeping, so that a hand-over does not
+    // cost a kernel sleep and wake-up. Written under the mutex, read without it while spinning.
+    static constexpr int kSpin = 4000; // _mm_pause iterations, a few hundred microseconds at most
+    std::atomic<uint32_t> queued{0};   // jobs.size()
+    std::atomic<bool> idle{true};      // jobs.empty() && !busy (drain's condition)
+    std::atomic<bool> stopping{false};
 
     explicit VuWorker(PS2Memory *owner) : memory(owner)
     {
@@ -1855,6 +1863,7 @@ struct PS2Memory::VuWorker
         {
             std::lock_guard<std::mutex> lock(mutex);
             stop = true;
+            stopping.store(true, std::memory_order_relaxed);
         }
         cv.notify_all();
         if (thread.joinable())
@@ -1869,13 +1878,25 @@ struct PS2Memory::VuWorker
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 busy = false;
+                if (jobs.empty())
+                    idle.store(true, std::memory_order_release);
                 idleCv.notify_all();
+                if (jobs.empty() && !stop)
+                {
+                    lock.unlock();
+                    for (int i = 0; i < kSpin && queued.load(std::memory_order_acquire) == 0u &&
+                                    !stopping.load(std::memory_order_relaxed); ++i)
+                        _mm_pause();
+                    lock.lock();
+                }
                 cv.wait(lock, [&] { return !jobs.empty() || stop; });
                 if (jobs.empty())
                     return;
                 job = std::move(jobs.front());
                 jobs.pop_front();
+                queued.store(static_cast<uint32_t>(jobs.size()), std::memory_order_relaxed);
                 busy = true;
+                idle.store(false, std::memory_order_relaxed);
             }
             idleCv.notify_all();
             const auto start = std::chrono::steady_clock::now();
@@ -1891,6 +1912,8 @@ struct PS2Memory::VuWorker
         std::unique_lock<std::mutex> lock(mutex);
         idleCv.wait(lock, [&] { return jobs.size() < 4096u; }); // bounded run-ahead
         jobs.push_back(std::move(job));
+        idle.store(false, std::memory_order_relaxed);
+        queued.store(static_cast<uint32_t>(jobs.size()), std::memory_order_release);
         lock.unlock();
         cv.notify_one();
     }
@@ -1898,6 +1921,14 @@ struct PS2Memory::VuWorker
     {
         if (std::this_thread::get_id() == id)
             return;
+        // idle is stored with release after the worker's last job, under the mutex: seeing it set (acquire) makes
+        // that job's effects visible, as the locked wait below does
+        for (int i = 0; i < kSpin; ++i)
+        {
+            if (idle.load(std::memory_order_acquire))
+                return;
+            _mm_pause();
+        }
         std::unique_lock<std::mutex> lock(mutex);
         idleCv.wait(lock, [&] { return jobs.empty() && !busy; });
     }
