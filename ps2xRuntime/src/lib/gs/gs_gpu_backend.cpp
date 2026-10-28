@@ -449,6 +449,60 @@ struct GSGpuBackend::Impl
     GLFWwindow *context = nullptr;
     GLuint program = 0, vao = 0, vbo = 0;
     GLuint presentProgram = 0, presentVao = 0;
+    // values last given to the main program's uniforms (they belong to the program object, which only the draws
+    // update): a draw sets only those that change, about two thirds of the calls otherwise
+    struct UniformCache
+    {
+        std::array<std::array<uint32_t, 4>, 128> value{};
+        std::array<bool, 128> known{};
+        bool changed(GLint loc, uint32_t a, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0)
+        {
+            if (loc < 0 || loc >= 128)
+                return loc >= 0;
+            const std::array<uint32_t, 4> v{a, b, c, d};
+            if (known[loc] && value[loc] == v)
+                return false;
+            known[loc] = true;
+            value[loc] = v;
+            return true;
+        }
+        static uint32_t bits(float f)
+        {
+            uint32_t b;
+            std::memcpy(&b, &f, sizeof(b));
+            return b;
+        }
+    } uc;
+    void setI(GLint loc, int v)
+    {
+        if (uc.changed(loc, static_cast<uint32_t>(v)))
+            gl.Uniform1i(loc, v);
+    }
+    void setI2(GLint loc, int a, int b)
+    {
+        if (uc.changed(loc, static_cast<uint32_t>(a), static_cast<uint32_t>(b)))
+            gl.Uniform2i(loc, a, b);
+    }
+    void setI4(GLint loc, int a, int b, int c, int d)
+    {
+        if (uc.changed(loc, static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<uint32_t>(c), static_cast<uint32_t>(d)))
+            gl.Uniform4i(loc, a, b, c, d);
+    }
+    void setF(GLint loc, float a)
+    {
+        if (uc.changed(loc, UniformCache::bits(a)))
+            gl.Uniform1f(loc, a);
+    }
+    void setF2(GLint loc, float a, float b)
+    {
+        if (uc.changed(loc, UniformCache::bits(a), UniformCache::bits(b)))
+            gl.Uniform2f(loc, a, b);
+    }
+    void setF3(GLint loc, float a, float b, float c)
+    {
+        if (uc.changed(loc, UniformCache::bits(a), UniformCache::bits(b), UniformCache::bits(c)))
+            gl.Uniform3f(loc, a, b, c);
+    }
     struct
     {
         GLint topOrigin = -1, bottomOrigin = -1, scale = -1, mode = -1;
@@ -1787,41 +1841,41 @@ struct GSGpuBackend::Impl
         gl.Scissor(k.sx0 * scale, k.sy0 * scaleY, std::max(0, static_cast<int>(k.sx1) - static_cast<int>(k.sx0) + 1) * scale,
                    std::max(0, static_cast<int>(k.sy1) - static_cast<int>(k.sy0) + 1) * scaleY);
         gl.UseProgram(program);
-        gl.Uniform2f(u.viewport, static_cast<float>(rt.width), static_cast<float>(rt.height));
-        gl.Uniform1i(u.tme, k.tme);
-        gl.Uniform1i(u.fst, k.fst);
-        gl.Uniform1i(u.iip, k.iip);
-        gl.Uniform1i(u.fge, k.fge);
-        gl.Uniform1i(u.fba, k.fba);
-        gl.Uniform1i(u.pabe, k.pabe);
-        gl.Uniform1i(u.date, date);
-        gl.Uniform1i(u.datm, (k.test >> 15) & 1u);
+        setF2(u.viewport, static_cast<float>(rt.width), static_cast<float>(rt.height));
+        setI(u.tme, k.tme);
+        setI(u.fst, k.fst);
+        setI(u.iip, k.iip);
+        setI(u.fge, k.fge);
+        setI(u.fba, k.fba);
+        setI(u.pabe, k.pabe);
+        setI(u.date, date);
+        setI(u.datm, (k.test >> 15) & 1u);
         if (date)
         {
             gl.ActiveTexture(GL_TEXTURE1);
             gl.BindTexture(GL_TEXTURE_2D, destinationCopy);
         }
         gl.ActiveTexture(GL_TEXTURE0);
-        gl.Uniform3f(u.fogColor, static_cast<float>(k.fogRgb & 0xFF), static_cast<float>((k.fogRgb >> 8) & 0xFF),
+        setF3(u.fogColor, static_cast<float>(k.fogRgb & 0xFF), static_cast<float>((k.fogRgb >> 8) & 0xFF),
                      static_cast<float>((k.fogRgb >> 16) & 0xFF));
         if (k.tme)
         {
             gl.ActiveTexture(GL_TEXTURE0);
             gl.BindTexture(GL_TEXTURE_2D, sampledTexture);
-            gl.Uniform1i(u.tfx, k.tfx);
-            gl.Uniform1i(u.tcc, k.tcc);
-            gl.Uniform1i(u.linear, k.linear);
-            gl.Uniform2i(u.texSize, k.texW, k.texH);
-            gl.Uniform2i(u.texLimit, k.limitW, k.limitH);
-            gl.Uniform2i(u.texScale, k.texScale ? static_cast<GLint>(scale) : 1, k.texScale ? static_cast<GLint>(scaleY) : 1);
-            gl.Uniform4i(u.wrap, static_cast<int>(k.clamp & 3u), static_cast<int>((k.clamp >> 2) & 3u), 0, 0);
-            gl.Uniform4i(u.region, static_cast<int>((k.clamp >> 4) & 0x3FFu), static_cast<int>((k.clamp >> 14) & 0x3FFu),
+            setI(u.tfx, k.tfx);
+            setI(u.tcc, k.tcc);
+            setI(u.linear, k.linear);
+            setI2(u.texSize, k.texW, k.texH);
+            setI2(u.texLimit, k.limitW, k.limitH);
+            setI2(u.texScale, k.texScale ? static_cast<GLint>(scale) : 1, k.texScale ? static_cast<GLint>(scaleY) : 1);
+            setI4(u.wrap, static_cast<int>(k.clamp & 3u), static_cast<int>((k.clamp >> 2) & 3u), 0, 0);
+            setI4(u.region, static_cast<int>((k.clamp >> 4) & 0x3FFu), static_cast<int>((k.clamp >> 14) & 0x3FFu),
                          static_cast<int>((k.clamp >> 24) & 0x3FFu), static_cast<int>((k.clamp >> 34) & 0x3FFu));
         }
         else
             gl.BindTexture(GL_TEXTURE_2D, 0); // no stale render-target binding for an untextured draw
         const uint32_t C = (k.alpha >> 4) & 3u;
-        gl.Uniform1f(u.fix, k.abe && C == 2u ? static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f : -1.0f);
+        setF(u.fix, k.abe && C == 2u ? static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f : -1.0f);
         setBlend(k);
 
         // colour write mask (whole channels only)
@@ -1846,13 +1900,13 @@ struct GSGpuBackend::Impl
 
         const bool ate = (k.test & 1u) != 0u;
         const int atst = ate ? static_cast<int>((k.test >> 1) & 7u) : 1;
-        gl.Uniform1i(u.atst, atst);
-        gl.Uniform1i(u.aref, static_cast<int>((k.test >> 4) & 0xFFu));
+        setI(u.atst, atst);
+        setI(u.aref, static_cast<int>((k.test >> 4) & 0xFFu));
         const uint32_t afail = static_cast<uint32_t>((k.test >> 12) & 3u);
         const GLsizei count = static_cast<GLsizei>(vertices.size());
         const auto pass = [&](int atPass, GLboolean r, GLboolean g, GLboolean b, GLboolean a, bool depth)
         {
-            gl.Uniform1i(u.atPass, atPass);
+            setI(u.atPass, atPass);
             gl.ColorMask(r, g, b, a);
             gl.DepthMask(depth ? GL_TRUE : GL_FALSE);
             gl.DrawArrays(GL_TRIANGLES, 0, count);
