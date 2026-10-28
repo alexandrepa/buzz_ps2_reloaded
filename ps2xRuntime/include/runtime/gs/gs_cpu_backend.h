@@ -133,6 +133,9 @@ private:
 
     GSTransferCommand m_transfer{};
     GSTransferSnapshot m_transferState{};
+    // buzz-native: bytes of a 24-bit pixel split between two uploads of the same transfer
+    uint8_t m_uploadCarry[3]{};
+    uint32_t m_uploadCarryBytes = 0;
     std::vector<uint8_t> m_localToHostBuffer;
     size_t m_localToHostReadPos = 0;
 };

@@ -2673,6 +2673,7 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
     m_transferState.copiedPixels = 0u;
     m_transferState.direction = command.direction;
     m_transferState.localToHostPendingBytes = 0u;
+    m_uploadCarryBytes = 0u;
 
     if (command.direction == 2u)
         PerformLocalToLocalTransfer();
@@ -2687,6 +2688,16 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         return;
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
         return;
+    // the host data is one stream: a 24-bit pixel split by the previous upload is completed with this one's bytes
+    std::vector<uint8_t> joined;
+    if (m_uploadCarryBytes != 0u)
+    {
+        joined.assign(m_uploadCarry, m_uploadCarry + m_uploadCarryBytes);
+        joined.insert(joined.end(), data, data + sizeBytes);
+        m_uploadCarryBytes = 0u;
+        data = joined.data();
+        sizeBytes = static_cast<uint32_t>(joined.size());
+    }
 
     // This is a software read cache, not the GS hardware texture cache. New
     // uploads must not leave its copied page behind for DecodeTexture/CLUT.
@@ -2699,11 +2710,16 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
     const uint32_t dsax = m_transfer.trxpos.dsax;
     uint32_t offset = 0u;
 
+    // buzz-native: the position advances incrementally (x = dsax + copied % rrw, y = dsay + copied / rrw), one
+    // division per packet instead of two per pixel
+    uint32_t column = m_transferState.copiedPixels % rrw;
+    m_transferState.x = dsax + column;
+    m_transferState.y = m_transfer.trxpos.dsay + m_transferState.copiedPixels / rrw;
     auto advancePixel = [&](uint32_t count)
     {
         const uint32_t totalPixels = m_transferState.totalPixels;
-        m_transferState.copiedPixels =
-            std::min<uint32_t>(totalPixels, m_transferState.copiedPixels + count);
+        const uint32_t before = m_transferState.copiedPixels;
+        m_transferState.copiedPixels = std::min<uint32_t>(totalPixels, before + count);
 
         if (m_transferState.copiedPixels >= totalPixels)
         {
@@ -2712,8 +2728,13 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
             return;
         }
 
-        m_transferState.x = dsax + (m_transferState.copiedPixels % rrw);
-        m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
+        column += m_transferState.copiedPixels - before;
+        while (column >= rrw)
+        {
+            column -= rrw;
+            ++m_transferState.y;
+        }
+        m_transferState.x = dsax + column;
     };
 
     while (offset < sizeBytes && m_transferState.direction == 0u)
@@ -2736,7 +2757,11 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         case GS_PSM_Z24:
         {
             if (sizeBytes - offset < 3u)
+            {
+                m_uploadCarryBytes = sizeBytes - offset;
+                std::memcpy(m_uploadCarry, data + offset, m_uploadCarryBytes);
                 return;
+            }
             const uint32_t value = static_cast<uint32_t>(data[offset]) |
                                    (static_cast<uint32_t>(data[offset + 1u]) << 8u) |
                                    (static_cast<uint32_t>(data[offset + 2u]) << 16u);
@@ -2770,17 +2795,12 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
             const uint8_t packed = data[offset++];
             const uint32_t firstPixel = m_transferState.copiedPixels;
-            WriteVramUnlocked(dpsm, dbp, dbw,
-                              dsax + (firstPixel % rrw),
-                              m_transfer.trxpos.dsay + (firstPixel / rrw),
-                              packed & 0x0Fu);
+            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, packed & 0x0Fu);
             if (firstPixel + 1u < m_transferState.totalPixels)
             {
-                const uint32_t secondPixel = firstPixel + 1u;
-                WriteVramUnlocked(dpsm, dbp, dbw,
-                                  dsax + (secondPixel % rrw),
-                                  m_transfer.trxpos.dsay + (secondPixel / rrw),
-                                  (packed >> 4u) & 0x0Fu);
+                const bool wraps = column + 1u >= rrw;
+                WriteVramUnlocked(dpsm, dbp, dbw, wraps ? dsax : m_transferState.x + 1u,
+                                  wraps ? m_transferState.y + 1u : m_transferState.y, (packed >> 4u) & 0x0Fu);
             }
             advancePixel(std::min<uint32_t>(2u, m_transferState.totalPixels - firstPixel));
             break;
