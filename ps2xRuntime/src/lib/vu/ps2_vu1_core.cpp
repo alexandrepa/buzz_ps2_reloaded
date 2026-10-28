@@ -2167,6 +2167,15 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 blockCtx.pairs = 0;
                 if (slot >= 0 && g_buzzVu1Blocks[slot].fn(*this, blockCtx))
                 {
+                    // the blocks leave the state lazy (Vu1Jit::leaveR): the next recompiled block is entered
+                    // directly, and the run loop's invariant is restored once the chain stops
+                    while (!blockCtx.programEnded && !m_state.branchPending && !m_state.ebit && !m_state.haltAfterDelaySlot)
+                    {
+                        const int32_t next = blocks->index[m_state.pc / 8u];
+                        if (next < 0 || !g_buzzVu1Blocks[next].fn(*this, blockCtx))
+                            break;
+                    }
+                    Vu1Jit::exitR(*this, m_cycle);
                     pairCount += blockCtx.pairs;
                     if (blockCtx.programEnded)
                     {

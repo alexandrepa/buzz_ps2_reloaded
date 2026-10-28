@@ -946,6 +946,14 @@ struct Vu1Jit
         if (vu.m_storeMask != 0u)
             flushStores(vu);
     }
+    // leaving a block for the next one of the chain (VU1Interpreter::run calls exitR when the chain stops): the
+    // state stays as lazy as between two pairs of a block, which every block handles (flag entries applied when
+    // read, FDIV/EFU results committed by their readers, m_nextCommitCycle a lower bound of FDIV and EFU only)
+    static VU1_JIT_INLINE void leaveR(V &vu, uint64_t cycle)
+    {
+        vu.m_cycle = cycle;
+        vu.m_state.cycles = cycle;
+    }
     // leaving at cycle: m_cycle, overdue flag entries, the commit schedule
     static VU1_JIT_INLINE void exitR(V &vu, uint64_t cycle)
     {
