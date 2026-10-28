@@ -1849,7 +1849,8 @@ struct PS2Memory::VuWorker
     // buzz-native: the EE polls DMA state hundreds of times a frame and waits for this worker each time (drain), and
     // the worker then waits for the next job: both sides spin briefly before sleeping, so that a hand-over does not
     // cost a kernel sleep and wake-up. Written under the mutex, read without it while spinning.
-    static constexpr int kSpin = 4000; // _mm_pause iterations, a few hundred microseconds at most
+    // _mm_pause iterations, a few hundred microseconds at most (experiment: PS2X_VUW_SPIN)
+    static inline const int kSpin = std::getenv("PS2X_VUW_SPIN") ? std::atoi(std::getenv("PS2X_VUW_SPIN")) : 4000;
     std::atomic<uint32_t> queued{0};   // jobs.size()
     std::atomic<bool> idle{true};      // jobs.empty() && !busy (drain's condition)
     std::atomic<bool> stopping{false};
@@ -1948,7 +1949,7 @@ struct PS2Memory::GsFeeder
     std::atomic<bool> idle{true};
     std::atomic<uint32_t> queued{0};
     std::atomic<bool> stopping{false};
-    static constexpr int kSpin = 4000;
+    static inline const int kSpin = std::getenv("PS2X_FEEDER_SPIN") ? std::atoi(std::getenv("PS2X_FEEDER_SPIN")) : 4000;
 
     explicit GsFeeder(std::function<void(const uint8_t *, uint32_t)> fn) : sink(std::move(fn))
     {
