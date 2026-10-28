@@ -383,6 +383,114 @@ struct Vu1Jit
         FlagsDead = 3
     };
     enum : uint8_t { NormalVs = 1u, NormalSrc = 2u, NormalAcc = 4u };
+    // the loose FMAC (VU1Interpreter::m_loose): the arithmetic of upperFast without its operand and range checks
+    template <int Mode, uint8_t NormalInputs>
+    static VU1_JIT_INLINE bool upperLoose(V &vu, uint32_t instr, vu1fast::FastKind kind, vu1fast::FastSrc srcKind,
+                                          uint8_t bc, bool toAcc, uint8_t dest, uint64_t cycle, uint32_t *stickyAcc)
+    {
+        using namespace vu1fast;
+        const int lanes = kDestLanes[dest];
+        // exponent 255 (an ordinary huge value on the VU, Inf/NaN on the host) -> sign | FLT_MAX, as normalizeOperand:
+        // a signed minimum bounds the positive values, an unsigned one the negative values (PCSX2's clamp)
+        const auto clamp = [](__m128 value)
+        {
+            __m128i bits = _mm_min_epi32(_mm_castps_si128(value), _mm_set1_epi32(0x7F7FFFFF));
+            bits = _mm_min_epu32(bits, _mm_set1_epi32(static_cast<int>(0xFF7FFFFFu)));
+            return _mm_castsi128_ps(bits);
+        };
+        // (operands written by an FMAC of the block, NormalInputs, are finite already)
+        __m128 vs = _mm_loadu_ps(vu.m_state.vf[FS(instr)]);
+        if (!(NormalInputs & NormalVs))
+            vs = clamp(vs);
+        __m128 src = srcKind == SrcVt ? _mm_loadu_ps(vu.m_state.vf[FT(instr)])
+                                      : _mm_set1_ps(srcKind == SrcBc ? vu.m_state.vf[FT(instr)][bc]
+                                                    : srcKind == SrcQ ? vu.m_state.q : vu.m_state.i);
+        if (!(NormalInputs & NormalSrc))
+            src = clamp(src);
+        __m128 acc = _mm_setzero_ps();
+        if (kind == FastMadd || kind == FastMsub)
+        {
+            acc = _mm_loadu_ps(vu.m_state.acc);
+            if (!(NormalInputs & NormalAcc))
+                acc = clamp(acc);
+        }
+        __m128 result;
+        switch (kind)
+        {
+        case FastAdd: result = _mm_add_ps(vs, src); break;
+        case FastSub: result = _mm_sub_ps(vs, src); break;
+        case FastMul: result = _mm_mul_ps(vs, src); break;
+        case FastMadd: result = _mm_fmadd_ps(vs, src, acc); break;
+        case FastMsub: result = _mm_fnmadd_ps(vs, src, acc); break;
+        case FastMax: result = _mm_max_ps(vs, src); break;
+        default: result = _mm_min_ps(vs, src); break;
+        }
+        float *target = toAcc ? vu.m_state.acc : vu.m_state.vf[FD(instr)];
+        const __m128 laneMask = _mm_castsi128_ps(_mm_set_epi32((lanes & 8) ? -1 : 0, (lanes & 4) ? -1 : 0,
+                                                               (lanes & 2) ? -1 : 0, (lanes & 1) ? -1 : 0));
+        _mm_storeu_ps(target, _mm_blendv_ps(_mm_loadu_ps(target), result, laneMask));
+        if (kind == FastMax || kind == FastMini)
+            return true;
+        const int zeroLanes = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                                  _mm_and_si128(_mm_castps_si128(result), _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128()))) & lanes;
+        const int signLanes = _mm_movemask_ps(result) & lanes;
+        // MAC only (Buzz's microcode reads MAC, never the status), unless no reader can see it before the next one
+        if (Mode == FlagsLive)
+        {
+            const uint32_t slot = vu.m_macHead++ & 3u;
+            if (vu.m_macReady[slot] <= cycle) // replaced while due (four younger writers pending): MAC holds it now
+            {
+                if (vu.m_flagCount != 0u)
+                {
+                    vu.m_cycle = cycle; // the ring's older entries first
+                    flushFlags(vu);
+                }
+                vu.m_state.mac = vu.m_macValue[slot];
+            }
+            vu.m_macReady[slot] = cycle + V::kFmacLatency;
+            vu.m_macValue[slot] = static_cast<uint16_t>(kDestLanes[zeroLanes] | (kDestLanes[signLanes] << 4));
+        }
+        return true;
+    }
+    // loose mode: MAC as a reader at cycle sees it (after the ring's due entries, which are older)
+    static VU1_JIT_INLINE void applyMac(V &vu, uint64_t cycle)
+    {
+        for (uint32_t k = 1; k <= 4u; ++k)
+        {
+            const uint32_t slot = (vu.m_macHead - k) & 3u;
+            if (vu.m_macReady[slot] <= cycle)
+            {
+                vu.m_state.mac = vu.m_macValue[slot];
+                return;
+            }
+        }
+    }
+    // loose mode: the MAC history back into the flag ring (due values applied, pending ones queued), before code
+    // that uses the ring itself
+    static __attribute__((noinline)) void materializeMacSlow(V &vu, uint64_t cycle)
+    {
+        vu.m_cycle = cycle;
+        flushFlags(vu);
+        applyMac(vu, cycle);
+        for (uint32_t k = 4; k >= 1u; --k)
+        {
+            const uint32_t slot = (vu.m_macHead - k) & 3u;
+            const uint64_t ready = vu.m_macReady[slot];
+            if (ready != UINT64_MAX && ready > cycle)
+                if (V::FlagPipelineEntry *entry = allocFlagAt(vu, ready - V::kFmacLatency))
+                {
+                    entry->mac = vu.m_macValue[slot];
+                    entry->writesMac = true;
+                }
+            vu.m_macReady[slot] = UINT64_MAX;
+        }
+        vu.m_cycle = cycle;
+    }
+    static VU1_JIT_INLINE void materializeMac(V &vu, uint64_t cycle)
+    {
+        if (vu.m_macReady[(vu.m_macHead - 1u) & 3u] != UINT64_MAX)
+            materializeMacSlow(vu, cycle);
+    }
     template <int Mode, uint8_t NormalInputs = 0u>
     static VU1_JIT_INLINE bool upperFast(V &vu, uint32_t instr, uint8_t kindValue, uint8_t srcValue, uint8_t bc,
                                          bool toAcc, uint64_t cycle = 0, uint32_t *stickyAcc = nullptr)
@@ -394,6 +502,8 @@ struct Vu1Jit
         const uint8_t dest = DEST(instr);
         if (dest == 0u)
             return true;
+        if (Mode != FlagsInterp && vu.m_loose)
+            return upperLoose<Mode, NormalInputs>(vu, instr, kind, srcKind, bc, toAcc, dest, cycle, stickyAcc);
         const int lanes = kDestLanes[dest];
         __m128 vs = _mm_loadu_ps(vu.m_state.vf[FS(instr)]);
         if (!(NormalInputs & NormalVs))
@@ -652,6 +762,7 @@ struct Vu1Jit
     // bits go first, in an entry of the same cycle (its current bits are replaced by the next entry's at once)
     static VU1_JIT_INLINE void beforeGenericFlags(V &vu, uint64_t cycle, uint32_t &stickyAcc)
     {
+        materializeMac(vu, cycle);
         vu.m_cycle = cycle;
         flushFlags(vu);
         if (stickyAcc != 0u)
@@ -673,6 +784,7 @@ struct Vu1Jit
     static VU1_JIT_INLINE void lowerGenericAt(V &vu, Vu1BlockCtx &c, uint32_t lower, uint32_t upper, uint64_t cycle,
                                               uint32_t pc)
     {
+        materializeMac(vu, cycle);
         vu.m_cycle = cycle;
         vu.m_state.pc = pc;
         commitDue(vu);
@@ -712,6 +824,7 @@ struct Vu1Jit
     static VU1_JIT_INLINE void flagReadAt(V &vu, uint32_t instr, uint64_t cycle)
     {
         flagsAt(vu, cycle);
+        applyMac(vu, cycle);
         const uint8_t it = VIT(instr), is = VIS(instr);
         const uint32_t imm24 = instr & 0xFFFFFFu;
         const uint32_t imm12 = (((instr >> 21) & 0x1u) << 11) | (instr & 0x7FFu);
@@ -957,6 +1070,7 @@ struct Vu1Jit
     // leaving at cycle: m_cycle, overdue flag entries, the commit schedule
     static VU1_JIT_INLINE void exitR(V &vu, uint64_t cycle)
     {
+        materializeMac(vu, cycle);
         vu.m_cycle = cycle;
         vu.m_state.cycles = cycle;
         flushFlags(vu);

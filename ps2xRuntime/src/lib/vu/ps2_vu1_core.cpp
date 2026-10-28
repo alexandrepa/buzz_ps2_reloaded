@@ -90,6 +90,7 @@ void VU1Interpreter::resetScheduler()
     m_accWritePipeline = {};
     m_flagMask = m_storeMask = m_vfMask = m_viMask = m_accMask = 0u;
     m_flagHead = m_flagCount = 0u;
+    m_macReady.fill(UINT64_MAX);
     // buzz-native: reset the transfer state only; the 64 KiB packet buffer is always written before it is read
     m_xgkick.sourceAddress = 0;
     m_xgkick.totalBytes = 0;
@@ -1999,7 +2000,31 @@ void VU1Interpreter::runVerified(uint8_t *vuCode, uint32_t codeSize,
     if (refGif != mainGif)
         note("gif");
     if (std::memcmp(refData.data(), vuData, dataSize) != 0)
+    {
         note("data");
+        static const bool s_detail = std::getenv("PS2X_VU1_VERIFY_DETAIL") != nullptr;
+        if (s_detail)
+        {
+            uint32_t shown = 0, total = 0;
+            for (uint32_t off = 0; off + 4u <= dataSize; off += 4u)
+            {
+                uint32_t a, b;
+                std::memcpy(&a, refData.data() + off, 4);
+                std::memcpy(&b, vuData + off, 4);
+                if (a == b)
+                    continue;
+                ++total;
+                if (shown++ < 4u)
+                {
+                    float fa, fb;
+                    std::memcpy(&fa, &a, 4);
+                    std::memcpy(&fb, &b, 4);
+                    std::fprintf(stderr, "[vu1-verify]   data+0x%x ref %08x (%g) loose %08x (%g)\n", off, a, fa, b, fb);
+                }
+            }
+            std::fprintf(stderr, "[vu1-verify]   %u data words differ\n", total);
+        }
+    }
     const bool settled = !ref->pipelinesPending() && !pipelinesPending();
     if (settled)
     {
@@ -2013,8 +2038,15 @@ void VU1Interpreter::runVerified(uint8_t *vuCode, uint32_t codeSize,
             std::memcmp(&ref->m_state.p, &m_state.p, sizeof(float)) != 0 ||
             std::memcmp(&ref->m_state.i, &m_state.i, sizeof(float)) != 0 || ref->m_state.r != m_state.r)
             note("qpir");
-        if (ref->m_state.mac != m_state.mac || ref->m_state.status != m_state.status || ref->m_state.clip != m_state.clip)
+        // loose mode keeps MAC and CLIP only (status is never read by the game's microcode)
+        if (ref->m_state.mac != m_state.mac || ref->m_state.clip != m_state.clip ||
+            (!m_loose && ref->m_state.status != m_state.status))
+        {
             note("flags");
+            if (std::getenv("PS2X_VU1_VERIFY_DETAIL"))
+                std::fprintf(stderr, "[vu1-verify]   mac ref %04x main %04x, clip ref %06x main %06x\n", ref->m_state.mac,
+                             m_state.mac, ref->m_state.clip, m_state.clip);
+        }
     }
     else
         ++s_partial;
@@ -2078,6 +2110,11 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 
     const int previousRoundingMode = std::fegetround();
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+    static const bool s_loose = !(std::getenv("PS2X_VU1_STRICT") && std::atoi(std::getenv("PS2X_VU1_STRICT")) != 0);
+    m_loose = s_loose && !m_reference && m_unit == Unit::VU1;
+    const unsigned previousCsr = _mm_getcsr();
+    if (m_loose)
+        _mm_setcsr(_mm_getcsr() | 0x8040u); // FTZ | DAZ: no denormal operand or result, as on the VU
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
     // buzz-native experiment, PS2X_NO_POINTLIGHTS=1: RenderWare's lighting program skips its point lights (the light
@@ -2459,6 +2496,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_state.cycles = m_cycle;
     if (pairCount != 0u)
         buzz::g_vu1Pairs.fetch_add(pairCount, std::memory_order_relaxed);
+    if (m_loose)
+        _mm_setcsr((_mm_getcsr() & ~0x8040u) | (previousCsr & 0x8040u));
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
 }

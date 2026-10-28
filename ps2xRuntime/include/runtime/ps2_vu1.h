@@ -267,6 +267,15 @@ private:
     // latency elapses). The normal path writes them at issue: every reader interlocks on m_vfReady/m_viReady/
     // m_accReady, so it sees the same values. PS2X_VU1_VERIFY=N runs every Nth program in both modes and compares.
     bool m_reference = false;
+    // buzz-native: loose FMAC (the default; PS2X_VU1_STRICT=1 restores the exact path) as PCSX2 does it: the host's
+    // DAZ/FTZ and round-to-zero handle denormals and overflow, MAC/status keep only their Z and S bits. Results only
+    // differ from the exact path for denormal, infinite or NaN operands and in the O/U/sticky flag bits.
+    bool m_loose = false;
+    // loose mode: the MAC flags of the recompiled FMACs, newest at m_macHead - 1, ready (issue + 4) or UINT64_MAX when
+    // unused. Always newer than the flag ring's entries; Vu1Jit::materializeMac moves them back into the ring.
+    std::array<uint64_t, 4> m_macReady{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    std::array<uint16_t, 4> m_macValue{};
+    uint8_t m_macHead = 0;
     bool m_xgkickEvents = true; // PS2X_XGKICK_EVENTS=0 retains per-cycle PATH1
     std::vector<uint8_t> *m_gifCapture = nullptr; // XGKICK packets are appended here when set
     bool m_gifCaptureOnly = false;                // ...and not sent to the GIF
