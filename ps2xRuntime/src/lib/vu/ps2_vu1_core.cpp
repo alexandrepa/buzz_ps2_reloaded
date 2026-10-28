@@ -2080,6 +2080,18 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
+    // buzz-native experiment, PS2X_NO_POINTLIGHTS=1: RenderWare's lighting program skips its point lights (the light
+    // list dispatch at 0x3f0 jumps to the point light's exit at 0x7c0 instead of its per-vertex loop at 0x658)
+    static const bool s_noPointLights = std::getenv("PS2X_NO_POINTLIGHTS") != nullptr;
+    if (s_noPointLights && m_unit == Unit::VU1 && codeSize == 0x4000u && vu1Word(vuCode, 0x3f0u) == 0x5003304cu &&
+        vu1Word(vuCode, 0x7c0u) == 0x4000077du && vu1Word(vuCode, 0x7c8u) == 0x10021002u)
+    {
+        const uint32_t patched = 0x50033079u; // IBEQ vi3, vi6, 0x07c0
+        std::memcpy(vuCode + 0x3f0u, &patched, sizeof(patched));
+        m_decodedCodeCacheValid = false;
+        if (m_blocks)
+            m_blocks->code = nullptr;
+    }
     // The micro memory cannot change while the program runs (VIF MPG and EE writes happen between runs), so the
     // decoded-pair cache is validated once and then read in place.
     bool cacheInPlace = false;
