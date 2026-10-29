@@ -1,3 +1,5 @@
+#include <map>
+#include <chrono>
 #include "runtime/ps2_vu1.h"
 #include <atomic>
 #include <array>
@@ -2496,6 +2498,52 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_state.cycles = m_cycle;
     if (pairCount != 0u)
         buzz::g_vu1Pairs.fetch_add(pairCount, std::memory_order_relaxed);
+    // buzz-native: PS2X_VU1_PROG_STATS=1 sums the pairs run per VU1 microcode image (hash of the 16 KiB code memory,
+    // taken again after each upload) and saves each image to vu1prog_<hash>.bin, to tell RenderWare pipelines apart
+    static const bool s_progStats = std::getenv("PS2X_VU1_PROG_STATS") != nullptr;
+    if (s_progStats && m_unit == Unit::VU1 && vuCode && codeSize)
+    {
+        struct ProgStat { uint64_t pairs = 0, runs = 0; };
+        static std::map<uint64_t, ProgStat> s_stats;
+        static uint64_t s_gen = ~0ull, s_hash = 0;
+        static auto s_last = std::chrono::steady_clock::now();
+        const uint64_t gen = memory->getVU1CodeGeneration();
+        if (gen != s_gen)
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < codeSize; ++i)
+                h = (h ^ vuCode[i]) * 1099511628211ull;
+            s_gen = gen;
+            s_hash = h;
+            if (!s_stats.count(h))
+            {
+                char name[64];
+                std::snprintf(name, sizeof(name), "vu1prog_%016llx.bin", static_cast<unsigned long long>(h));
+                if (FILE *f = std::fopen(name, "wb"))
+                {
+                    std::fwrite(vuCode, 1, codeSize, f);
+                    std::fclose(f);
+                }
+            }
+        }
+        ProgStat &st = s_stats[s_hash];
+        st.pairs += pairCount;
+        st.runs += 1;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - s_last > std::chrono::seconds(10))
+        {
+            s_last = now;
+            uint64_t total = 0;
+            for (const auto &kv : s_stats)
+                total += kv.second.pairs;
+            for (const auto &kv : s_stats)
+                std::fprintf(stderr, "[vu1prog] %016llx pairs=%llu (%.1f%%) runs=%llu\n",
+                             static_cast<unsigned long long>(kv.first), static_cast<unsigned long long>(kv.second.pairs),
+                             total ? 100.0 * kv.second.pairs / total : 0.0, static_cast<unsigned long long>(kv.second.runs));
+            for (auto &kv : s_stats)
+                kv.second = ProgStat{};
+        }
+    }
     if (m_loose)
         _mm_setcsr((_mm_getcsr() & ~0x8040u) | (previousCsr & 0x8040u));
     if (useVuRounding && previousRoundingMode != -1)
