@@ -33,6 +33,57 @@ namespace
 {
     // FNV-1a of the code the program can reach (0..0x2ab8: up to the JR of an MSCNT continuation and its delay slot)
     // in the G3_GenericPER images Buzz uploads; other pipelines are often loaded after it
+    // A known block of microcode: recognised the first time by its FNV-1a (skip: 8 bytes left out, an instruction that
+    // differs between images), then by comparison with that copy (hashing kilobytes at each code upload or batch cost
+    // more than the native batches themselves)
+    struct CodeRef
+    {
+        uint64_t hash;
+        uint32_t size;
+        uint32_t skip; // offset of the 8 bytes not compared, or ~0u
+        std::vector<uint8_t> ref;
+        bool matches(const uint8_t *code, uint32_t available)
+        {
+            if (size > available)
+                return false;
+            if (!ref.empty())
+            {
+                if (skip == ~0u)
+                    return std::memcmp(code, ref.data(), size) == 0;
+                return std::memcmp(code, ref.data(), skip) == 0 &&
+                       std::memcmp(code + skip + 8u, ref.data() + skip + 8u, size - skip - 8u) == 0;
+            }
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < size; ++i)
+                if (skip == ~0u || i < skip || i >= skip + 8u)
+                    h = (h ^ code[i]) * 1099511628211ull;
+            if (h != hash)
+                return false;
+            ref.assign(code, code + size);
+            return true;
+        }
+    };
+
+    // (code generation, address) -> whether a CodeRef is there: the pipelines alternate between batches
+    struct CodeRefCache
+    {
+        uint64_t generation[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+        uint32_t start[4] = {};
+        bool found[4] = {};
+        unsigned next = 0;
+        bool lookup(CodeRef &block, uint64_t gen, uint32_t at, const uint8_t *code, uint32_t codeSize)
+        {
+            for (int i = 0; i < 4; ++i)
+                if (generation[i] == gen && start[i] == at)
+                    return found[i];
+            const unsigned i = next++ & 3u;
+            generation[i] = gen;
+            start[i] = at;
+            found[i] = at < codeSize && block.matches(code + at, codeSize - at);
+            return found[i];
+        }
+    };
+
     // The programs handled: G3_GenericPER, G3_SkinUvaPER (GenericPER whose conversion pass is replaced by a skinning
     // pass, see skinGeneric), and G3_UvaPER, the same with a UV transform pass after the lighting
     // (uv = q958 + q956 * u + q957 * v, written back over each vertex's qword 1, 4 vertices at a time), its code 21
@@ -634,14 +685,6 @@ namespace
     constexpr uint32_t kSkinPassSize = 0x8a0u;
     constexpr uint32_t kSkinPassSkip = 0x770u; // LQ.xyz or LQ.xyzw vf3 depending on the image (vf3.w unused)
 
-    uint64_t skinPassHash(const uint8_t *code)
-    {
-        uint64_t h = 1469598103934665603ull;
-        for (uint32_t i = 0; i < kSkinPassSize; ++i)
-            if (i < kSkinPassSkip || i >= kSkinPassSkip + 8u)
-                h = (h ^ code[i]) * 1099511628211ull;
-        return h;
-    }
 
     // number of bones the loop uses for a vertex after the first: the highest non-zero index, within the maximum
     inline int bonesOf(const uint8_t *d, uint32_t q, int maxBones)
@@ -979,17 +1022,10 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         *reinterpret_cast<const uint32_t *>(vuCode + startPC) == 0x48007800u &&
         *reinterpret_cast<const uint32_t *>(vuCode + startPC + 4u) == 0x000002ffu)
     {
-        static uint64_t s_skinGeneration = ~0ull;
-        static uint32_t s_skinStart = 0;
-        static bool s_skinMatch = false;
+        static CodeRef s_skinBlock{kSkinPassHash, kSkinPassSize, kSkinPassSkip, {}};
+        static CodeRefCache s_skinCache;
         const uint32_t start = (static_cast<uint32_t>(m_state.vi[15]) & 0xFFFFu) * 8u;
-        const uint64_t generation = memory->getVU1CodeGeneration();
-        if (generation != s_skinGeneration || start != s_skinStart)
-        {
-            s_skinGeneration = generation;
-            s_skinStart = start;
-            s_skinMatch = start + kSkinPassSize <= codeSize && skinPassHash(vuCode + start) == kSkinPassHash;
-        }
+        const bool s_skinMatch = s_skinCache.lookup(s_skinBlock, memory->getVU1CodeGeneration(), start, vuCode, codeSize);
         static const bool s_skin = !(std::getenv("PS2X_RWNATIVE_SKIN") && std::atoi(std::getenv("PS2X_RWNATIVE_SKIN")) == 0);
         skinEntry = s_skinMatch ? (s_skin && (itop & 0x3FFu) != 0u ? 1 : -1) : 0;
     }
@@ -1004,24 +1040,12 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u); // round to zero, FTZ, DAZ
         skinPass(vuData, t, n, pos, nrm);
         // A4DSkinGenericPER's second pass too, for batches without fog or culling, continued after a setup
-        static uint64_t s_pass2Generation = ~0ull;
-        static uint32_t s_pass2Start = 0;
-        static bool s_pass2Match = false, s_pass2Gem = false;
+        static CodeRef s_genericPass2{kXdGenericPass2Hash, kXdGenericPass2Size, ~0u, {}};
+        static CodeRef s_gemPass2{kXdGemPass2Hash, kXdGemPass2Size, ~0u, {}};
+        static CodeRefCache s_genericCache, s_gemCache;
         const uint64_t codeGeneration = memory->getVU1CodeGeneration();
-        if (codeGeneration != s_pass2Generation || start != s_pass2Start)
-        {
-            s_pass2Generation = codeGeneration;
-            s_pass2Start = start;
-            uint64_t h = 1469598103934665603ull;
-            const uint32_t from = start + kSkinPassSize;
-            for (uint32_t i = 0; from + kXdGenericPass2Size <= codeSize && i < kXdGenericPass2Size; ++i)
-                h = (h ^ vuCode[from + i]) * 1099511628211ull;
-            s_pass2Match = from + kXdGenericPass2Size <= codeSize && h == kXdGenericPass2Hash;
-            uint64_t g = 1469598103934665603ull;
-            for (uint32_t i = 0; from + kXdGemPass2Size <= codeSize && i < kXdGemPass2Size; ++i)
-                g = (g ^ vuCode[from + i]) * 1099511628211ull;
-            s_pass2Gem = from + kXdGemPass2Size <= codeSize && g == kXdGemPass2Hash;
-        }
+        const bool s_pass2Match = s_genericCache.lookup(s_genericPass2, codeGeneration, start + kSkinPassSize, vuCode, codeSize);
+        const bool s_pass2Gem = !s_pass2Match && s_gemCache.lookup(s_gemPass2, codeGeneration, start + kSkinPassSize, vuCode, codeSize);
         static const bool s_xdPass2 = !(std::getenv("PS2X_RWNATIVE_XD2") && std::atoi(std::getenv("PS2X_RWNATIVE_XD2")) == 0);
         const uint32_t xdOut = static_cast<uint32_t>(m_state.vi[14]) & 0xFFFFu, xdOther = static_cast<uint32_t>(m_state.vi[13]) & 0xFFFFu;
         const uint32_t xdQwords = s_pass2Gem ? 8u + 6u * n : 1u + 3u * n;
@@ -1171,15 +1195,14 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     const uint64_t generation = memory->getVU1CodeGeneration();
     if (generation != s_generation)
     {
+        static CodeRef s_programCode[] = {{kPrograms[0].hash, kPrograms[0].span, ~0u, {}},
+                                          {kPrograms[1].hash, kPrograms[1].span, ~0u, {}},
+                                          {kPrograms[2].hash, kPrograms[2].span, ~0u, {}}};
+        static_assert(sizeof(kPrograms) / sizeof(kPrograms[0]) == 3, "one CodeRef per program");
         s_program = nullptr;
-        for (const Program &candidate : kPrograms)
-        {
-            uint64_t h = 1469598103934665603ull;
-            for (uint32_t i = 0; i < candidate.span; ++i)
-                h = (h ^ vuCode[i]) * 1099511628211ull;
-            if (h == candidate.hash)
-                s_program = &candidate;
-        }
+        for (size_t i = 0; i < 3u && !s_program; ++i)
+            if (s_programCode[i].matches(vuCode, codeSize))
+                s_program = &kPrograms[i];
         s_generation = generation;
     }
     if (!s_program)
