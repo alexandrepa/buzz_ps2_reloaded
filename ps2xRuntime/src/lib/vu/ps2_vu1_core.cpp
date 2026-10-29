@@ -1953,6 +1953,8 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     m_state.itop = itop;
     m_state.stoppedByD = false;
     m_state.stoppedByT = false;
+    if (runRwNative(vuCode, codeSize, vuData, dataSize, gs, memory, m_state.pc, top, itop, maxCycles))
+        return;
     runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
 }
 
@@ -2111,6 +2113,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_activeVuDataSize = dataSize;
     m_activeGs = &gs;
     m_activeMemory = memory;
+    const uint32_t entryPc = m_state.pc;
 
     const int previousRoundingMode = std::fegetround();
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
@@ -2501,12 +2504,13 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     if (pairCount != 0u)
         buzz::g_vu1Pairs.fetch_add(pairCount, std::memory_order_relaxed);
     // buzz-native: PS2X_VU1_PROG_STATS=1 sums the pairs run per VU1 microcode image (hash of the 16 KiB code memory,
-    // taken again after each upload) and saves each image to vu1prog_<hash>.bin, to tell RenderWare pipelines apart
+    // taken again after each upload) and entry address (MSCAL target, or where an MSCNT resumes) and saves each image
+    // to vu1prog_<hash>.bin, to tell RenderWare pipelines apart
     static const bool s_progStats = std::getenv("PS2X_VU1_PROG_STATS") != nullptr;
     if (s_progStats && m_unit == Unit::VU1 && vuCode && codeSize)
     {
         struct ProgStat { uint64_t pairs = 0, runs = 0; };
-        static std::map<uint64_t, ProgStat> s_stats;
+        static std::map<std::pair<uint64_t, uint32_t>, ProgStat> s_stats;
         static uint64_t s_gen = ~0ull, s_hash = 0;
         static auto s_last = std::chrono::steady_clock::now();
         const uint64_t gen = memory->getVU1CodeGeneration();
@@ -2517,7 +2521,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 h = (h ^ vuCode[i]) * 1099511628211ull;
             s_gen = gen;
             s_hash = h;
-            if (!s_stats.count(h))
+            if (s_stats.lower_bound({h, 0u}) == s_stats.end() || s_stats.lower_bound({h, 0u})->first.first != h)
             {
                 char name[64];
                 std::snprintf(name, sizeof(name), "vu1prog_%016llx.bin", static_cast<unsigned long long>(h));
@@ -2528,7 +2532,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 }
             }
         }
-        ProgStat &st = s_stats[s_hash];
+        ProgStat &st = s_stats[{s_hash, entryPc}];
         st.pairs += pairCount;
         st.runs += 1;
         const auto now = std::chrono::steady_clock::now();
@@ -2539,8 +2543,9 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             for (const auto &kv : s_stats)
                 total += kv.second.pairs;
             for (const auto &kv : s_stats)
-                std::fprintf(stderr, "[vu1prog] %016llx pairs=%llu (%.1f%%) runs=%llu\n",
-                             static_cast<unsigned long long>(kv.first), static_cast<unsigned long long>(kv.second.pairs),
+                std::fprintf(stderr, "[vu1prog] %016llx entry=%04x pairs=%llu (%.1f%%) runs=%llu\n",
+                             static_cast<unsigned long long>(kv.first.first), kv.first.second,
+                             static_cast<unsigned long long>(kv.second.pairs),
                              total ? 100.0 * kv.second.pairs / total : 0.0, static_cast<unsigned long long>(kv.second.runs));
             for (auto &kv : s_stats)
                 kv.second = ProgStat{};

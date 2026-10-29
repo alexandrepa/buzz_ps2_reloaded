@@ -1,13 +1,17 @@
 // buzz-native: native version of RenderWare's G3_GenericPER VU1 micro-program (sky2 PDS pipeline, the most used one
-// in Buzz). Each batch is an MSCAL 0 of that program: it lights the vertices uploaded at TOP, transforms them, writes a
-// GIF packet at 0x2fc and XGKICKs it, then stops (E bit at 0x2a98). The native version reproduces, operation by
-// operation and with the loose VU arithmetic (round to zero, DAZ/FTZ, fused MADD, clamped operands), the paths whose
-// output it can match exactly:
+// in Buzz). Each batch is an MSCAL 0 of that program (setup, then the batch) or an MSCNT that resumes it at its end
+// (0x2aa8, JR to 0x138: the batch with the previous setup's registers): it lights the vertices uploaded at TOP,
+// transforms them, writes a GIF packet to the buffer in vi14 and XGKICKs it, then stops (E bit at 0x2a98). The native
+// version reproduces, operation by operation and with the loose VU arithmetic (round to zero, DAZ/FTZ, fused MADD,
+// clamped operands), the paths whose output it can match exactly:
 //   - lighting: no light, or a list of ambient (2), directional (1) and point (128) lights; no morphing (q3fc.w == 0)
-//   - transform: switch 422 (no clipping, no fog), switches 608 and 987 when every vertex is inside the guard band
-//     (fog) or when the whole batch is culled (their clipping paths differ and stay on the VU1)
-// Everything else runs on the VU1. Reference model and microcode walk-through: tools/rwnative/generic_ref.py.
-// PS2X_RWNATIVE=1 enables it, 2 also runs the VU1 and compares every packet (counts printed every 10 s).
+//   - transform: switch 422 (no clipping, no fog), switches 608 and 987 when every vertex is inside the clip volume
+//     (fog) or when the whole batch is culled
+// Batches with vertices outside the clip volume are clipped here (not as the VU1's clipper: the triangles wholly inside
+// are exact, the new vertices of the clipped ones differ; checked as images by tools/rwnative/rwclipcmp.py);
+// PS2X_RWNATIVE_CLIP=0 leaves them to the VU1. Everything else runs on the VU1. Reference model and microcode
+// walk-through: tools/rwnative/generic_ref.py.
+// PS2X_RWNATIVE=1 enables it, 2 also runs the VU1 and compares every batch (counts printed every 10 s).
 #pragma GCC optimize("fp-contract=off")
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_memory.h"
@@ -21,13 +25,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace
 {
-    // FNV-1a of the code the program runs (0..0x2b00) in the G3_GenericPER image Buzz uploads
-    constexpr uint64_t kGenericPerHash = 0xa5c4a0d6584f1c03ull;
-    constexpr uint32_t kGenericPerSpan = 0x2b00u;
-    constexpr uint32_t kOutBuffer = 764u; // vi14: qword of the packet the program kicks
+    // FNV-1a of the code the program can reach (0..0x2ab8: up to the JR of an MSCNT continuation and its delay slot)
+    // in the G3_GenericPER images Buzz uploads; other pipelines are often loaded after it
+    constexpr uint64_t kGenericPerHash = 0x4dc1c45e778f1d8dull;
+    constexpr uint32_t kGenericPerSpan = 0x2ab8u;
+    constexpr uint32_t kOutBuffer = 764u;   // vi14 after the setup: qword of the packet the program kicks
+    constexpr uint32_t kOtherBuffer = 552u; // vi13 after the setup; the two swap after each kick
+    constexpr uint32_t kResumePc = 0x2aa8u; // where the program ends; an MSCNT resumes there and jumps to 0x138
 
     int mode()
     {
@@ -131,6 +139,8 @@ namespace
     struct Stats
     {
         std::atomic<uint64_t> drawn{0}, culled{0}, fallback{0}, verified{0}, mismatched{0}, vuCycles{0}, vuVerts{0};
+        std::atomic<uint64_t> continued{0}; // batches started by an MSCNT among drawn, culled and clipped
+        std::atomic<uint64_t> clipped{0}, clipSwapped{0}, clipFxMismatched{0}; // verify: VU1 buffers swapped after it
         std::atomic<uint64_t> reasons[8]{};
         std::atomic<uint64_t> fallbackVertsBySwitch[16]{}; // vertices of the batches left to the VU1, by switch & 0xF
         std::atomic<uint64_t> clipVerts{0};
@@ -161,14 +171,18 @@ namespace
         std::fprintf(stderr, "[rwnative] fallback vertices by switch:%s (clipping: %llu)\n", sws,
                      static_cast<unsigned long long>(g_stats.clipVerts.load()));
         const uint64_t verts = g_stats.vuVerts.load();
-        std::fprintf(stderr, "[rwnative] drawn=%llu culled=%llu fallback=%llu (%s ) verified=%llu mismatched=%llu vu-cycles/vertex=%.1f\n",
+        std::fprintf(stderr, "[rwnative] clipped=%llu (verify: buffers swapped %llu, other side effects differing %llu)\n",
+                     static_cast<unsigned long long>(g_stats.clipped.load()), static_cast<unsigned long long>(g_stats.clipSwapped.load()),
+                     static_cast<unsigned long long>(g_stats.clipFxMismatched.load()));
+        std::fprintf(stderr, "[rwnative] drawn=%llu culled=%llu (continued=%llu) fallback=%llu (%s ) verified=%llu mismatched=%llu vu-cycles/vertex=%.1f\n",
                      static_cast<unsigned long long>(g_stats.drawn.load()), static_cast<unsigned long long>(g_stats.culled.load()),
+                     static_cast<unsigned long long>(g_stats.continued.load()),
                      static_cast<unsigned long long>(g_stats.fallback.load()), reasons,
                      static_cast<unsigned long long>(g_stats.verified.load()), static_cast<unsigned long long>(g_stats.mismatched.load()),
                      verts ? static_cast<double>(g_stats.vuCycles.load()) / verts : 0.0);
     }
 
-    enum Outcome { Fallback, Culled, Drawn };
+    enum Outcome { Fallback, Culled, Drawn, Clipped };
 
     // Runs the batch; on Drawn, writes the packet (1 + 3 * itop qwords) to packet.
     struct SideEffects
@@ -177,26 +191,58 @@ namespace
         uint32_t judgements = 0;    // how many (0: no CLIP ran)
         V transformed[0x400 / 4];   // what the clip-test pass stores over each vertex position
         bool storesTransformed = false;
+        bool clipPath = false;      // the batch went through clipping: the VU1 clipper's CLIP history is not reproduced
         V vf28, vf29, vf30, vf31, vf2; // setup registers an MSCNT continuation (0x138) reuses
         uint32_t variant = 0;          // vi12, also stored to q3ff.y by the setup
     };
 
-    Outcome generic(const uint8_t *d, uint32_t top, uint32_t itop, uint8_t *packet, SideEffects &fx, Reason &why)
+    // registers an MSCNT continuation starts from (the previous batch's setup)
+    struct Continuation
     {
-        const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(ldi(d, 0x3ff))) & 0xFFFFu;
+        V vf28, vf29, vf30, vf31, vf2;
+    };
+
+    // cont: null for an MSCAL 0 batch (setup from memory), else the registers of an MSCNT continuation (0x138)
+    // a vertex of a clipped polygon, in the clip-test space (x, y, w of the transformed position), with its attributes
+    struct ClipVertex
+    {
+        float x, y, w, u, v, r, g, b, a;
+    };
+    inline ClipVertex lerpClip(const ClipVertex &p, const ClipVertex &q, float t)
+    {
+        const auto l = [t](float a, float b) { return a + (b - a) * t; };
+        return {l(p.x, q.x), l(p.y, q.y), l(p.w, q.w), l(p.u, q.u), l(p.v, q.v), l(p.r, q.r), l(p.g, q.g), l(p.b, q.b), l(p.a, q.a)};
+    }
+
+    // cont: null for an MSCAL 0 batch (setup from memory), else the registers of an MSCNT continuation (0x138).
+    // clipOut: null to leave the batches that need clipping to the VU1; otherwise they are clipped here (Clipped): the
+    // batch's own primitive with every triangle that is not wholly inside skipped (ADC, as the VU1 does), then the
+    // inside parts of the crossing triangles as a triangle list, both in clipOut. Not bit for bit the VU1's clipper (the
+    // new vertices differ), the triangles inside are.
+    Outcome generic(const uint8_t *d, uint32_t top, uint32_t itop, uint8_t *packet, SideEffects &fx, Reason &why,
+                    const Continuation *cont, std::vector<uint8_t> *clipOut)
+    {
         if (itop == 0u || top + 4u * itop > 0x3c3u)
         {
             why = RBounds;
             return Fallback;
         }
         int variant;
-        if ((sw & 3u) == 0u)
-            variant = 422;
-        else if ((sw & 0xEu) == 0xAu)
-            variant = 608;
-        else if ((sw & 0xEu) == 0xEu)
-            variant = 987; // same clip test and unclipped loop as 608 (its UV load keeps W, which GIF ST ignores)
+        if (cont)
+            variant = static_cast<int>(static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3ff), 1)) & 0xFFFFu); // ILW.y vi12
         else
+        {
+            const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(ldi(d, 0x3ff))) & 0xFFFFu;
+            if ((sw & 3u) == 0u)
+                variant = 422;
+            else if ((sw & 0xEu) == 0xAu)
+                variant = 608;
+            else if ((sw & 0xEu) == 0xEu)
+                variant = 987; // same clip test and unclipped loop as 608 (its UV load keeps W, which GIF ST ignores)
+            else
+                variant = 0;
+        }
+        if (variant != 422 && variant != 608 && variant != 987)
         {
             why = RSwitch;
             return Fallback;
@@ -314,20 +360,32 @@ namespace
             }
         }
 
-        // ---- transform (setup 0x0000..0x0130)
-        const V cam = ld(d, 0x3f7);
-        V m0 = setLane(ld(d, 0x3f0), 2, 0.0f), m1 = setLane(ld(d, 0x3f1), 2, 0.0f), m2 = setLane(ld(d, 0x3f2), 2, 0.0f);
-        V m3 = setLane(ld(d, 0x3f3), 2, 1.0f);
-        const V half = _mm_set1_ps(0.5f);
-        const V h0 = mul(bc(m0, 3), half), h1 = mul(bc(m1, 3), half), h2 = mul(bc(m2, 3), half), h3 = mul(bc(m3, 3), half);
-        m0 = _mm_blend_ps(m0, mul(sub(m0, h0), cam), 0x3);
-        m1 = _mm_blend_ps(m1, mul(sub(m1, h1), cam), 0x3);
-        m2 = _mm_blend_ps(m2, mul(sub(m2, h2), cam), 0x3);
-        m3 = _mm_blend_ps(m3, sub(m3, h3), 0x3);
-        m3 = _mm_blend_ps(m3, mul(m3, cam), 0x7);
-        V off = ld(d, 0x3f8);
-        off = _mm_blend_ps(off, add(off, ld(d, 0x3f9)), 0x3);
-        off = setLane(off, 3, 0.0f);
+        // ---- transform (setup 0x0000..0x0130, kept in registers for a continuation)
+        V m0, m1, m2, m3, off;
+        if (cont)
+        {
+            m0 = cont->vf28;
+            m1 = cont->vf29;
+            m2 = cont->vf30;
+            m3 = cont->vf31;
+            off = cont->vf2;
+        }
+        else
+        {
+            const V cam = ld(d, 0x3f7);
+            m0 = setLane(ld(d, 0x3f0), 2, 0.0f), m1 = setLane(ld(d, 0x3f1), 2, 0.0f), m2 = setLane(ld(d, 0x3f2), 2, 0.0f);
+            m3 = setLane(ld(d, 0x3f3), 2, 1.0f);
+            const V half = _mm_set1_ps(0.5f);
+            const V h0 = mul(bc(m0, 3), half), h1 = mul(bc(m1, 3), half), h2 = mul(bc(m2, 3), half), h3 = mul(bc(m3, 3), half);
+            m0 = _mm_blend_ps(m0, mul(sub(m0, h0), cam), 0x3);
+            m1 = _mm_blend_ps(m1, mul(sub(m1, h1), cam), 0x3);
+            m2 = _mm_blend_ps(m2, mul(sub(m2, h2), cam), 0x3);
+            m3 = _mm_blend_ps(m3, sub(m3, h3), 0x3);
+            m3 = _mm_blend_ps(m3, mul(m3, cam), 0x7);
+            off = ld(d, 0x3f8);
+            off = _mm_blend_ps(off, add(off, ld(d, 0x3f9)), 0x3);
+            off = setLane(off, 3, 0.0f);
+        }
         const V one = _mm_set1_ps(1.0f);
         fx.vf28 = m0;
         fx.vf29 = m1;
@@ -387,6 +445,7 @@ namespace
         const V cs = _mm_setr_ps(lane(fd, 1), lane(fe, 1), lane(fe, 2), 1.0f);
         uint32_t andFlags = 63u, orFlags = 0u;
         V tr[0x400 / 4];
+        uint8_t flags[0x400 / 4];
         for (uint32_t k = 0; k < itop; ++k)
         {
             V v3 = transform(k);
@@ -395,6 +454,7 @@ namespace
             V c = mul(v3, cs);
             c = setLane(c, 2, lane(madd(bc(cs, 2), bc(v3, 3), _mm_set1_ps(lane(fd, 2))), 0));
             const uint32_t f = clipFlags(c);
+            flags[k] = static_cast<uint8_t>(f);
             andFlags &= f;
             orFlags |= f;
             fx.clipHistory = ((fx.clipHistory << 6) | f) & 0xFFFFFFu;
@@ -415,7 +475,10 @@ namespace
         fx.storesTransformed = true;
         if (andFlags != 0u)
             return Culled;
-        if (orFlags != 0u)
+        const uint64_t tmplLo = static_cast<uint64_t>(_mm_cvtsi128_si64(ldi(d, 0x3fa)));
+        const uint32_t prim = static_cast<uint32_t>(tmplLo >> 47) & 0x7FFu;
+        const uint32_t primType = prim & 7u;
+        if (orFlags != 0u && (!clipOut || ((tmplLo >> 46) & 1u) == 0u || (primType != 3u && primType != 4u && primType != 5u)))
         {
             why = RClip;
             return Fallback;
@@ -433,12 +496,108 @@ namespace
             f = lane(vmax(_mm_set1_ps(f), _mm_setzero_ps()), 0);
             writeVertex(k, v5, q, setLane(v5, 2, zScale), f, true);
         }
-        return Drawn;
+        if (orFlags == 0u)
+            return Drawn;
+
+        // ---- clipping: the batch's primitive without the triangles that are not wholly inside, then their clipped parts
+        fx.clipPath = true;
+        const V off4 = off;
+        const float offX = lane(off4, 0), offY = lane(off4, 1), offZ = lane(off4, 2);
+        const float csx = lane(cs, 0), csy = lane(cs, 1), csz = lane(cs, 2), fdz = lane(fd, 2);
+        const float fogMul = lane(f6, 2);
+        const auto toClip = [&](uint32_t k)
+        {
+            const V uv = ld(d, top + 4u * k + 1u);
+            float c[4];
+            _mm_storeu_ps(c, col[k]);
+            return ClipVertex{lane(tr[k], 0), lane(tr[k], 1), lane(tr[k], 3), lane(uv, 0), lane(uv, 1), c[0], c[1], c[2], c[3]};
+        };
+        // plane j of the clip flags (x+, x-, y+, y-, z+, z-): inside when >= 0
+        const auto dist = [&](const ClipVertex &p, int j)
+        {
+            const float c = j < 2 ? p.x * csx : j < 4 ? p.y * csy : csz * p.w + fdz;
+            return (j & 1) ? p.w + c : p.w - c;
+        };
+        std::vector<uint8_t> &o = *clipOut;
+        o.assign(packet, packet + 16u * (1u + 3u * itop));
+        uint32_t clippedVerts = 0;
+        bool insideDrawn = false;
+        const size_t listTag = o.size();
+        o.resize(o.size() + 16u);
+        ClipVertex poly[2][16];
+        for (uint32_t i = 2u; i < itop; i += primType == 3u ? 3u : 1u)
+        {
+            const uint32_t a = primType == 5u ? 0u : i - 2u, b = i - 1u, c = i;
+            const uint32_t tor = flags[a] | flags[b] | flags[c];
+            if (tor == 0u)
+            {
+                insideDrawn = true;
+                continue;
+            }
+            o[16u + 48u * i + 44u + 1u] |= 0x80u; // ADC: this vertex does not close a triangle
+            if ((flags[a] & flags[b] & flags[c]) != 0u)
+                continue;
+            int n = 3, cur = 0;
+            poly[0][0] = toClip(a);
+            poly[0][1] = toClip(b);
+            poly[0][2] = toClip(c);
+            for (int j = 0; j < 6 && n >= 3; ++j)
+            {
+                if (!(tor & (1u << j)))
+                    continue;
+                int m = 0;
+                for (int e = 0; e < n && m < 15; ++e)
+                {
+                    const ClipVertex &p = poly[cur][e], &q = poly[cur][(e + 1) % n];
+                    const float dp = dist(p, j), dq = dist(q, j);
+                    if (dp >= 0.0f)
+                        poly[cur ^ 1][m++] = p;
+                    // from the inside end: an edge shared by two triangles (or run both ways in a degenerate one)
+                    // gets the same point, no sliver
+                    if ((dp >= 0.0f) != (dq >= 0.0f) && m < 16)
+                        poly[cur ^ 1][m++] = dp >= 0.0f ? lerpClip(p, q, dp / (dp - dq)) : lerpClip(q, p, dq / (dq - dp));
+                }
+                n = m;
+                cur ^= 1;
+            }
+            for (int t = 1; t + 1 < n; ++t)
+                for (int e : {0, t, t + 1})
+                {
+                    const ClipVertex &p = poly[cur][e];
+                    const float q = 1.0f / p.w;
+                    const float st[4] = {p.u * q, p.v * q, q, 0.0f};
+                    const int32_t rgba[4] = {ftoi(p.r, 1.0), ftoi(p.g, 1.0), ftoi(p.b, 1.0), ftoi(p.a, 1.0)};
+                    const float fog = std::min(std::max(p.w * fogMul + fogAcc, 0.0f), 255.0f);
+                    const int32_t xyzf[4] = {ftoi(p.x * q + offX, 16.0), ftoi(p.y * q + offY, 16.0),
+                                             ftoi(zScale * q + offZ, 16.0), ftoi(fog, 16.0)};
+                    const size_t at = o.size();
+                    o.resize(at + 48u);
+                    std::memcpy(&o[at], st, 16);
+                    std::memcpy(&o[at + 16], rgba, 16);
+                    std::memcpy(&o[at + 32], xyzf, 16);
+                    ++clippedVerts;
+                }
+        }
+        if (clippedVerts == 0u && !insideDrawn)
+            return Culled; // nothing left: no kick, the buffers stay (as the VU1 leaves them)
+        if (clippedVerts == 0u)
+            o.resize(listTag); // the first tag keeps its EOP
+        else
+        {
+            uint64_t lo = static_cast<uint64_t>(_mm_cvtsi128_si64(ldi(d, 0x3fa)));
+            lo &= ~(0x7FFFull | (1ull << 15) | (0x7FFull << 47));
+            lo |= clippedVerts | (1ull << 15) | (static_cast<uint64_t>((prim & ~7u) | 3u) << 47);
+            std::memcpy(&o[listTag], &lo, 8);
+            std::memcpy(&o[listTag + 8], d + 0x3fa * 16 + 8, 8);
+            o[1] &= 0x7Fu; // no EOP on the first tag (bit 15)
+        }
+        return Clipped;
     }
 }
 
-// the registers and memory the program leaves for a later MSCNT, which resumes at 0x138 without the setup
-#define applySetupState(vu, vuData, fx, drawn)                                                                          \
+// the registers and memory the program leaves for a later MSCNT, which resumes at 0x138 without the setup; out is the
+// buffer the batch wrote its packet to (vi14 at the start), other the second one (vi13), swapped when it kicks
+#define applySetupState(vu, vuData, fx, drawn, out, other)                                                              \
     do                                                                                                                  \
     {                                                                                                                   \
         _mm_storeu_ps((vu).m_state.vf[28], (fx).vf28);                                                                  \
@@ -447,8 +606,8 @@ namespace
         _mm_storeu_ps((vu).m_state.vf[31], (fx).vf31);                                                                  \
         _mm_storeu_ps((vu).m_state.vf[2], (fx).vf2);                                                                    \
         (vu).m_state.vi[12] = static_cast<int32_t>((fx).variant);                                                      \
-        (vu).m_state.vi[13] = (drawn) ? 764 : 552;                                                                      \
-        (vu).m_state.vi[14] = (drawn) ? 552 : 764;                                                                      \
+        (vu).m_state.vi[13] = static_cast<int32_t>((drawn) ? (out) : (other));                                          \
+        (vu).m_state.vi[14] = static_cast<int32_t>((drawn) ? (other) : (out));                                          \
         (vu).m_state.vi[15] = 39;                                                                                       \
         const uint32_t v12 = (fx).variant;                                                                              \
         std::memcpy((vuData) + 0x3ff * 16 + 4, &v12, 4);                                                                \
@@ -458,7 +617,24 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                                  PS2Memory *memory, uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles)
 {
     const int m = mode();
-    if (m == 0 || m_unit != Unit::VU1 || startPC != 0u || codeSize != 0x4000u || dataSize != 0x4000u || !memory || m_reference)
+    if (m == 0 || m_unit != Unit::VU1 || codeSize != 0x4000u || dataSize != 0x4000u || !memory || m_reference)
+        return false;
+    // an MSCAL 0, or an MSCNT after a batch of this program: pc at its end, vi15 = 39 for the JR to 0x138, a packet
+    // buffer in vi14 (the continuation keeps the setup's registers)
+    const bool continuation = startPC == kResumePc;
+    if (startPC != 0u && !continuation)
+        return false;
+    uint32_t out = kOutBuffer, other = kOtherBuffer;
+    if (continuation)
+    {
+        if (m_state.vi[15] != 39 || m_state.branchPending)
+            return false;
+        out = static_cast<uint32_t>(m_state.vi[14]) & 0xFFFFu;
+        other = static_cast<uint32_t>(m_state.vi[13]) & 0xFFFFu;
+        if (!((out == kOutBuffer && other == kOtherBuffer) || (out == kOtherBuffer && other == kOutBuffer)))
+            return false;
+    }
+    if (out + 1u + 3u * (itop & 0x3FFu) > dataSize / 16u)
         return false;
     static const bool s_loose = !(std::getenv("PS2X_VU1_STRICT") && std::atoi(std::getenv("PS2X_VU1_STRICT")) != 0);
     if (!s_loose)
@@ -485,15 +661,29 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     fx.judgements = 0;
     fx.clipHistory = 0;
     fx.storesTransformed = false;
+    fx.clipPath = false;
     Reason why = ROther;
-    const Outcome outcome = generic(vuData, top & 0x3FFu, itop & 0x3FFu, packet, fx, why);
+    Continuation regs;
+    if (continuation)
+    {
+        regs.vf28 = _mm_loadu_ps(m_state.vf[28]);
+        regs.vf29 = _mm_loadu_ps(m_state.vf[29]);
+        regs.vf30 = _mm_loadu_ps(m_state.vf[30]);
+        regs.vf31 = _mm_loadu_ps(m_state.vf[31]);
+        regs.vf2 = _mm_loadu_ps(m_state.vf[2]);
+    }
+    // PS2X_RWNATIVE_CLIP=0 leaves the batches that need clipping to the VU1
+    static const bool s_clip = !(std::getenv("PS2X_RWNATIVE_CLIP") && std::atoi(std::getenv("PS2X_RWNATIVE_CLIP")) == 0);
+    static thread_local std::vector<uint8_t> clipPacket;
+    const Outcome outcome = generic(vuData, top & 0x3FFu, itop & 0x3FFu, packet, fx, why, continuation ? &regs : nullptr,
+                                    s_clip ? &clipPacket : nullptr);
     _mm_setcsr(previousCsr);
     const uint32_t packetBytes = 16u * (1u + 3u * (itop & 0x3FFu));
 
-    // PS2X_RWNATIVE_ONLY=mask (diagnosis): 1 switch-422 batches, 2 switch-608 batches, 4 culled batches
-    static const int s_only = std::getenv("PS2X_RWNATIVE_ONLY") ? std::atoi(std::getenv("PS2X_RWNATIVE_ONLY")) : 7;
+    // PS2X_RWNATIVE_ONLY=mask (diagnosis): 1 switch-422 batches, 2 switch-608 batches, 4 culled batches, 8 clipped
+    static const int s_only = std::getenv("PS2X_RWNATIVE_ONLY") ? std::atoi(std::getenv("PS2X_RWNATIVE_ONLY")) : 15;
     const uint32_t sw = *reinterpret_cast<const uint32_t *>(vuData + 0x3ff * 16) & 0xFFFFu;
-    const int kind = outcome == Culled ? 4 : ((sw & 3u) == 0u ? 1 : 2);
+    const int kind = outcome == Culled ? 4 : outcome == Clipped ? 8 : ((sw & 3u) == 0u ? 1 : 2);
     if (outcome != Fallback && !(s_only & kind))
         return false;
     if (outcome == Fallback)
@@ -514,18 +704,41 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         const uint32_t clip0 = m_workingClip;
         runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
         // startXgkick leaves sourceAddress and issueCycle set after the packet is sent
-        const bool kicked = m_xgkick.sourceAddress == kOutBuffer * 16u && m_xgkick.issueCycle >= cycle0 && m_xgkick.issueCycle != 0u;
+        const bool kicked = m_xgkick.sourceAddress == out * 16u && m_xgkick.issueCycle >= cycle0 && m_xgkick.issueCycle != 0u;
+        if (outcome == Clipped)
+        {
+            // the clipper's packets and CLIP history are not reproduced: compare the registers a continuation reuses
+            const bool swapped = m_state.vi[13] == static_cast<int32_t>(out) && m_state.vi[14] == static_cast<int32_t>(other);
+            const bool kept = m_state.vi[13] == static_cast<int32_t>(other) && m_state.vi[14] == static_cast<int32_t>(out);
+            if (swapped)
+                g_stats.clipSwapped.fetch_add(1);
+            const bool fxSame = (swapped || kept) && std::memcmp(m_state.vf[28], &fx.vf28, 16) == 0 &&
+                                std::memcmp(m_state.vf[29], &fx.vf29, 16) == 0 && std::memcmp(m_state.vf[30], &fx.vf30, 16) == 0 &&
+                                std::memcmp(m_state.vf[31], &fx.vf31, 16) == 0 && std::memcmp(m_state.vf[2], &fx.vf2, 12) == 0 &&
+                                m_state.vi[12] == static_cast<int32_t>(fx.variant) && m_state.vi[15] == 39 &&
+                                *reinterpret_cast<const uint32_t *>(vuData + 0x3ff * 16 + 4) == fx.variant;
+            if (!fxSame && g_stats.clipFxMismatched.fetch_add(1) < 8)
+                std::fprintf(stderr, "[rwnative] CLIPPED SIDE EFFECTS vi12..15=%d %d %d %d (out %u other %u) pc=%x\n", m_state.vi[12],
+                             m_state.vi[13], m_state.vi[14], m_state.vi[15], out, other, m_state.pc);
+            g_stats.clipped.fetch_add(1);
+            g_stats.verified.fetch_add(1);
+            if (continuation)
+                g_stats.continued.fetch_add(1);
+            report();
+            return true;
+        }
         {
             const uint32_t shift = std::min(fx.judgements, 4u) * 6u;
             const uint32_t expected = fx.judgements == 0u ? clip0 : ((shift >= 24u ? 0u : (clip0 << shift)) | fx.clipHistory) & 0xFFFFFFu;
-            bool fxSame = expected == m_workingClip;
+            bool fxSame = fx.clipPath || expected == m_workingClip;
             for (uint32_t k = 0; fxSame && fx.storesTransformed && k < (itop & 0x3FFu); ++k)
                 fxSame = std::memcmp(vuData + ((top & 0x3FFu) + 4u * k) * 16u, &fx.transformed[k], 16) == 0;
             const bool drawnVu = kicked;
             fxSame = fxSame && std::memcmp(m_state.vf[28], &fx.vf28, 16) == 0 && std::memcmp(m_state.vf[29], &fx.vf29, 16) == 0 &&
                      std::memcmp(m_state.vf[30], &fx.vf30, 16) == 0 && std::memcmp(m_state.vf[31], &fx.vf31, 16) == 0 &&
                      std::memcmp(m_state.vf[2], &fx.vf2, 12) == 0 && m_state.vi[12] == static_cast<int32_t>(fx.variant) &&
-                     m_state.vi[13] == (drawnVu ? 764 : 552) && m_state.vi[14] == (drawnVu ? 552 : 764) && m_state.vi[15] == 39 &&
+                     m_state.vi[13] == static_cast<int32_t>(drawnVu ? out : other) &&
+                     m_state.vi[14] == static_cast<int32_t>(drawnVu ? other : out) && m_state.vi[15] == 39 &&
                      *reinterpret_cast<const uint32_t *>(vuData + 0x3ff * 16 + 4) == fx.variant;
             if (!fxSame && g_stats.mismatched.fetch_add(1) < 8)
             {
@@ -541,7 +754,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         bool same = outcome == Culled ? !kicked : kicked;
         if (same && outcome == Drawn)
         {
-            const uint8_t *vu = vuData + kOutBuffer * 16u;
+            const uint8_t *vu = vuData + out * 16u;
             same = std::memcmp(vu, packet, 16) == 0;
             for (uint32_t k = 0; same && k < (itop & 0x3FFu); ++k)
             {
@@ -562,7 +775,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 if (outcome == Drawn && kicked)
                     for (uint32_t k = 0; k < std::min(4u, itop & 0x3FFu); ++k)
                     {
-                        const uint32_t *a = reinterpret_cast<const uint32_t *>(vuData + kOutBuffer * 16u + 16u + 48u * k);
+                        const uint32_t *a = reinterpret_cast<const uint32_t *>(vuData + out * 16u + 16u + 48u * k);
                         const uint32_t *b = reinterpret_cast<const uint32_t *>(packet + 16u + 48u * k);
                         std::fprintf(stderr, "  v%u vu  %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x\n", k, a[0], a[1], a[2], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
                         std::fprintf(stderr, "  v%u nat %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x\n", k, b[0], b[1], b[2], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]);
@@ -570,6 +783,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             }
         }
         (outcome == Culled ? g_stats.culled : g_stats.drawn).fetch_add(1);
+        if (continuation)
+            g_stats.continued.fetch_add(1);
         report();
         return true;
     }
@@ -601,20 +816,28 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         m_state.clip = m_workingClip;
         for (uint32_t k = 0; k < (itop & 0x3FFu); ++k)
             _mm_storeu_ps(reinterpret_cast<float *>(vuData + ((top & 0x3FFu) + 4u * k) * 16u), fx.transformed[k]);
-        for (uint32_t buffer : {552u, kOutBuffer})
+        for (uint32_t buffer : {kOtherBuffer, kOutBuffer})
             std::memcpy(vuData + buffer * 16u + 4u, vuData + 0x3fa * 16u + 4u, 12u);
     }
     if (outcome == Drawn)
     {
-        std::memcpy(vuData + kOutBuffer * 16u, packet, packetBytes);
-        startXgkick(kOutBuffer);
+        std::memcpy(vuData + out * 16u, packet, packetBytes);
+        startXgkick(out);
         flushPipelines(); // as at the end of a VU1 program: PATH1 sends the whole packet before the VU1 is idle
         g_stats.drawn.fetch_add(1);
     }
+    else if (outcome == Clipped)
+    {
+        // straight to PATH1 (the clipped packet may not fit the VU1 buffer), as the end of an XGKICK would
+        memory->submitGifPacket(GifPathId::Path1, clipPacket.data(), static_cast<uint32_t>(clipPacket.size()));
+        g_stats.clipped.fetch_add(1);
+    }
     else
         g_stats.culled.fetch_add(1);
-    applySetupState(*this, vuData, fx, outcome == Drawn);
-    m_state.pc = 0x2aa8u;
+    applySetupState(*this, vuData, fx, outcome != Culled, out, other);
+    if (continuation)
+        g_stats.continued.fetch_add(1);
+    m_state.pc = kResumePc;
     m_state.ebit = false;
     m_state.haltAfterDelaySlot = false;
     m_state.branchPending = false;
