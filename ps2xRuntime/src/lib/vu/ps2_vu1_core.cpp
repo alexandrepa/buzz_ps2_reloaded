@@ -1902,36 +1902,9 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
         std::snprintf(name, sizeof(name), "vu1_itop%ld_trace.bin", s_dumpItop);
         m_buzzTrace = std::fopen(name, "wb");
     }
-    // buzz-native: PS2X_VU1_SNAP=M records, once M million VU1 pairs have run, the next 64 programs (state before
-    // and after) to vu1_snap_NNN.bin for the offline VU1 benchmark (tools/vu1bench)
-    static const uint64_t s_snapAt = std::getenv("PS2X_VU1_SNAP") ? std::atoll(std::getenv("PS2X_VU1_SNAP")) * 1000000ull : 0ull;
-    static int s_snaps = 0;
-    FILE *snap = nullptr;
-    if (s_snapAt != 0u && m_unit == Unit::VU1 && s_snaps < 64 &&
-        buzz::g_vu1Pairs.load(std::memory_order_relaxed) >= s_snapAt)
-    {
-        char name[64];
-        std::snprintf(name, sizeof(name), "vu1_snap_%03d.bin", s_snaps++);
-        snap = std::fopen(name, "wb");
-        if (snap)
-        {
-            const uint32_t header[8] = {0x31555653u, codeSize, dataSize, startPC, top, itop, maxCycles,
-                                        static_cast<uint32_t>(sizeof(VU1State))};
-            std::fwrite(header, sizeof(header), 1, snap);
-            std::fwrite(vuCode, 1, codeSize, snap);
-            std::fwrite(vuData, 1, dataSize, snap);
-            std::fwrite(&m_state, sizeof(VU1State), 1, snap);
-            std::fwrite(&m_cycle, sizeof(m_cycle), 1, snap);
-        }
-    }
+    FILE *snap = snapshotBegin(vuCode, codeSize, vuData, dataSize, startPC, top, itop, maxCycles, false);
     runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
-    if (snap)
-    {
-        std::fwrite(vuData, 1, dataSize, snap);
-        std::fwrite(&m_state, sizeof(VU1State), 1, snap);
-        std::fwrite(&m_cycle, sizeof(m_cycle), 1, snap);
-        std::fclose(snap);
-    }
+    snapshotEnd(snap, vuData, dataSize);
     if (dump)
     {
         if (m_buzzTrace)
@@ -1955,7 +1928,50 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     m_state.stoppedByT = false;
     if (runRwNative(vuCode, codeSize, vuData, dataSize, gs, memory, m_state.pc, top, itop, maxCycles))
         return;
+    FILE *snap = snapshotBegin(vuCode, codeSize, vuData, dataSize, m_state.pc, top, itop, maxCycles, true);
     runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+    snapshotEnd(snap, vuData, dataSize);
+}
+
+// buzz-native: PS2X_VU1_SNAP=M records, once M million VU1 pairs have run, the next 64 programs (state before and
+// after) to vu1_snap_NNN.bin for the offline tools (tools/vu1bench, tools/rwnative); PS2X_VU1_SNAP_ENTRY=hex keeps only
+// the programs starting at that address. An MSCNT continuation has bit 31 set in the header's start address.
+FILE *VU1Interpreter::snapshotBegin(const uint8_t *vuCode, uint32_t codeSize, const uint8_t *vuData, uint32_t dataSize,
+                                    uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles, bool continuation)
+{
+    static const uint64_t s_snapAt = std::getenv("PS2X_VU1_SNAP") ? std::atoll(std::getenv("PS2X_VU1_SNAP")) * 1000000ull : 0ull;
+    static const long s_entry = std::getenv("PS2X_VU1_SNAP_ENTRY") ? std::strtol(std::getenv("PS2X_VU1_SNAP_ENTRY"), nullptr, 16) : -1;
+    static std::atomic<int> s_snaps{0};
+    if (s_snapAt == 0u || m_unit != Unit::VU1 || buzz::g_vu1Pairs.load(std::memory_order_relaxed) < s_snapAt ||
+        (s_entry >= 0 && static_cast<long>(startPC) != s_entry))
+        return nullptr;
+    const int index = s_snaps.fetch_add(1);
+    if (index >= 64)
+        return nullptr;
+    char name[64];
+    std::snprintf(name, sizeof(name), "vu1_snap_%03d.bin", index);
+    FILE *snap = std::fopen(name, "wb");
+    if (snap)
+    {
+        const uint32_t header[8] = {0x31555653u, codeSize, dataSize, startPC | (continuation ? 0x80000000u : 0u), top, itop,
+                                    maxCycles, static_cast<uint32_t>(sizeof(VU1State))};
+        std::fwrite(header, sizeof(header), 1, snap);
+        std::fwrite(vuCode, 1, codeSize, snap);
+        std::fwrite(vuData, 1, dataSize, snap);
+        std::fwrite(&m_state, sizeof(VU1State), 1, snap);
+        std::fwrite(&m_cycle, sizeof(m_cycle), 1, snap);
+    }
+    return snap;
+}
+
+void VU1Interpreter::snapshotEnd(FILE *snap, const uint8_t *vuData, uint32_t dataSize)
+{
+    if (!snap)
+        return;
+    std::fwrite(vuData, 1, dataSize, snap);
+    std::fwrite(&m_state, sizeof(VU1State), 1, snap);
+    std::fwrite(&m_cycle, sizeof(m_cycle), 1, snap);
+    std::fclose(snap);
 }
 
 void VU1Interpreter::runVerified(uint8_t *vuCode, uint32_t codeSize,

@@ -9,7 +9,9 @@
 //     (fog) or when the whole batch is culled
 // Batches with vertices outside the clip volume are clipped here (not as the VU1's clipper: the triangles wholly inside
 // are exact, the new vertices of the clipped ones differ; checked as images by tools/rwnative/rwclipcmp.py);
-// PS2X_RWNATIVE_CLIP=0 leaves them to the VU1. Everything else runs on the VU1. Reference model and microcode
+// PS2X_RWNATIVE_CLIP=0 leaves them to the VU1. Also the skinning pass of the G3xd skin pipelines (A4DSkinGenericPER,
+// A4DSkinGemPER), after which their VU1 program goes on (PS2X_RWNATIVE_SKIN=0 leaves it to the VU1). Everything else
+// runs on the VU1. Reference model and microcode
 // walk-through: tools/rwnative/generic_ref.py.
 // On by default; PS2X_RWNATIVE=0 disables it, 2 also runs the VU1 and compares every batch (counts printed every 10 s).
 #pragma GCC optimize("fp-contract=off")
@@ -141,6 +143,7 @@ namespace
         std::atomic<uint64_t> drawn{0}, culled{0}, fallback{0}, verified{0}, mismatched{0}, vuCycles{0}, vuVerts{0};
         std::atomic<uint64_t> continued{0}; // batches started by an MSCNT among drawn, culled and clipped
         std::atomic<uint64_t> clipped{0}, clipSwapped{0}, clipFxMismatched{0}; // verify: VU1 buffers swapped after it
+        std::atomic<uint64_t> skinned{0}, skinMismatched{0};                   // G3xd skinning passes
         std::atomic<uint64_t> reasons[8]{};
         std::atomic<uint64_t> fallbackVertsBySwitch[16]{}; // vertices of the batches left to the VU1, by switch & 0xF
         std::atomic<uint64_t> clipVerts{0};
@@ -171,6 +174,8 @@ namespace
         std::fprintf(stderr, "[rwnative] fallback vertices by switch:%s (clipping: %llu)\n", sws,
                      static_cast<unsigned long long>(g_stats.clipVerts.load()));
         const uint64_t verts = g_stats.vuVerts.load();
+        std::fprintf(stderr, "[rwnative] skinning passes=%llu (verify: differing %llu)\n",
+                     static_cast<unsigned long long>(g_stats.skinned.load()), static_cast<unsigned long long>(g_stats.skinMismatched.load()));
         std::fprintf(stderr, "[rwnative] clipped=%llu (verify: buffers swapped %llu, other side effects differing %llu)\n",
                      static_cast<unsigned long long>(g_stats.clipped.load()), static_cast<unsigned long long>(g_stats.clipSwapped.load()),
                      static_cast<unsigned long long>(g_stats.clipFxMismatched.load()));
@@ -595,6 +600,83 @@ namespace
     }
 }
 
+namespace
+{
+    // The skinning pass of the G3xd skin pipelines (A4DSkinGenericPER, A4DSkinGemPER: the same code, loaded at 0x288
+    // or 0x350, entered by the MSCNT's JR vi15): each vertex (4 qwords at TOP: xyz, uv, normal int /128, weights with
+    // the bone indices in their low 16 bits) gets its bones' matrices (rows at 721..724 + index) blended by its weights
+    // and applied to its position and normal, written back over xyz of qwords 0 and 2; the program then goes on at
+    // the end of the block (lighting, projection) with vi6 = vi10 = TOP + 4 * ITOP and vi9 = ITOP.
+    constexpr uint64_t kSkinPassHash = 0xf9dffb69ae873e99ull; // FNV-1a of the block, without the instruction at +0x770
+    constexpr uint32_t kSkinPassSize = 0x8a0u;
+    constexpr uint32_t kSkinPassSkip = 0x770u; // LQ.xyz or LQ.xyzw vf3 depending on the image (vf3.w unused)
+
+    uint64_t skinPassHash(const uint8_t *code)
+    {
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < kSkinPassSize; ++i)
+            if (i < kSkinPassSkip || i >= kSkinPassSkip + 8u)
+                h = (h ^ code[i]) * 1099511628211ull;
+        return h;
+    }
+
+    // number of bones the loop uses for a vertex after the first: the highest non-zero index, within the maximum
+    inline int bonesOf(const uint8_t *d, uint32_t q, int maxBones)
+    {
+        const uint32_t *idx = reinterpret_cast<const uint32_t *>(d + q * 16u);
+        for (int b = maxBones; b > 1; --b)
+            if ((idx[b - 1] & 0xFFFFu) != 0u)
+                return b;
+        return 1;
+    }
+
+    // outPos / outNrm: the xyz the pass writes over qwords 0 and 2 of each vertex
+    void skinPass(const uint8_t *d, uint32_t top, uint32_t itop, V *outPos, V *outNrm)
+    {
+        const uint32_t *flags = reinterpret_cast<const uint32_t *>(d + 724u * 16u);
+        const int maxBones = (flags[3] & 0xFFFFu) ? 4 : (flags[2] & 0xFFFFu) ? 3 : (flags[1] & 0xFFFFu) ? 2 : 1;
+        const V one = _mm_set1_ps(1.0f), inv128 = _mm_set1_ps(0.0078125f);
+        for (uint32_t k = 0; k < itop; ++k)
+        {
+            const uint32_t v = (top + 4u * k) & 0x3FFu;
+            const int bones = k == 0u ? maxBones : bonesOf(d, (v + 3u) & 0x3FFu, maxBones);
+            const uint32_t *idx = reinterpret_cast<const uint32_t *>(d + ((v + 3u) & 0x3FFu) * 16u);
+            const V w = ld(d, (v + 3u) & 0x3FFu);
+            V rows[4]; // 724 (translation), 721, 722, 723
+            static constexpr uint32_t kRow[4] = {724u, 721u, 722u, 723u};
+            for (int r = 0; r < 4; ++r)
+            {
+                const auto m = [&](int bone) { return ld(d, (kRow[r] + (idx[bone] & 0xFFFFu)) & 0x3FFu); };
+                if (bones == 1)
+                    rows[r] = m(0);
+                else
+                {
+                    V acc = mul(m(bones - 1), bc(w, bones - 1));
+                    for (int b = bones - 2; b >= 1; --b)
+                        acc = madd(m(b), bc(w, b), acc);
+                    rows[r] = madd(m(0), bc(w, 0), acc);
+                }
+            }
+            const V p = ld(d, v);
+            V acc = mul(rows[0], one);
+            acc = madd(rows[1], bc(p, 0), acc);
+            acc = madd(rows[2], bc(p, 1), acc);
+            outPos[k] = madd(rows[3], bc(p, 2), acc);
+            const V n = mul(itof0(ldi(d, (v + 2u) & 0x3FFu)), inv128);
+            acc = mul(rows[1], bc(n, 0));
+            acc = madd(rows[2], bc(n, 1), acc);
+            outNrm[k] = madd(rows[3], bc(n, 2), acc);
+        }
+    }
+
+    inline void storeXyz(uint8_t *d, uint32_t q, V v)
+    {
+        float f[4];
+        _mm_storeu_ps(f, v);
+        std::memcpy(d + (q & 0x3FFu) * 16u, f, 12);
+    }
+}
+
 // the registers and memory the program leaves for a later MSCNT, which resumes at 0x138 without the setup; out is the
 // buffer the batch wrote its packet to (vi14 at the start), other the second one (vi13), swapped when it kicks
 #define applySetupState(vu, vuData, fx, drawn, out, other)                                                              \
@@ -619,6 +701,63 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     const int m = mode();
     if (m == 0 || m_unit != Unit::VU1 || codeSize != 0x4000u || dataSize != 0x4000u || !memory || m_reference)
         return false;
+    // an MSCNT into a G3xd skin pipeline (JR vi15 to its skinning pass): the pass runs here, the VU1 goes on after it
+    if (startPC != 0u && startPC != kResumePc && startPC + 8u <= codeSize && !m_state.branchPending &&
+        *reinterpret_cast<const uint32_t *>(vuCode + startPC) == 0x48007800u &&
+        *reinterpret_cast<const uint32_t *>(vuCode + startPC + 4u) == 0x000002ffu)
+    {
+        static uint64_t s_skinGeneration = ~0ull;
+        static uint32_t s_skinStart = 0;
+        static bool s_skinMatch = false;
+        const uint32_t start = (static_cast<uint32_t>(m_state.vi[15]) & 0xFFFFu) * 8u;
+        const uint64_t generation = memory->getVU1CodeGeneration();
+        if (generation != s_skinGeneration || start != s_skinStart)
+        {
+            s_skinGeneration = generation;
+            s_skinStart = start;
+            s_skinMatch = start + kSkinPassSize <= codeSize && skinPassHash(vuCode + start) == kSkinPassHash;
+        }
+        static const bool s_skin = !(std::getenv("PS2X_RWNATIVE_SKIN") && std::atoi(std::getenv("PS2X_RWNATIVE_SKIN")) == 0);
+        if (!s_skinMatch || !s_skin || (itop & 0x3FFu) == 0u)
+            return false;
+        const uint32_t t = top & 0x3FFu, n = itop & 0x3FFu;
+        static thread_local V pos[0x400 / 4], nrm[0x400 / 4];
+        const unsigned previousCsr = _mm_getcsr();
+        _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u); // round to zero, FTZ, DAZ
+        skinPass(vuData, t, n, pos, nrm);
+        _mm_setcsr(previousCsr);
+        if (m == 2)
+        {
+            // verify: the VU1 runs the whole program, its skinned positions and normals are compared
+            runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+            bool same = true;
+            for (uint32_t k = 0; same && k < n; ++k)
+                same = std::memcmp(vuData + ((t + 4u * k) & 0x3FFu) * 16u, &pos[k], 12) == 0 &&
+                       std::memcmp(vuData + ((t + 4u * k + 2u) & 0x3FFu) * 16u, &nrm[k], 12) == 0;
+            if (!same && g_stats.skinMismatched.fetch_add(1) < 8)
+                std::fprintf(stderr, "[rwnative] SKIN MISMATCH top=%x itop=%u bones=%x\n", t, n,
+                             *reinterpret_cast<const uint32_t *>(vuData + 724u * 16u + 12u));
+            g_stats.skinned.fetch_add(1);
+            report();
+            return true;
+        }
+        for (uint32_t k = 0; k < n; ++k)
+        {
+            storeXyz(vuData, t + 4u * k, pos[k]);
+            storeXyz(vuData, t + 4u * k + 2u, nrm[k]);
+        }
+        const int32_t end = static_cast<int32_t>((t + 4u * n) & 0xFFFFu);
+        m_state.vi[6] = end;
+        m_state.vi[10] = end;
+        m_state.vi[9] = static_cast<int32_t>(n);
+        m_state.pc = start + kSkinPassSize;
+        m_cycle += 28u * n; // the pass's VU1 time
+        m_state.cycles = m_cycle;
+        g_stats.skinned.fetch_add(1);
+        report();
+        runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+        return true;
+    }
     // an MSCAL 0, or an MSCNT after a batch of this program: pc at its end, vi15 = 39 for the JR to 0x138, a packet
     // buffer in vi14 (the continuation keeps the setup's registers)
     const bool continuation = startPC == kResumePc;

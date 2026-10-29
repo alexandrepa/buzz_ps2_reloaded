@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <vector>
 
@@ -327,6 +328,9 @@ private:
     void queueAccWrite(uint8_t laneMask, const float value[4], uint32_t latency);
     void startXgkick(uint32_t qwordAddress);
     // buzz-native: native RenderWare G3_GenericPER batches (rw_native.cpp, PS2X_RWNATIVE); true when it ran the program
+    FILE *snapshotBegin(const uint8_t *vuCode, uint32_t codeSize, const uint8_t *vuData, uint32_t dataSize, uint32_t startPC,
+                        uint32_t top, uint32_t itop, uint32_t maxCycles, bool continuation);
+    void snapshotEnd(FILE *snap, const uint8_t *vuData, uint32_t dataSize);
     bool runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory,
                      uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles);
 
