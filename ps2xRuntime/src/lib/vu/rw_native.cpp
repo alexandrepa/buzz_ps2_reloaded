@@ -160,6 +160,7 @@ namespace
         std::atomic<uint64_t> continued{0}; // batches started by an MSCNT among drawn, culled and clipped
         std::atomic<uint64_t> clipped{0}, clipSwapped{0}, clipFxMismatched{0}; // verify: VU1 buffers swapped after it
         std::atomic<uint64_t> skinned{0}, skinMismatched{0};                   // G3xd skinning passes
+        std::atomic<uint64_t> xdPass2{0}, xdMismatched{0};                     // and A4DSkinGenericPER's second pass
         std::atomic<uint64_t> reasons[8]{};
         std::atomic<uint64_t> fallbackVertsBySwitch[16]{}; // vertices of the batches left to the VU1, by switch & 0xF
         std::atomic<uint64_t> clipVerts{0};
@@ -190,8 +191,9 @@ namespace
         std::fprintf(stderr, "[rwnative] fallback vertices by switch:%s (clipping: %llu)\n", sws,
                      static_cast<unsigned long long>(g_stats.clipVerts.load()));
         const uint64_t verts = g_stats.vuVerts.load();
-        std::fprintf(stderr, "[rwnative] skinning passes=%llu (verify: differing %llu)\n",
-                     static_cast<unsigned long long>(g_stats.skinned.load()), static_cast<unsigned long long>(g_stats.skinMismatched.load()));
+        std::fprintf(stderr, "[rwnative] skinning passes=%llu (verify: differing %llu), whole A4DSkinGenericPER batches=%llu (verify: differing %llu)\n",
+                     static_cast<unsigned long long>(g_stats.skinned.load()), static_cast<unsigned long long>(g_stats.skinMismatched.load()),
+                     static_cast<unsigned long long>(g_stats.xdPass2.load()), static_cast<unsigned long long>(g_stats.xdMismatched.load()));
         std::fprintf(stderr, "[rwnative] clipped=%llu (verify: buffers swapped %llu, other side effects differing %llu)\n",
                      static_cast<unsigned long long>(g_stats.clipped.load()), static_cast<unsigned long long>(g_stats.clipSwapped.load()),
                      static_cast<unsigned long long>(g_stats.clipFxMismatched.load()));
@@ -690,6 +692,65 @@ namespace
         }
     }
 
+    // The second pass of G3xd_A4DSkinGenericPER (0xb28..0x1300, after the skinning pass) without fog or culling
+    // (vi11 = vi12 = 0): A4D lighting (an ambient and 4 directional lights at once: N.L for the 4 lights by rows
+    // q1004..1006, colour = (65536 + q995 * c.x) - sum q996..999 * c.z * min(N.L, 0) (alpha: 65536 + 2 * c.x, no
+    // light term), at most 65536 + 2 * q1019, with
+    // c = q1019 * q1020 / 128; written as is in the packet's RGBAQ), then the projection by vf28..31 and vf2 with ST =
+    // uv * q, XYZ in 12.4 and F the position's raw w (which carries the ADC of the strip). packet: 1 + 3 * itop qwords.
+    constexpr uint64_t kXdGenericPass2Hash = 0xdfa6dd784175d9deull; // FNV-1a of the code from the pass to its JR
+    constexpr uint32_t kXdGenericPass2Size = 0x7f0u;
+
+    void xdGenericPass2(const uint8_t *d, uint32_t top, uint32_t itop, const V *pos, const V *nrm, const V *m,
+                        V vf2, uint8_t *packet)
+    {
+        const V one = _mm_set1_ps(1.0f), zero = _mm_setzero_ps();
+        const V vf18 = mul(ld(d, 1020u), _mm_set1_ps(0.0078125f));
+        const V vf19in = ld(d, 1019u);
+        const V vf16 = mul(vf19in, bc(vf18, 0)), vf17 = mul(vf19in, bc(vf18, 2));
+        const V bias = _mm_set1_ps(65536.0f);                                     // ADDAi ACC, vf15 (0), I
+        const V vf19 = madd(vf19in, _mm_set1_ps(2.0f), bias);                     // MADDi with I = 2
+        const V vf20 = madd(setLane(ld(d, 995u), 3, 2.0f), vf16, bias);           // ACC + vf20 * vf16 (w: ADDw vf0 + vf0w)
+        V lc[4];
+        for (int i = 0; i < 4; ++i)
+            lc[i] = mul(setLane(ld(d, 996u + static_cast<uint32_t>(i)), 3, 0.0f), vf17); // w: SUBw vf0 - vf0w
+        const V r0 = ld(d, 1004u), r1 = ld(d, 1005u), r2 = ld(d, 1006u);
+        // tag: yzw of q1018, x = EOP | ITOP
+        std::memcpy(packet, d + 1018u * 16u, 16);
+        const uint32_t tagX = 0x8000u | (itop & 0x7FFFu);
+        std::memcpy(packet, &tagX, 4);
+        for (uint32_t k = 0; k < itop; ++k)
+        {
+            // lighting
+            V acc = mul(r0, bc(nrm[k], 0));
+            acc = madd(r1, bc(nrm[k], 1), acc);
+            const V dots = vmin(madd(r2, bc(nrm[k], 2), acc), zero);
+            acc = mul(vf20, one);
+            acc = msub(lc[0], bc(dots, 0), acc);
+            acc = msub(lc[1], bc(dots, 1), acc);
+            acc = msub(lc[2], bc(dots, 2), acc);
+            const V colour = vmin(msub(lc[3], bc(dots, 3), acc), vf19);
+            // projection
+            const uint32_t v = (top + 4u * k) & 0x3FFu;
+            V t = mul(m[3], one);
+            t = _mm_blend_ps(t, madd(m[0], bc(pos[k], 0), t), 0xB);
+            t = _mm_blend_ps(t, madd(m[1], bc(pos[k], 1), t), 0xB);
+            t = madd(m[2], bc(pos[k], 2), t);
+            const float q = vuDiv(1.0f, lane(t, 3));
+            const V uv = ld(d, (v + 1u) & 0x3FFu);
+            const V st = mul(_mm_setr_ps(lane(uv, 0), lane(uv, 1), 1.0f, 0.0f), _mm_set1_ps(q));
+            const V xyz = madd(t, _mm_set1_ps(q), mul(vf2, one));
+            float sx[4];
+            _mm_storeu_ps(sx, xyz);
+            int32_t xyzf[4] = {ftoi(sx[0], 16.0), ftoi(sx[1], 16.0), ftoi(sx[2], 16.0), 0};
+            std::memcpy(&xyzf[3], d + v * 16u + 12u, 4); // the position's w, as loaded
+            uint8_t *o = packet + 16u * (1u + 3u * k);
+            st4(o, st);
+            st4(o + 16, colour);
+            std::memcpy(o + 32, xyzf, 16);
+        }
+    }
+
     inline void storeXyz(uint8_t *d, uint32_t q, V v)
     {
         float f[4];
@@ -802,9 +863,63 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         const unsigned previousCsr = _mm_getcsr();
         _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u); // round to zero, FTZ, DAZ
         skinPass(vuData, t, n, pos, nrm);
+        // A4DSkinGenericPER's second pass too, for batches without fog or culling, continued after a setup
+        static uint64_t s_pass2Generation = ~0ull;
+        static uint32_t s_pass2Start = 0;
+        static bool s_pass2Match = false;
+        const uint64_t codeGeneration = memory->getVU1CodeGeneration();
+        if (codeGeneration != s_pass2Generation || start != s_pass2Start)
+        {
+            s_pass2Generation = codeGeneration;
+            s_pass2Start = start;
+            uint64_t h = 1469598103934665603ull;
+            const uint32_t from = start + kSkinPassSize;
+            for (uint32_t i = 0; from + kXdGenericPass2Size <= codeSize && i < kXdGenericPass2Size; ++i)
+                h = (h ^ vuCode[from + i]) * 1099511628211ull;
+            s_pass2Match = from + kXdGenericPass2Size <= codeSize && h == kXdGenericPass2Hash;
+        }
+        static const bool s_xdPass2 = !(std::getenv("PS2X_RWNATIVE_XD2") && std::atoi(std::getenv("PS2X_RWNATIVE_XD2")) == 0);
+        const uint32_t xdOut = static_cast<uint32_t>(m_state.vi[14]) & 0xFFFFu, xdOther = static_cast<uint32_t>(m_state.vi[13]) & 0xFFFFu;
+        const bool pass2 = s_xdPass2 && s_pass2Match && m_state.vi[11] == 0 && m_state.vi[12] == 0 &&
+                           xdOut + 1u + 3u * n <= dataSize / 16u;
+        static thread_local uint8_t xdPacket[16u * (1u + 3u * 0x400u)];
+        if (pass2)
+        {
+            const V mats[4] = {_mm_loadu_ps(m_state.vf[28]), _mm_loadu_ps(m_state.vf[29]), _mm_loadu_ps(m_state.vf[30]),
+                               _mm_loadu_ps(m_state.vf[31])};
+            // the second pass reads the skinned vertices from memory: in verify mode they are not written yet
+            xdGenericPass2(vuData, t, n, pos, nrm, mats, _mm_loadu_ps(m_state.vf[2]), xdPacket);
+        }
         _mm_setcsr(previousCsr);
         if (m == 2)
         {
+            if (pass2)
+            {
+                // verify: the VU1 runs the whole program; its packet (ST.w aside) and buffer swap are compared
+                runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+                bool same = m_state.vi[13] == static_cast<int32_t>(xdOut) && m_state.vi[14] == static_cast<int32_t>(xdOther) &&
+                            std::memcmp(vuData + xdOut * 16u, xdPacket, 16) == 0;
+                for (uint32_t k = 0; same && k < n; ++k)
+                {
+                    const uint8_t *a = vuData + (xdOut + 1u + 3u * k) * 16u, *b = xdPacket + 16u * (1u + 3u * k);
+                    same = std::memcmp(a, b, 12) == 0 && std::memcmp(a + 16, b + 16, 32) == 0;
+                }
+                if (!same && g_stats.xdMismatched.fetch_add(1) < 8)
+                {
+                    std::fprintf(stderr, "[rwnative] XD PASS2 MISMATCH itop=%u vi13/14=%d/%d (out %u)\n", n, m_state.vi[13], m_state.vi[14], xdOut);
+                    for (uint32_t k = 0; k < std::min(2u, n); ++k)
+                    {
+                        const uint32_t *a = reinterpret_cast<const uint32_t *>(vuData + (xdOut + 1u + 3u * k) * 16u);
+                        const uint32_t *b = reinterpret_cast<const uint32_t *>(xdPacket + 16u * (1u + 3u * k));
+                        std::fprintf(stderr, "  v%u vu  %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x\n", k, a[0], a[1], a[2], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+                        std::fprintf(stderr, "  v%u nat %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x\n", k, b[0], b[1], b[2], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]);
+                    }
+                }
+                g_stats.xdPass2.fetch_add(1);
+                g_stats.skinned.fetch_add(1);
+                report();
+                return true;
+            }
             // verify: the VU1 runs the whole program, its skinned positions and normals are compared
             runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
             bool same = true;
@@ -822,6 +937,35 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         {
             storeXyz(vuData, t + 4u * k, pos[k]);
             storeXyz(vuData, t + 4u * k + 2u, nrm[k]);
+        }
+        if (pass2)
+        {
+            // the whole batch here: packet to the buffer in vi14, buffers swapped, kicked, stopped at the end
+            m_activeVuData = vuData;
+            m_activeVuDataSize = dataSize;
+            m_activeGs = &gs;
+            m_activeMemory = memory;
+            if (m_xgkick.active)
+                advanceXgkickTo(m_xgkick.progressCycle + (1ull << 20));
+            if (!m_xgkick.active)
+            {
+                std::memcpy(vuData + xdOut * 16u, xdPacket, 16u * (1u + 3u * n));
+                m_cycle += 28u * n + 40u * n; // the batch's VU1 time
+                m_state.cycles = m_cycle;
+                startXgkick(xdOut);
+                flushPipelines();
+                m_state.vi[13] = static_cast<int32_t>(xdOut);
+                m_state.vi[14] = static_cast<int32_t>(xdOther);
+                m_state.vi[15] = static_cast<int32_t>(start / 8u);
+                m_state.pc = startPC; // the JR vi15 the next MSCNT resumes at
+                m_state.ebit = false;
+                m_state.haltAfterDelaySlot = false;
+                m_state.branchPending = false;
+                g_stats.xdPass2.fetch_add(1);
+                g_stats.skinned.fetch_add(1);
+                report();
+                return true;
+            }
         }
         const int32_t end = static_cast<int32_t>((t + 4u * n) & 0xFFFFu);
         m_state.vi[6] = end;
