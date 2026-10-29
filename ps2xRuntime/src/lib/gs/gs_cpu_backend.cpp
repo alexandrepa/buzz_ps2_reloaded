@@ -2746,6 +2746,16 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
             if (sizeBytes - offset < 4u)
                 return;
+            if (dpsm == GS_PSM_CT32)
+            {
+                // buzz-native: the rest of the row (or of the data) at once, RenderWare uploads its textures each frame
+                const uint32_t run = std::min<uint32_t>({(sizeBytes - offset) / 4u, rrw - column,
+                                                         m_transferState.totalPixels - m_transferState.copiedPixels});
+                GSMem::WriteCT32Row(m_vram, dbp, dbw, m_transferState.x, m_transferState.y, data + offset, run);
+                offset += 4u * run;
+                advancePixel(run);
+                break;
+            }
             uint32_t value = 0u;
             std::memcpy(&value, data + offset, sizeof(value));
             WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
@@ -2777,6 +2787,16 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
             if (sizeBytes - offset < 2u)
                 return;
+            if (dpsm == GS_PSM_CT16 || dpsm == GS_PSM_CT16S)
+            {
+                const uint32_t run = std::min<uint32_t>({(sizeBytes - offset) / 2u, rrw - column,
+                                                         m_transferState.totalPixels - m_transferState.copiedPixels});
+                (dpsm == GS_PSM_CT16 ? GSMem::WriteCT16Row : GSMem::WriteCT16SRow)(m_vram, dbp, dbw, m_transferState.x,
+                                                                                   m_transferState.y, data + offset, run);
+                offset += 2u * run;
+                advancePixel(run);
+                break;
+            }
             uint16_t value = 0u;
             std::memcpy(&value, data + offset, sizeof(value));
             WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
@@ -2786,6 +2806,15 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         }
         case GS_PSM_T8:
         case GS_PSM_T8H:
+            if (dpsm == GS_PSM_T8)
+            {
+                const uint32_t run = std::min<uint32_t>({sizeBytes - offset, rrw - column,
+                                                         m_transferState.totalPixels - m_transferState.copiedPixels});
+                GSMem::WriteT8Row(m_vram, dbp, dbw, m_transferState.x, m_transferState.y, data + offset, run);
+                offset += run;
+                advancePixel(run);
+                break;
+            }
             WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
             advancePixel(1u);
             break;

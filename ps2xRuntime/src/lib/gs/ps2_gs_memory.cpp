@@ -260,6 +260,44 @@ namespace GSMem
         PixelStorageTraits<C32>::Write(PageTableC32, data, bp, bw, x, y, value);
     }
 
+    // buzz-native: count consecutive pixels of row y from x (src: little-endian, unaligned) for the formats whose write
+    // replaces whole bytes, as count single writes: one page lookup per run within a page
+    template<PixelStorageMode psm, typename Table>
+    void WriteRow(const Table& table, u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count)
+    {
+        using T = PixelStorageTraits<psm>;
+        constexpr u32 bytes = static_cast<u32>(UnpackedBitWidth(psm) / 8u);
+        const auto &rows = table[bp % T::BlocksPerPage()][y % T::PageExtent().y];
+        while (count != 0u)
+        {
+            const u32 base = static_cast<u32>(T::PageId(bp, bw, x, y)) * static_cast<u32>(T::PixelsPerPage());
+            const u32 xx = x % T::PageExtent().x;
+            const u32 n = std::min<u32>(count, static_cast<u32>(T::PageExtent().x) - xx);
+            for (u32 i = 0; i < n; ++i)
+                std::memcpy(&data[((base + rows[xx + i]) * bytes) & (MEMORY_SIZE - bytes)], src + bytes * i, bytes);
+            x += n;
+            src += bytes * n;
+            count -= n;
+        }
+    }
+
+    void WriteCT32Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count)
+    {
+        WriteRow<C32>(PageTableC32, data, bp, bw, x, y, src, count);
+    }
+    void WriteCT16Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count)
+    {
+        WriteRow<C16>(PageTableC16, data, bp, bw, x, y, src, count);
+    }
+    void WriteCT16SRow(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count)
+    {
+        WriteRow<C16S>(PageTableC16S, data, bp, bw, x, y, src, count);
+    }
+    void WriteT8Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count)
+    {
+        WriteRow<P8>(PageTableP8, data, bp, bw, x, y, src, count);
+    }
+
     void WriteCT24(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)
     {
         PixelStorageTraits<C24>::Write(PageTableC32, data, bp, bw, x, y, value);

@@ -544,6 +544,11 @@ namespace GSMem
     u32 ReadTexture(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y);
 
 	void WriteCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
+	// buzz-native: count consecutive pixels of row y from x (src: little-endian, unaligned), as count single writes
+	void WriteCT32Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
+	void WriteCT16Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
+	void WriteCT16SRow(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
+	void WriteT8Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
 	void WriteZ32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
 
 	void WriteCT24(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);

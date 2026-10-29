@@ -1378,13 +1378,14 @@ struct GSGpuBackend::Impl
         const uint32_t tw = std::min<uint32_t>(tex.tw, 10u), th = std::min<uint32_t>(tex.th, 10u);
         uint32_t first, end;
         pageRange(tex.tbp0, tex.tbw, tex.psm, 1u << th, first, end);
+        lastTexTarget = -1;
         for (RenderTarget &rt : targets)
         {
             if (!(rt.pageFirst < end && first < rt.pageEnd))
                 continue;
             if (tex.psm == rt.psm && (tex.tbp0 & 31u) == 0u && tex.tbp0 / 32u == rt.fbp && tex.tbw == rt.fbw)
             {
-                syncTarget(rt,0u,1u << th);
+                syncTarget(rt, sampleY0, sampleY1);
                 if (tex.psm != GS_PSM_CT32)
                 {
                     // CPU decoding expands packed RGB16 and applies TEXA to
@@ -1403,10 +1404,15 @@ struct GSGpuBackend::Impl
                     flushBatch();
                     return snapshotFeedback(rt);
                 }
+                lastTexTarget = static_cast<int>(&rt - targets.data());
                 return rt.tex;
             }
+            // reinterpreted: decoded from VRAM, which needs the target's GPU rows only where the texture lies
+            uint32_t dirtyFirst, dirtyEnd;
+            if (!dirtyRange(rt, dirtyFirst, dirtyEnd) || !(dirtyFirst < end && first < dirtyEnd))
+                continue;
             wbTag = "texture reinterpreted";
-            writeBack(rt); // reinterpreted: decode it from VRAM
+            writeBack(rt);
         }
         const bool indexed = tex.psm == GS_PSM_T8 || tex.psm == GS_PSM_T8H || tex.psm == GS_PSM_T4 ||
                              tex.psm == GS_PSM_T4HL || tex.psm == GS_PSM_T4HH;
@@ -1531,6 +1537,7 @@ struct GSGpuBackend::Impl
         k.colclamp = static_cast<uint32_t>(state.colclamp & 1u);
         if (k.tme)
         {
+            sampledRows(batch, sampleY0, sampleY1);
             if (texturesDirty || !haveKey || !key.tme || (feedbackTexture && lastTexName == feedbackTexture) ||
                 std::memcmp(&lastTex0, &ctx.tex0, sizeof(lastTex0)) != 0 ||
                 std::memcmp(&lastTexa, &state.texa, sizeof(lastTexa)) != 0)
@@ -1546,6 +1553,8 @@ struct GSGpuBackend::Impl
                 lastTexa = state.texa;
                 texturesDirty = false;
             }
+            else if (lastTexTarget >= 0 && static_cast<size_t>(lastTexTarget) < targets.size())
+                syncTarget(targets[static_cast<size_t>(lastTexTarget)], sampleY0, sampleY1); // rows this draw samples
             k.texName = lastTexName;
             k.limitW = lastLimitW;
             k.texScale = lastTexScale;
@@ -1724,6 +1733,61 @@ struct GSGpuBackend::Impl
         const Vertex a = corner(x0, y0, u0, vv0), b = corner(X1, y0, u1, vv0), c = corner(x0, Y1, u0, vv1),
                      d = corner(X1, Y1, u1, vv1);
         vertices.insert(vertices.end(), {a, b, c, b, d, c});
+    }
+
+    // texture rows a primitive can sample (bilinear margin included; all of them when the texture repeats and the
+    // coordinates leave it): a render target used as a texture only needs these rows in step with VRAM
+    uint32_t sampleY0 = 0u, sampleY1 = 1024u;
+    int lastTexTarget = -1; // index of the render target the current texture is, -1 for a decoded texture
+    void sampledRows(const GSPrimitiveBatch &batch, uint32_t &y0, uint32_t &y1) const
+    {
+        const GSTex0Reg &tex = batch.state.context.tex0;
+        const uint32_t texH = 1u << std::min<uint32_t>(tex.th, 10u);
+        y0 = 0u;
+        y1 = texH;
+        const int count = batch.state.prim.type == GS_PRIM_SPRITE ? 2 : 3;
+        float lo = 1e30f, hi = -1e30f;
+        for (int i = 0; i < count && i < batch.vertexCount; ++i)
+        {
+            const GSVertex &v = batch.vertices[i];
+            float t;
+            if (batch.state.prim.fst)
+                t = static_cast<float>(v.v) / 16.0f;
+            else
+            {
+                if (!(v.q > 1e-8f)) // a vertex behind the eye: its t / q says nothing of the interior
+                    return;
+                t = v.t / v.q * static_cast<float>(texH);
+            }
+            if (!std::isfinite(t))
+                return;
+            lo = std::min(lo, t);
+            hi = std::max(hi, t);
+        }
+        if (lo > hi)
+            return;
+        const uint32_t wmt = static_cast<uint32_t>((batch.state.context.clamp >> 2) & 3u);
+        if (wmt == 1u) // CLAMP
+        {
+            lo = std::min(std::max(lo, 0.0f), static_cast<float>(texH));
+            hi = std::min(std::max(hi, 0.0f), static_cast<float>(texH));
+        }
+        else if (wmt == 2u) // REGION_CLAMP
+        {
+            const float minv = static_cast<float>((batch.state.context.clamp >> 24) & 0x3FFu);
+            const float maxv = static_cast<float>((batch.state.context.clamp >> 34) & 0x3FFu) + 1.0f;
+            lo = std::min(std::max(lo, minv), maxv);
+            hi = std::min(std::max(hi, minv), maxv);
+        }
+        else if (lo < 0.0f || hi > static_cast<float>(texH)) // REPEAT, REGION_REPEAT outside the texture
+            return;
+        y0 = static_cast<uint32_t>(std::max(0.0f, std::floor(lo) - 2.0f));
+        y1 = std::min(texH, static_cast<uint32_t>(std::max(0.0f, std::ceil(hi) + 2.0f)));
+        if (y0 >= y1)
+        {
+            y0 = 0u;
+            y1 = texH;
+        }
     }
 
     GSTex0Reg lastTex0{};
