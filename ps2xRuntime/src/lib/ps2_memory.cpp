@@ -8,6 +8,8 @@
 #include <thread>
 #include <deque>
 #include "runtime/ps2_address.h"
+
+std::vector<uint8_t> takeChainBuffer(); // buzz-native: a recycled DMA chain buffer (see the MTVU section)
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
@@ -377,6 +379,7 @@ bool PS2Memory::initialize(size_t ramSize)
 
         // Initialize I/O registers
         m_ioRegisters.clear();
+        m_gifStatRegister = nullptr;
 
         // Initialize GS registers
         memset(&gs_regs, 0, sizeof(gs_regs));
@@ -435,9 +438,16 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    // buzz-native: called at every cycle accounting; the entry is looked up until it exists, then kept (references to
+    // unordered_map elements survive rehashing; the map is only cleared at initialization)
+    if (!m_gifStatRegister)
+    {
+        auto gifStatIt = m_ioRegisters.find(kGifStat);
+        if (gifStatIt != m_ioRegisters.end())
+            m_gifStatRegister = &gifStatIt->second;
+    }
+    if (m_gifStatRegister)
+        *m_gifStatRegister &= ~kGifFqcMask;
 
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
@@ -1500,7 +1510,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
                     const int kMaxChainTags = 4096;
-                    std::vector<uint8_t> chainBuf;
+                    std::vector<uint8_t> chainBuf = takeChainBuffer();
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1833,8 +1843,35 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
 // ---------------------------------------------------------------- buzz-native MTVU
 namespace buzz { extern bool g_gsAsyncAllowed; std::atomic<uint64_t> g_vuWorkerBusyNs{0}; }
 
+// buzz-native: buffers for the DMA chains the EE gathers (copied out of its memory at the kick), handed back by the
+// worker once processed: grown by insert, a fresh vector was reallocated and copied several times per chain
+namespace
+{
+    std::mutex g_chainPoolMutex;
+    std::vector<std::vector<uint8_t>> g_chainPool;
+}
+
+std::vector<uint8_t> takeChainBuffer()
+{
+    std::lock_guard<std::mutex> lock(g_chainPoolMutex);
+    if (g_chainPool.empty())
+        return {};
+    std::vector<uint8_t> buffer = std::move(g_chainPool.back());
+    g_chainPool.pop_back();
+    buffer.clear();
+    return buffer;
+}
+
 struct PS2Memory::VuWorker
 {
+    static void giveBackChainBuffers(std::vector<PendingTransfer> &list)
+    {
+        std::lock_guard<std::mutex> lock(g_chainPoolMutex);
+        for (PendingTransfer &transfer : list)
+            if (transfer.chainData.capacity() != 0u && transfer.chainData.capacity() <= (1u << 20) && g_chainPool.size() < 64u)
+                g_chainPool.push_back(std::move(transfer.chainData));
+    }
+
     struct Job
     {
         std::vector<PendingTransfer> gif, vif1;
@@ -1904,6 +1941,8 @@ struct PS2Memory::VuWorker
             const auto start = std::chrono::steady_clock::now();
             std::vector<PendingTransfer> none;
             memory->executeTransfers(job.gif, none, job.vif1);
+            giveBackChainBuffers(job.gif);
+            giveBackChainBuffers(job.vif1);
             buzz::g_vuWorkerBusyNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                                        std::chrono::steady_clock::now() - start).count()),
                                              std::memory_order_relaxed);

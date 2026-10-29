@@ -384,6 +384,7 @@ public:
     std::atomic<uint64_t> m_vu1CodeGeneration{0};
     // I/O registers
     std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
+    uint32_t *m_gifStatRegister = nullptr; // buzz-native: GIF_STAT's entry in m_ioRegisters, once it exists (advanceEeTimers)
 
     // Registers
     GSRegisters gs_regs;
