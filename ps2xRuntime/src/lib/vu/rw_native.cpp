@@ -1,5 +1,5 @@
 // buzz-native: native version of RenderWare's G3_GenericPER VU1 micro-program (sky2 PDS pipeline, the most used one
-// in Buzz). Each batch is an MSCAL 0 of that program (setup, then the batch) or an MSCNT that resumes it at its end
+// in Buzz), and of G3_UvaPER (the same with a UV transform pass, see kPrograms; PS2X_RWNATIVE_UVA=0 leaves it). Each batch is an MSCAL 0 of that program (setup, then the batch) or an MSCNT that resumes it at its end
 // (0x2aa8, JR to 0x138: the batch with the previous setup's registers): it lights the vertices uploaded at TOP,
 // transforms them, writes a GIF packet to the buffer in vi14 and XGKICKs it, then stops (E bit at 0x2a98). The native
 // version reproduces, operation by operation and with the loose VU arithmetic (round to zero, DAZ/FTZ, fused MADD,
@@ -33,11 +33,24 @@ namespace
 {
     // FNV-1a of the code the program can reach (0..0x2ab8: up to the JR of an MSCNT continuation and its delay slot)
     // in the G3_GenericPER images Buzz uploads; other pipelines are often loaded after it
-    constexpr uint64_t kGenericPerHash = 0x4dc1c45e778f1d8dull;
-    constexpr uint32_t kGenericPerSpan = 0x2ab8u;
-    constexpr uint32_t kOutBuffer = 764u;   // vi14 after the setup: qword of the packet the program kicks
-    constexpr uint32_t kOtherBuffer = 552u; // vi13 after the setup; the two swap after each kick
-    constexpr uint32_t kResumePc = 0x2aa8u; // where the program ends; an MSCNT resumes there and jumps to 0x138
+    // The programs handled: G3_GenericPER, and G3_UvaPER, the same with a UV transform pass after the lighting
+    // (uv = q958 + q956 * u + q957 * v, written back over each vertex's qword 1, 4 vertices at a time), its code 21
+    // instructions further (variants 443, 629, 1008) and its packet buffers at 544 and 750.
+    struct Program
+    {
+        const char *name;
+        uint64_t hash;      // FNV-1a of the code the program can reach
+        uint32_t span;      // up to the JR of an MSCNT continuation and its delay slot
+        uint32_t resumePc;  // where the program ends; an MSCNT resumes there and jumps to 0x138
+        uint32_t out;       // vi14 after the setup: qword of the packet the program kicks
+        uint32_t other;     // vi13 after the setup; the two swap after each kick
+        int variantBase;    // added to GenericPER's variant addresses (422, 608, 987)
+        bool uvTransform;
+    };
+    constexpr Program kPrograms[] = {
+        {"G3_GenericPER", 0x4dc1c45e778f1d8dull, 0x2ab8u, 0x2aa8u, 764u, 552u, 0, false},
+        {"G3_UvaPER", 0x7cd53dc43390320aull, 0x2b60u, 0x2b50u, 750u, 544u, 21, true},
+    };
 
     int mode()
     {
@@ -224,9 +237,11 @@ namespace
     // batch's own primitive with every triangle that is not wholly inside skipped (ADC, as the VU1 does), then the
     // inside parts of the crossing triangles as a triangle list, both in clipOut. Not bit for bit the VU1's clipper (the
     // new vertices differ), the triangles inside are.
-    Outcome generic(const uint8_t *d, uint32_t top, uint32_t itop, uint8_t *packet, SideEffects &fx, Reason &why,
-                    const Continuation *cont, std::vector<uint8_t> *clipOut)
+    // uvs: the UV transform pass's results for UvaPER (null: the uvs in memory)
+    Outcome generic(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, uint8_t *packet, SideEffects &fx,
+                    Reason &why, const Continuation *cont, std::vector<uint8_t> *clipOut, const V *uvs)
     {
+        const auto uvOf = [&](uint32_t k) { return uvs ? uvs[k] : ld(d, top + 4u * k + 1u); };
         if (itop == 0u || top + 4u * itop > 0x3c3u)
         {
             why = RBounds;
@@ -234,7 +249,7 @@ namespace
         }
         int variant;
         if (cont)
-            variant = static_cast<int>(static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3ff), 1)) & 0xFFFFu); // ILW.y vi12
+            variant = static_cast<int>(static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3ff), 1)) & 0xFFFFu) - prog.variantBase; // ILW.y vi12
         else
         {
             const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(ldi(d, 0x3ff))) & 0xFFFFu;
@@ -397,7 +412,7 @@ namespace
         fx.vf30 = m2;
         fx.vf31 = m3;
         fx.vf2 = off;
-        fx.variant = static_cast<uint32_t>(variant);
+        fx.variant = static_cast<uint32_t>(variant + prog.variantBase);
 
         auto transform = [&](uint32_t k)
         {
@@ -415,7 +430,7 @@ namespace
         out += 16;
         auto writeVertex = [&](uint32_t k, V xyz, float q, V xyzScale, float fogLane, bool fog)
         {
-            const V uv = ld(d, top + 4u * k + 1u);
+            const V uv = uvOf(k);
             const V stq = mul(_mm_setr_ps(lane(uv, 0), lane(uv, 1), 1.0f, 0.0f), _mm_set1_ps(q));
             st4(out, setLane(stq, 3, 0.0f));
             out += 16;
@@ -512,7 +527,7 @@ namespace
         const float fogMul = lane(f6, 2);
         const auto toClip = [&](uint32_t k)
         {
-            const V uv = ld(d, top + 4u * k + 1u);
+            const V uv = uvOf(k);
             float c[4];
             _mm_storeu_ps(c, col[k]);
             return ClipVertex{lane(tr[k], 0), lane(tr[k], 1), lane(tr[k], 3), lane(uv, 0), lane(uv, 1), c[0], c[1], c[2], c[3]};
@@ -702,7 +717,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     if (m == 0 || m_unit != Unit::VU1 || codeSize != 0x4000u || dataSize != 0x4000u || !memory || m_reference)
         return false;
     // an MSCNT into a G3xd skin pipeline (JR vi15 to its skinning pass): the pass runs here, the VU1 goes on after it
-    if (startPC != 0u && startPC != kResumePc && startPC + 8u <= codeSize && !m_state.branchPending &&
+    int skinEntry = 0; // 1: the skinning pass, -1: it but left to the VU1, 0: another program
+    if (startPC != 0u && startPC + 8u <= codeSize && !m_state.branchPending &&
         *reinterpret_cast<const uint32_t *>(vuCode + startPC) == 0x48007800u &&
         *reinterpret_cast<const uint32_t *>(vuCode + startPC + 4u) == 0x000002ffu)
     {
@@ -718,8 +734,13 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             s_skinMatch = start + kSkinPassSize <= codeSize && skinPassHash(vuCode + start) == kSkinPassHash;
         }
         static const bool s_skin = !(std::getenv("PS2X_RWNATIVE_SKIN") && std::atoi(std::getenv("PS2X_RWNATIVE_SKIN")) == 0);
-        if (!s_skinMatch || !s_skin || (itop & 0x3FFu) == 0u)
-            return false;
+        skinEntry = s_skinMatch ? (s_skin && (itop & 0x3FFu) != 0u ? 1 : -1) : 0;
+    }
+    if (skinEntry < 0)
+        return false;
+    if (skinEntry > 0)
+    {
+        const uint32_t start = (static_cast<uint32_t>(m_state.vi[15]) & 0xFFFFu) * 8u;
         const uint32_t t = top & 0x3FFu, n = itop & 0x3FFu;
         static thread_local V pos[0x400 / 4], nrm[0x400 / 4];
         const unsigned previousCsr = _mm_getcsr();
@@ -758,39 +779,49 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
         return true;
     }
+    static const bool s_loose = !(std::getenv("PS2X_VU1_STRICT") && std::atoi(std::getenv("PS2X_VU1_STRICT")) != 0);
+    if (!s_loose)
+        return false;
+    // identify the program once per code upload
+    static uint64_t s_generation = ~0ull;
+    static const Program *s_program = nullptr;
+    const uint64_t generation = memory->getVU1CodeGeneration();
+    if (generation != s_generation)
+    {
+        s_program = nullptr;
+        for (const Program &candidate : kPrograms)
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < candidate.span; ++i)
+                h = (h ^ vuCode[i]) * 1099511628211ull;
+            if (h == candidate.hash)
+                s_program = &candidate;
+        }
+        s_generation = generation;
+    }
+    if (!s_program)
+        return false;
+    const Program &prog = *s_program;
+    // PS2X_RWNATIVE_UVA=0 leaves G3_UvaPER to the VU1
+    static const bool s_uva = !(std::getenv("PS2X_RWNATIVE_UVA") && std::atoi(std::getenv("PS2X_RWNATIVE_UVA")) == 0);
+    if (prog.uvTransform && !s_uva)
+        return false;
     // an MSCAL 0, or an MSCNT after a batch of this program: pc at its end, vi15 = 39 for the JR to 0x138, a packet
     // buffer in vi14 (the continuation keeps the setup's registers)
-    const bool continuation = startPC == kResumePc;
+    const bool continuation = startPC == prog.resumePc;
     if (startPC != 0u && !continuation)
         return false;
-    uint32_t out = kOutBuffer, other = kOtherBuffer;
+    uint32_t out = prog.out, other = prog.other;
     if (continuation)
     {
         if (m_state.vi[15] != 39 || m_state.branchPending)
             return false;
         out = static_cast<uint32_t>(m_state.vi[14]) & 0xFFFFu;
         other = static_cast<uint32_t>(m_state.vi[13]) & 0xFFFFu;
-        if (!((out == kOutBuffer && other == kOtherBuffer) || (out == kOtherBuffer && other == kOutBuffer)))
+        if (!((out == prog.out && other == prog.other) || (out == prog.other && other == prog.out)))
             return false;
     }
     if (out + 1u + 3u * (itop & 0x3FFu) > dataSize / 16u)
-        return false;
-    static const bool s_loose = !(std::getenv("PS2X_VU1_STRICT") && std::atoi(std::getenv("PS2X_VU1_STRICT")) != 0);
-    if (!s_loose)
-        return false;
-    // identify the program once per code upload
-    static uint64_t s_generation = ~0ull;
-    static bool s_isGeneric = false;
-    const uint64_t generation = memory->getVU1CodeGeneration();
-    if (generation != s_generation)
-    {
-        uint64_t h = 1469598103934665603ull;
-        for (uint32_t i = 0; i < kGenericPerSpan; ++i)
-            h = (h ^ vuCode[i]) * 1099511628211ull;
-        s_isGeneric = h == kGenericPerHash;
-        s_generation = generation;
-    }
-    if (!s_isGeneric)
         return false;
 
     const unsigned previousCsr = _mm_getcsr();
@@ -814,9 +845,27 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     // PS2X_RWNATIVE_CLIP=0 leaves the batches that need clipping to the VU1
     static const bool s_clip = !(std::getenv("PS2X_RWNATIVE_CLIP") && std::atoi(std::getenv("PS2X_RWNATIVE_CLIP")) == 0);
     static thread_local std::vector<uint8_t> clipPacket;
-    const Outcome outcome = generic(vuData, top & 0x3FFu, itop & 0x3FFu, packet, fx, why, continuation ? &regs : nullptr,
-                                    s_clip ? &clipPacket : nullptr);
+    // UvaPER's UV pass (0xd20): 4 vertices per iteration, so up to 3 slots after the batch are written too
+    static thread_local V uvs[0x400 / 4 + 4];
+    const uint32_t uvCount = prog.uvTransform ? ((itop & 0x3FFu) + 3u) & ~3u : 0u;
+    for (uint32_t k = 0; k < uvCount; ++k)
+    {
+        const V uv = ld(vuData, ((top & 0x3FFu) + 4u * k + 1u) & 0x3FFu);
+        V acc = mul(ld(vuData, 958u), _mm_set1_ps(1.0f));
+        acc = madd(ld(vuData, 956u), bc(uv, 0), acc);
+        uvs[k] = madd(ld(vuData, 957u), bc(uv, 1), acc);
+    }
+    const Outcome outcome = generic(prog, vuData, top & 0x3FFu, itop & 0x3FFu, packet, fx, why, continuation ? &regs : nullptr,
+                                    s_clip ? &clipPacket : nullptr, prog.uvTransform ? uvs : nullptr);
     _mm_setcsr(previousCsr);
+    // the UV pass's stores (xy of qword 1); in verify mode, compared with the VU1's instead
+    const auto uvStoresMatch = [&]()
+    {
+        for (uint32_t k = 0; k < uvCount; ++k)
+            if (std::memcmp(vuData + (((top & 0x3FFu) + 4u * k + 1u) & 0x3FFu) * 16u, &uvs[k], 8) != 0)
+                return false;
+        return true;
+    };
     const uint32_t packetBytes = 16u * (1u + 3u * (itop & 0x3FFu));
 
     // PS2X_RWNATIVE_ONLY=mask (diagnosis): 1 switch-422 batches, 2 switch-608 batches, 4 culled batches, 8 clipped
@@ -851,7 +900,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             const bool kept = m_state.vi[13] == static_cast<int32_t>(other) && m_state.vi[14] == static_cast<int32_t>(out);
             if (swapped)
                 g_stats.clipSwapped.fetch_add(1);
-            const bool fxSame = (swapped || kept) && std::memcmp(m_state.vf[28], &fx.vf28, 16) == 0 &&
+            const bool fxSame = (swapped || kept) && uvStoresMatch() && std::memcmp(m_state.vf[28], &fx.vf28, 16) == 0 &&
                                 std::memcmp(m_state.vf[29], &fx.vf29, 16) == 0 && std::memcmp(m_state.vf[30], &fx.vf30, 16) == 0 &&
                                 std::memcmp(m_state.vf[31], &fx.vf31, 16) == 0 && std::memcmp(m_state.vf[2], &fx.vf2, 12) == 0 &&
                                 m_state.vi[12] == static_cast<int32_t>(fx.variant) && m_state.vi[15] == 39 &&
@@ -869,7 +918,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         {
             const uint32_t shift = std::min(fx.judgements, 4u) * 6u;
             const uint32_t expected = fx.judgements == 0u ? clip0 : ((shift >= 24u ? 0u : (clip0 << shift)) | fx.clipHistory) & 0xFFFFFFu;
-            bool fxSame = fx.clipPath || expected == m_workingClip;
+            bool fxSame = (fx.clipPath || expected == m_workingClip) && uvStoresMatch();
             for (uint32_t k = 0; fxSame && fx.storesTransformed && k < (itop & 0x3FFu); ++k)
                 fxSame = std::memcmp(vuData + ((top & 0x3FFu) + 4u * k) * 16u, &fx.transformed[k], 16) == 0;
             const bool drawnVu = kicked;
@@ -943,6 +992,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             return false;
         }
     }
+    for (uint32_t k = 0; k < uvCount; ++k)
+        std::memcpy(vuData + (((top & 0x3FFu) + 4u * k + 1u) & 0x3FFu) * 16u, &uvs[k], 8);
     // cost of the batch on the VU1, so that PATH1 and the VIF see similar timings (calibrated in verify mode)
     m_cycle += 120u + 64u * (itop & 0x3FFu);
     m_state.cycles = m_cycle;
@@ -955,7 +1006,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         m_state.clip = m_workingClip;
         for (uint32_t k = 0; k < (itop & 0x3FFu); ++k)
             _mm_storeu_ps(reinterpret_cast<float *>(vuData + ((top & 0x3FFu) + 4u * k) * 16u), fx.transformed[k]);
-        for (uint32_t buffer : {kOtherBuffer, kOutBuffer})
+        for (uint32_t buffer : {prog.other, prog.out})
             std::memcpy(vuData + buffer * 16u + 4u, vuData + 0x3fa * 16u + 4u, 12u);
     }
     if (outcome == Drawn)
@@ -976,7 +1027,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     applySetupState(*this, vuData, fx, outcome != Culled, out, other);
     if (continuation)
         g_stats.continued.fetch_add(1);
-    m_state.pc = kResumePc;
+    m_state.pc = prog.resumePc;
     m_state.ebit = false;
     m_state.haltAfterDelaySlot = false;
     m_state.branchPending = false;
