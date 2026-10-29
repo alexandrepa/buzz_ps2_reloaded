@@ -3022,16 +3022,31 @@ namespace
         ctx->pc = getRegU32(ctx, 31);
     }
 
+    // FUN_0023aaf8(type) stores the display type (0 = PAL, 1 = NTSC) that the boot script sets with
+    // SetDisplayTypeName("PAL"). The PAL build keeps the NTSC code paths: the game picks the GS mode
+    // (SetGsCrt 2, 640x448) and its tick rates (60 instead of 50 per second) from this type. Pinning it
+    // to NTSC runs the game at 60 Hz at its normal speed. PS2X_NTSC=0 keeps the PAL build.
+    void buzzSetDisplayType(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const uint32_t ntsc = 1u;
+        std::memcpy(rdram + 0x003F625Cu, &ntsc, sizeof(ntsc));
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
     void applyBuzzOverrides(PS2Runtime &runtime)
     {
         runtime.replaceFunction(0x002D1F48u, &buzzVideoRingAdvance);
+        const char *ntsc = std::getenv("PS2X_NTSC");
+        if (!ntsc || std::atoi(ntsc) != 0)
+            runtime.replaceFunction(0x0023AAF8u, &buzzSetDisplayType);
         // Buzz's own memory manager starts right after .bss, where the runtime put its guest heap: native MPEG
         // callback blocks overwrote the game's singletons (hang after the intro). Keep runtime allocations in
         // the unused EE-kernel range instead.
         buzz::g_pinnedHeapBase = 0x00080000u;
         buzz::g_pinnedHeapLimit = 0x00100000u;
         runtime.configureGuestHeap(0x00080000u, 0x00100000u);
-        std::fprintf(stderr, "[buzz] game overrides applied (video ring)\n");
+        std::fprintf(stderr, "[buzz] game overrides applied (video ring%s)\n", !ntsc || std::atoi(ntsc) != 0 ? ", NTSC 60 Hz" : "");
     }
 }
 PS2_REGISTER_GAME_OVERRIDE("Buzz! Le Plus Malin des Francais", "SCES_553.86", 0x100008u, 0u, &applyBuzzOverrides)
