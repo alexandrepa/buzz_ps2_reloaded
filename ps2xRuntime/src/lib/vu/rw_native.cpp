@@ -33,7 +33,8 @@ namespace
 {
     // FNV-1a of the code the program can reach (0..0x2ab8: up to the JR of an MSCNT continuation and its delay slot)
     // in the G3_GenericPER images Buzz uploads; other pipelines are often loaded after it
-    // The programs handled: G3_GenericPER, and G3_UvaPER, the same with a UV transform pass after the lighting
+    // The programs handled: G3_GenericPER, G3_SkinUvaPER (GenericPER whose conversion pass is replaced by a skinning
+    // pass, see skinGeneric), and G3_UvaPER, the same with a UV transform pass after the lighting
     // (uv = q958 + q956 * u + q957 * v, written back over each vertex's qword 1, 4 vertices at a time), its code 21
     // instructions further (variants 443, 629, 1008) and its packet buffers at 544 and 750.
     struct Program
@@ -46,10 +47,12 @@ namespace
         uint32_t other;     // vi13 after the setup; the two swap after each kick
         int variantBase;    // added to GenericPER's variant addresses (422, 608, 987)
         bool uvTransform;
+        bool skin;          // a skinning pass instead of GenericPER's conversion pass (see skinGeneric)
     };
     constexpr Program kPrograms[] = {
-        {"G3_GenericPER", 0x4dc1c45e778f1d8dull, 0x2ab8u, 0x2aa8u, 764u, 552u, 0, false},
-        {"G3_UvaPER", 0x7cd53dc43390320aull, 0x2b60u, 0x2b50u, 750u, 544u, 21, true},
+        {"G3_GenericPER", 0x4dc1c45e778f1d8dull, 0x2ab8u, 0x2aa8u, 764u, 552u, 0, false, false},
+        {"G3_UvaPER", 0x7cd53dc43390320aull, 0x2b60u, 0x2b50u, 750u, 544u, 21, true, false},
+        {"G3_SkinUvaPER", 0x0bf5d3840ff68c34ull, 0x2d88u, 0x2d78u, 565u, 430u, 90, false, true},
     };
 
     int mode()
@@ -238,10 +241,13 @@ namespace
     // inside parts of the crossing triangles as a triangle list, both in clipOut. Not bit for bit the VU1's clipper (the
     // new vertices differ), the triangles inside are.
     // uvs: the UV transform pass's results for UvaPER (null: the uvs in memory)
+    // vd, vtop: where the vertices are read (d, top; for a skinned program, the vertices the skinning pass leaves, with
+    // their colours and normals already floats)
     Outcome generic(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, uint8_t *packet, SideEffects &fx,
-                    Reason &why, const Continuation *cont, std::vector<uint8_t> *clipOut, const V *uvs)
+                    Reason &why, const Continuation *cont, std::vector<uint8_t> *clipOut, const V *uvs,
+                    const uint8_t *vd, uint32_t vtop)
     {
-        const auto uvOf = [&](uint32_t k) { return uvs ? uvs[k] : ld(d, top + 4u * k + 1u); };
+        const auto uvOf = [&](uint32_t k) { return uvs ? uvs[k] : ld(vd, vtop + 4u * k + 1u); };
         if (itop == 0u || top + 4u * itop > 0x3c3u)
         {
             why = RBounds;
@@ -277,7 +283,7 @@ namespace
         V nrm[0x400 / 4];
         V pos[0x400 / 4];
         for (uint32_t k = 0; k < itop; ++k)
-            pos[k] = ld(d, top + 4u * k);
+            pos[k] = ld(vd, vtop + 4u * k);
 
         // ---- lighting (0x190..0x0d20)
         const V scale = ld(d, 0x3fb);
@@ -285,15 +291,15 @@ namespace
         if (firstType == 0u)
         {
             for (uint32_t k = 0; k < itop; ++k)
-                col[k] = mul(itof0(ldi(d, top + 4u * k + 2u)), scale);
+                col[k] = prog.skin ? ld(vd, vtop + 4u * k + 2u) : mul(itof0(ldi(d, top + 4u * k + 2u)), scale);
         }
         else
         {
             const V inv128 = _mm_set1_ps(0.0078125f);
             for (uint32_t k = 0; k < itop; ++k)
             {
-                col[k] = itof0(ldi(d, top + 4u * k + 2u));
-                nrm[k] = mul(itof0(ldi(d, top + 4u * k + 3u)), inv128);
+                col[k] = prog.skin ? ld(vd, vtop + 4u * k + 2u) : itof0(ldi(d, top + 4u * k + 2u));
+                nrm[k] = prog.skin ? ld(vd, vtop + 4u * k + 3u) : mul(itof0(ldi(d, top + 4u * k + 3u)), inv128);
             }
             const V r0 = ld(d, 0x3d0), r1 = ld(d, 0x3d1), r2 = ld(d, 0x3d2), r3 = ld(d, 0x3d3);
             const V one = _mm_set1_ps(1.0f);
@@ -483,7 +489,7 @@ namespace
         {
             // the pipelined loop also judges the slot after the last vertex (not part of the cull/clip decision)
             V acc = mul(m3, one);
-            const V p = ld(d, top + 4u * itop);
+            const V p = ld(vd, vtop + 4u * itop);
             acc = _mm_blend_ps(acc, madd(m0, bc(p, 0), acc), 0xB);
             acc = _mm_blend_ps(acc, madd(m1, bc(p, 1), acc), 0xB);
             V v3 = setLane(madd(m2, bc(p, 2), acc), 2, 0.0f);
@@ -692,6 +698,56 @@ namespace
     }
 }
 
+namespace
+{
+    // G3_SkinUvaPER's skinning pass (0x1f0 lit, 0xd30 unlit): each vertex of 5 qwords (xyz, uv, rgba int, normal int,
+    // weights with the bone indices in their low 16 bits) gets its 4 bones' matrices (rows 699, 696..698 + index)
+    // blended by its weights, from x to w, and is written back as 4 qwords from TOP: skinned position, uv, colour as
+    // floats (times q3fb when there is no light) and, with lights, the skinned normal (int / 128). out: 4 * (itop + 1)
+    // qwords, the memory the rest of the program reads (the slot after the batch and the unlit normals as they are).
+    void skinGeneric(const uint8_t *d, uint32_t top, uint32_t itop, bool lit, uint8_t *out)
+    {
+        for (uint32_t q = 0; q < 4u * (itop + 1u); ++q)
+            std::memcpy(out + q * 16u, d + ((top + q) & 0x3FFu) * 16u, 16);
+        const V one = _mm_set1_ps(1.0f), inv128 = _mm_set1_ps(0.0078125f), scale = ld(d, 0x3fb);
+        static constexpr uint32_t kRow[4] = {699u, 696u, 697u, 698u};
+        for (uint32_t k = 0; k < itop; ++k)
+        {
+            const uint32_t v = top + 5u * k;
+            const uint32_t *idx = reinterpret_cast<const uint32_t *>(d + ((v + 4u) & 0x3FFu) * 16u);
+            const V w = ld(d, (v + 4u) & 0x3FFu);
+            V rows[4];
+            for (int r = 0; r < 4; ++r)
+            {
+                const auto m = [&](int bone) { return ld(d, (kRow[r] + (idx[bone] & 0xFFFFu)) & 0x3FFu); };
+                V acc = mul(m(0), bc(w, 0));
+                acc = madd(m(1), bc(w, 1), acc);
+                acc = madd(m(2), bc(w, 2), acc);
+                rows[r] = madd(m(3), bc(w, 3), acc);
+            }
+            const V p = ld(d, v & 0x3FFu);
+            V acc = mul(rows[0], one);
+            acc = madd(rows[1], bc(p, 0), acc);
+            acc = madd(rows[2], bc(p, 1), acc);
+            _mm_storeu_ps(reinterpret_cast<float *>(out + (4u * k) * 16u), madd(rows[3], bc(p, 2), acc));
+            // the uv: stored as loaded for the first vertex, then through ADDx (+ 0: denormals flushed)
+            if (k == 0u)
+                std::memcpy(out + (4u * k + 1u) * 16u, d + ((v + 1u) & 0x3FFu) * 16u, 16);
+            else
+                _mm_storeu_ps(reinterpret_cast<float *>(out + (4u * k + 1u) * 16u), add(ld(d, (v + 1u) & 0x3FFu), _mm_setzero_ps()));
+            const V c = itof0(ldi(d, (v + 2u) & 0x3FFu));
+            _mm_storeu_ps(reinterpret_cast<float *>(out + (4u * k + 2u) * 16u), lit ? c : mul(c, scale));
+            if (lit)
+            {
+                const V n = mul(itof0(ldi(d, (v + 3u) & 0x3FFu)), inv128);
+                acc = mul(rows[1], bc(n, 0));
+                acc = madd(rows[2], bc(n, 1), acc);
+                _mm_storeu_ps(reinterpret_cast<float *>(out + (4u * k + 3u) * 16u), madd(rows[3], bc(n, 2), acc));
+            }
+        }
+    }
+}
+
 // the registers and memory the program leaves for a later MSCNT, which resumes at 0x138 without the setup; out is the
 // buffer the batch wrote its packet to (vi14 at the start), other the second one (vi13), swapped when it kicks
 #define applySetupState(vu, vuData, fx, drawn, out, other)                                                              \
@@ -806,6 +862,10 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     static const bool s_uva = !(std::getenv("PS2X_RWNATIVE_UVA") && std::atoi(std::getenv("PS2X_RWNATIVE_UVA")) == 0);
     if (prog.uvTransform && !s_uva)
         return false;
+    // PS2X_RWNATIVE_SKINUVA=0 leaves G3_SkinUvaPER to the VU1
+    static const bool s_skinUva = !(std::getenv("PS2X_RWNATIVE_SKINUVA") && std::atoi(std::getenv("PS2X_RWNATIVE_SKINUVA")) == 0);
+    if (prog.skin && !s_skinUva)
+        return false;
     // an MSCAL 0, or an MSCNT after a batch of this program: pc at its end, vi15 = 39 for the JR to 0x138, a packet
     // buffer in vi14 (the continuation keeps the setup's registers)
     const bool continuation = startPC == prog.resumePc;
@@ -855,8 +915,29 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         acc = madd(ld(vuData, 956u), bc(uv, 0), acc);
         uvs[k] = madd(ld(vuData, 957u), bc(uv, 1), acc);
     }
-    const Outcome outcome = generic(prog, vuData, top & 0x3FFu, itop & 0x3FFu, packet, fx, why, continuation ? &regs : nullptr,
-                                    s_clip ? &clipPacket : nullptr, prog.uvTransform ? uvs : nullptr);
+    // SkinUvaPER: its skinning pass first, into a copy of the vertices (written to memory if the batch is done here)
+    static thread_local uint8_t skinned[16u * (0x400u + 4u)];
+    const bool skinLit = (static_cast<uint32_t>(_mm_extract_epi32(ldi(vuData, 0x3d4), 3)) & 0xFFFFu) != 0u;
+    const bool skinOk = !prog.skin || (lane(ld(vuData, 0x3fc), 3) == 0.0f && (itop & 0x3FFu) != 0u &&
+                                       5u * (itop & 0x3FFu) + 5u <= 0x3c0u - (top & 0x3FFu));
+    if (prog.skin && skinOk)
+        skinGeneric(vuData, top & 0x3FFu, itop & 0x3FFu, skinLit, skinned);
+    const Outcome outcome = !skinOk ? Fallback
+                          : generic(prog, vuData, top & 0x3FFu, itop & 0x3FFu, packet, fx, why, continuation ? &regs : nullptr,
+                                    s_clip ? &clipPacket : nullptr, prog.uvTransform ? uvs : nullptr,
+                                    prog.skin ? skinned : vuData, prog.skin ? 0u : (top & 0x3FFu));
+    if (!skinOk)
+        why = RMorph;
+    const auto skinStoresMatch = [&]()
+    {
+        for (uint32_t q = 0; prog.skin && q < 4u * (itop & 0x3FFu); ++q)
+            // colours (qword 2) are overwritten by the lighting with lit ones, not reproduced (as for GenericPER)
+            // positions (qword 0) are overwritten by the clip-test pass with transformed ones (compared on their own)
+            if ((q & 3u) != 2u && (skinLit || (q & 3u) != 3u) && ((q & 3u) != 0u || !fx.storesTransformed) &&
+                std::memcmp(vuData + (((top & 0x3FFu) + q) & 0x3FFu) * 16u, skinned + q * 16u, 16) != 0)
+                return false;
+        return true;
+    };
     _mm_setcsr(previousCsr);
     // the UV pass's stores (xy of qword 1); in verify mode, compared with the VU1's instead
     const auto uvStoresMatch = [&]()
@@ -900,7 +981,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             const bool kept = m_state.vi[13] == static_cast<int32_t>(other) && m_state.vi[14] == static_cast<int32_t>(out);
             if (swapped)
                 g_stats.clipSwapped.fetch_add(1);
-            const bool fxSame = (swapped || kept) && uvStoresMatch() && std::memcmp(m_state.vf[28], &fx.vf28, 16) == 0 &&
+            const bool fxSame = (swapped || kept) && uvStoresMatch() && skinStoresMatch() && std::memcmp(m_state.vf[28], &fx.vf28, 16) == 0 &&
                                 std::memcmp(m_state.vf[29], &fx.vf29, 16) == 0 && std::memcmp(m_state.vf[30], &fx.vf30, 16) == 0 &&
                                 std::memcmp(m_state.vf[31], &fx.vf31, 16) == 0 && std::memcmp(m_state.vf[2], &fx.vf2, 12) == 0 &&
                                 m_state.vi[12] == static_cast<int32_t>(fx.variant) && m_state.vi[15] == 39 &&
@@ -918,7 +999,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         {
             const uint32_t shift = std::min(fx.judgements, 4u) * 6u;
             const uint32_t expected = fx.judgements == 0u ? clip0 : ((shift >= 24u ? 0u : (clip0 << shift)) | fx.clipHistory) & 0xFFFFFFu;
-            bool fxSame = (fx.clipPath || expected == m_workingClip) && uvStoresMatch();
+            bool fxSame = (fx.clipPath || expected == m_workingClip) && uvStoresMatch() && skinStoresMatch();
             for (uint32_t k = 0; fxSame && fx.storesTransformed && k < (itop & 0x3FFu); ++k)
                 fxSame = std::memcmp(vuData + ((top & 0x3FFu) + 4u * k) * 16u, &fx.transformed[k], 16) == 0;
             const bool drawnVu = kicked;
@@ -994,6 +1075,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     }
     for (uint32_t k = 0; k < uvCount; ++k)
         std::memcpy(vuData + (((top & 0x3FFu) + 4u * k + 1u) & 0x3FFu) * 16u, &uvs[k], 8);
+    for (uint32_t q = 0; prog.skin && q < 4u * (itop & 0x3FFu); ++q)
+        std::memcpy(vuData + (((top & 0x3FFu) + q) & 0x3FFu) * 16u, skinned + q * 16u, 16);
     // cost of the batch on the VU1, so that PATH1 and the VIF see similar timings (calibrated in verify mode)
     m_cycle += 120u + 64u * (itop & 0x3FFu);
     m_state.cycles = m_cycle;
