@@ -326,6 +326,9 @@ private:
     void queueViWrite(uint8_t reg, int32_t value, uint32_t latency);
     void queueAccWrite(uint8_t laneMask, const float value[4], uint32_t latency);
     void startXgkick(uint32_t qwordAddress);
+    // buzz-native: native RenderWare G3_GenericPER batches (rw_native.cpp, PS2X_RWNATIVE); true when it ran the program
+    bool runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory,
+                     uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles);
 
     void resetScheduler();
     void commitReadyPipelines();

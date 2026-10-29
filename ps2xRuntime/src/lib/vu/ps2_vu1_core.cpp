@@ -1874,6 +1874,8 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.vf[0][1] = 0.0f;
     m_state.vf[0][2] = 0.0f;
     m_state.vf[0][3] = 1.0f;
+    if (runRwNative(vuCode, codeSize, vuData, dataSize, gs, memory, startPC, top, itop, maxCycles))
+        return;
     // buzz-native: PS2X_VU1_DUMP_ITOP=n dumps code/data/state before and after the first MSCAL run with ITOP == n.
     static const long s_dumpItop = std::getenv("PS2X_VU1_DUMP_ITOP") ? std::atol(std::getenv("PS2X_VU1_DUMP_ITOP")) : -1;
     static int s_dumps = 0;
