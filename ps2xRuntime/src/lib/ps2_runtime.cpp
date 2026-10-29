@@ -2927,10 +2927,26 @@ namespace
                 std::unordered_map<uintptr_t, size_t> counts;
                 const size_t n = std::min(g_profileCount.load(), kProfileSamples);
                 std::unordered_map<int, size_t> perThread;
+                // PS2X_PROFILE_THREAD=<name>: only that thread's samples are resolved (CPU time, unlike _WALL)
+                const char *onlyThread = std::getenv("PS2X_PROFILE_THREAD");
+                std::unordered_map<int, bool> keep;
                 for (size_t i = 0; i < n; ++i)
                 {
-                    ++counts[g_profilePcs[i] - base];
                     ++perThread[g_profileTids[i]];
+                    if (onlyThread)
+                    {
+                        auto found = keep.find(g_profileTids[i]);
+                        if (found == keep.end())
+                        {
+                            char name[64] = "?";
+                            std::ifstream comm("/proc/self/task/" + std::to_string(g_profileTids[i]) + "/comm");
+                            comm.getline(name, sizeof(name));
+                            found = keep.emplace(g_profileTids[i], std::string(name) == onlyThread).first;
+                        }
+                        if (!found->second)
+                            continue;
+                    }
+                    ++counts[g_profilePcs[i] - base];
                 }
                 std::ofstream out("ps2_profile.txt");
                 for (const auto &[tid, count] : perThread)
