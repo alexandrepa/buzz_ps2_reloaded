@@ -11,7 +11,7 @@
 // are exact, the new vertices of the clipped ones differ; checked as images by tools/rwnative/rwclipcmp.py);
 // PS2X_RWNATIVE_CLIP=0 leaves them to the VU1. Everything else runs on the VU1. Reference model and microcode
 // walk-through: tools/rwnative/generic_ref.py.
-// PS2X_RWNATIVE=1 enables it, 2 also runs the VU1 and compares every batch (counts printed every 10 s).
+// On by default; PS2X_RWNATIVE=0 disables it, 2 also runs the VU1 and compares every batch (counts printed every 10 s).
 #pragma GCC optimize("fp-contract=off")
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_memory.h"
@@ -39,7 +39,7 @@ namespace
 
     int mode()
     {
-        static const int s_mode = std::getenv("PS2X_RWNATIVE") ? std::atoi(std::getenv("PS2X_RWNATIVE")) : 0;
+        static const int s_mode = std::getenv("PS2X_RWNATIVE") ? std::atoi(std::getenv("PS2X_RWNATIVE")) : 1;
         return s_mode;
     }
 
