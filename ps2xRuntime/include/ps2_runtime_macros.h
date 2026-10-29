@@ -855,7 +855,18 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+// buzz-native: the R5900 cvt.w.s truncates toward zero (not the MXCSR rounding mode) and saturates when the
+// exponent reaches 2^31 (Inf/NaN included), like PCSX2. Rounding to nearest put Buzz's vertically centred text
+// half a line too low: the free whole lines of a text box, (int)(206.83 / 52.5), became 4 instead of 3.
+static inline int32_t ps2_fpu_cvt_w_s(float a)
+{
+    uint32_t bits;
+    __builtin_memcpy(&bits, &a, sizeof(bits));
+    if ((bits & 0x7F800000u) >= 0x4F000000u)
+        return (bits & 0x80000000u) ? INT32_MIN : INT32_MAX;
+    return static_cast<int32_t>(a);
+}
+#define FPU_CVT_W_S(a) ps2_fpu_cvt_w_s((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
