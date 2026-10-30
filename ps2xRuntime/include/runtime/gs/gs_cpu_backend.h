@@ -50,6 +50,8 @@ public:
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
     void SnapshotVram(std::vector<uint8_t> &out) const override;
     GSTransferSnapshot GetTransferSnapshot() const override;
+    void SaveState(std::vector<uint8_t> &out) const override;
+    bool LoadState(const uint8_t *data, size_t size) override;
 
 private:
     struct QueuedCommand

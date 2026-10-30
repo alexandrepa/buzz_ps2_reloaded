@@ -31,4 +31,8 @@ public:
     virtual void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) = 0;
     virtual void SnapshotVram(std::vector<uint8_t> &out) const = 0;
     virtual GSTransferSnapshot GetTransferSnapshot() const = 0;
+
+    // buzz-native: VRAM, CLUT and transfer state for the GS frame capture (gs_frontend.cpp, PS2X_GS_CAPTURE)
+    virtual void SaveState(std::vector<uint8_t> &out) const { out.clear(); }
+    virtual bool LoadState(const uint8_t *, size_t) { return false; }
 };

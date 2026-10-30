@@ -388,7 +388,9 @@ namespace
 //   tick                VBlank counter                              -> number
 //   regs                running thread pc + 32 GPRs (low words)     -> pc=X r0 .. r31
 //   trace               log the next 3000 dispatches ([pc], [pc-stack]) -> ok
-namespace buzz { extern std::atomic<uint32_t> g_controlButtons; extern std::atomic<uint32_t> g_pcTraceArm; }
+//   gscap <path> [n]    GS frame capture of n VBlanks from now (tools/rwcap/gsreplay) -> ok; `gscap` alone: none|busy|done
+namespace buzz { extern std::atomic<uint32_t> g_controlButtons; extern std::atomic<uint32_t> g_pcTraceArm;
+                 void armGsCapture(const std::string &path, uint32_t frames, uint64_t tick); int gsCaptureStatus(); }
 namespace
 {
     void buzzControlServer(PS2Runtime *rt, std::string path)
@@ -515,6 +517,19 @@ namespace
                     }
                     else if (cmd == "tick")
                         reply = std::to_string(rt->eeScheduler().currentVSyncTick());
+                    else if (cmd == "gscap")
+                    {
+                        std::string target;
+                        uint32_t frames = 2u;
+                        line >> target >> frames;
+                        if (target.empty())
+                            reply = buzz::gsCaptureStatus() == 2 ? "done" : buzz::gsCaptureStatus() == 1 ? "busy" : "none";
+                        else
+                        {
+                            buzz::armGsCapture(target, frames, rt->eeScheduler().currentVSyncTick() + 1u);
+                            reply = "ok";
+                        }
+                    }
                     else if (cmd == "trace")
                     {
                         buzz::g_pcTraceArm.store(1u); // next 3000 scheduler dispatches + guest stack scans to stderr

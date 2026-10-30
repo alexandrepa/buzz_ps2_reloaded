@@ -1627,6 +1627,36 @@ void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
     std::memcpy(out.data(), m_vram, m_vramSize);
 }
 
+// buzz-native: GS frame capture state (PS2X_GS_CAPTURE): VRAM, CLUT, then the transfer in progress
+void GSCpuBackend::SaveState(std::vector<uint8_t> &out) const
+{
+    Drain();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    out.resize(m_vramSize + sizeof(m_clut) + sizeof(m_clutCbp) + sizeof(m_transfer) + sizeof(m_transferState));
+    uint8_t *p = out.data();
+    std::memcpy(p, m_vram, m_vramSize), p += m_vramSize;
+    std::memcpy(p, m_clut.data(), sizeof(m_clut)), p += sizeof(m_clut);
+    std::memcpy(p, m_clutCbp.data(), sizeof(m_clutCbp)), p += sizeof(m_clutCbp);
+    std::memcpy(p, &m_transfer, sizeof(m_transfer)), p += sizeof(m_transfer);
+    std::memcpy(p, &m_transferState, sizeof(m_transferState));
+}
+
+bool GSCpuBackend::LoadState(const uint8_t *data, size_t size)
+{
+    Drain();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_vram || size != m_vramSize + sizeof(m_clut) + sizeof(m_clutCbp) + sizeof(m_transfer) + sizeof(m_transferState))
+        return false;
+    std::memcpy(m_vram, data, m_vramSize), data += m_vramSize;
+    std::memcpy(m_clut.data(), data, sizeof(m_clut)), data += sizeof(m_clut);
+    std::memcpy(m_clutCbp.data(), data, sizeof(m_clutCbp)), data += sizeof(m_clutCbp);
+    std::memcpy(&m_transfer, data, sizeof(m_transfer)), data += sizeof(m_transfer);
+    std::memcpy(&m_transferState, data, sizeof(m_transferState));
+    m_texturePageCache.Invalidate();
+    g_texCacheGeneration.fetch_add(1u, std::memory_order_release);
+    return true;
+}
+
 GSTransferSnapshot GSCpuBackend::GetTransferSnapshot() const
 {
     Drain();

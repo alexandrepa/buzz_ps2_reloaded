@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <sstream>
+#include <string>
 
 namespace
 {
@@ -114,6 +116,174 @@ GS::GS()
 }
 
 namespace buzz { extern const std::atomic<uint64_t> *g_gsVsyncTick; std::atomic<uint64_t> g_gsFinishCount{0}; bool g_gsAsyncAllowed = false; }
+
+// buzz-native: PS2X_GS_CAPTURE=<VBlank tick>[,frames] (or the control socket's gscap) records to gs_capture.bin, from the first GS call at that tick,
+// the GS state then every call into the frontend for `frames` VBlanks (default 2), and the final state, for the
+// offline replay tools/rwcap/gsreplay. File: "GCAP", version, state; then events {u8 kind, u32 head, u32 data, head,
+// data} (GSCaptureEvent) up to End and the final state. Same build only: the state is raw structure bytes.
+namespace
+{
+    struct GsCaptureControl
+    {
+        std::mutex mutex;
+        std::string path = "gs_capture.bin";
+        uint64_t startTick = 0u;
+        uint32_t frames = 2u;
+        FILE *file = nullptr;
+        uint64_t lastTick = 0u;
+        uint32_t seen = 0u;
+        bool done = false;
+    };
+    std::atomic<bool> g_gsCaptureArmed{std::getenv("PS2X_GS_CAPTURE") != nullptr};
+    GsCaptureControl &gsCapture()
+    {
+        static GsCaptureControl control;
+        static const bool parsed = [&]
+        {
+            if (const char *env = std::getenv("PS2X_GS_CAPTURE"))
+            {
+                control.startTick = std::strtoull(env, nullptr, 10);
+                if (const char *comma = std::strchr(env, ','))
+                    control.frames = std::max(1u, static_cast<uint32_t>(std::strtoul(comma + 1, nullptr, 10)));
+            }
+            return true;
+        }();
+        (void)parsed;
+        return control;
+    }
+    void writeBlock(FILE *f, const std::vector<uint8_t> &block)
+    {
+        const uint32_t size = static_cast<uint32_t>(block.size());
+        std::fwrite(&size, sizeof(size), 1, f);
+        std::fwrite(block.data(), 1, block.size(), f);
+    }
+}
+
+namespace buzz
+{
+    // control socket `gscap PATH FRAMES` (ps2_runtime.cpp): a capture from the next GS call on
+    void armGsCapture(const std::string &path, uint32_t frames, uint64_t tick)
+    {
+        GsCaptureControl &c = gsCapture();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        if (c.file)
+            return;
+        c.path = path;
+        c.frames = std::max(1u, frames);
+        c.startTick = tick;
+        c.seen = 0u;
+        c.done = false;
+        g_gsCaptureArmed.store(true, std::memory_order_relaxed);
+    }
+    // 0: none, 1: armed or recording, 2: written
+    int gsCaptureStatus()
+    {
+        GsCaptureControl &c = gsCapture();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        return !g_gsCaptureArmed.load(std::memory_order_relaxed) ? 0 : c.done ? 2 : 1;
+    }
+}
+
+void GS::saveCaptureState(std::vector<uint8_t> &out)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    const uint8_t *const first = reinterpret_cast<const uint8_t *>(&m_ctx[0]);
+    const uint8_t *const last = reinterpret_cast<const uint8_t *>(&m_vtxIndex + 1);
+    const uint32_t frontSize = static_cast<uint32_t>(last - first), privSize = sizeof(GSRegisters);
+    std::vector<uint8_t> backend;
+    if (m_backend)
+        m_backend->SaveState(backend);
+    const uint32_t backSize = static_cast<uint32_t>(backend.size());
+    out.resize(12u + frontSize + privSize + backSize);
+    uint8_t *p = out.data();
+    std::memcpy(p, &frontSize, 4u), std::memcpy(p + 4u, &privSize, 4u), std::memcpy(p + 8u, &backSize, 4u);
+    p += 12u;
+    std::memcpy(p, first, frontSize);
+    p += frontSize;
+    if (m_privRegs)
+        std::memcpy(p, static_cast<const void *>(m_privRegs), privSize);
+    else
+        std::memset(p, 0, privSize);
+    p += privSize;
+    std::memcpy(p, backend.data(), backSize);
+}
+
+bool GS::loadCaptureState(const uint8_t *data, size_t size)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    uint8_t *const first = reinterpret_cast<uint8_t *>(&m_ctx[0]);
+    const uint32_t frontSize = static_cast<uint32_t>(reinterpret_cast<uint8_t *>(&m_vtxIndex + 1) - first);
+    uint32_t header[3];
+    if (size < sizeof(header))
+        return false;
+    std::memcpy(header, data, sizeof(header));
+    if (header[0] != frontSize || header[1] != sizeof(GSRegisters) || size != 12ull + header[0] + header[1] + header[2])
+        return false;
+    data += 12u;
+    std::memcpy(first, data, frontSize);
+    data += frontSize;
+    if (m_privRegs)
+    { // the tick stays the replay's own
+        const uint64_t tick = m_privRegs->vsyncTick.load(std::memory_order_relaxed);
+        std::memcpy(static_cast<void *>(m_privRegs), data, sizeof(GSRegisters));
+        m_privRegs->vsyncTick.store(tick, std::memory_order_relaxed);
+    }
+    data += sizeof(GSRegisters);
+    return m_backend && m_backend->LoadState(data, header[2]);
+}
+
+void GS::captureEvent(GSCaptureEvent kind, const void *head, uint32_t headSize, const void *data, uint32_t dataSize)
+{
+    GsCaptureControl &c = gsCapture();
+    std::lock_guard<std::mutex> lock(c.mutex);
+    if (c.done || !buzz::g_gsVsyncTick)
+        return;
+    const uint64_t tick = buzz::g_gsVsyncTick->load(std::memory_order_relaxed);
+    const auto event = [&](GSCaptureEvent k, const void *h, uint32_t hs, const void *d, uint32_t ds)
+    {
+        const uint8_t k8 = static_cast<uint8_t>(k);
+        std::fwrite(&k8, 1, 1, c.file);
+        std::fwrite(&hs, 4, 1, c.file);
+        std::fwrite(&ds, 4, 1, c.file);
+        if (hs)
+            std::fwrite(h, 1, hs, c.file);
+        if (ds)
+            std::fwrite(d, 1, ds, c.file);
+    };
+    std::vector<uint8_t> state;
+    if (!c.file)
+    {
+        if (tick < c.startTick || !(c.file = std::fopen(c.path.c_str(), "wb")))
+            return;
+        const uint32_t header[2] = {0x50414347u, 1u}; // "GCAP"
+        std::fwrite(header, sizeof(header), 1, c.file);
+        saveCaptureState(state);
+        writeBlock(c.file, state);
+        c.lastTick = tick;
+        std::fprintf(stderr, "[gs-capture] start at VBlank %llu\n", static_cast<unsigned long long>(tick));
+    }
+    if (tick != c.lastTick)
+    {
+        uint8_t vblank[8 + sizeof(GSRegisters)] = {};
+        std::memcpy(vblank, &tick, 8u);
+        if (m_privRegs)
+            std::memcpy(vblank + 8, static_cast<const void *>(m_privRegs), sizeof(GSRegisters));
+        event(GSCaptureEvent::VBlank, vblank, sizeof(vblank), nullptr, 0u);
+        c.lastTick = tick;
+        if (++c.seen >= c.frames)
+        {
+            event(GSCaptureEvent::End, nullptr, 0u, nullptr, 0u);
+            saveCaptureState(state);
+            writeBlock(c.file, state);
+            std::fclose(c.file);
+            c.file = nullptr;
+            c.done = true;
+            std::fprintf(stderr, "[gs-capture] %u VBlanks written to %s\n", c.seen, c.path.c_str());
+            return;
+        }
+    }
+    event(kind, head, headSize, data, dataSize);
+}
 
 void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 {
@@ -557,6 +727,8 @@ void GS::latchHostPresentationFrame()
             m_hostPresentationWidth = m_hostPresentationHeight = 0u;
             return;
         }
+        if (g_gsCaptureArmed.load(std::memory_order_relaxed))
+            captureEvent(GSCaptureEvent::Present);
         request = buildPresentationRequestUnlocked();
     }
 
@@ -719,6 +891,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
+    if (g_gsCaptureArmed.load(std::memory_order_relaxed))
+        captureEvent(GSCaptureEvent::Gif, nullptr, 0u, data, sizeBytes);
 
     // Optional bounded packet capture for comparing the guest DMA stream with
     // an emulator GS dump. gstrace arms it together with the register history.
@@ -836,6 +1010,8 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
     if (!validatePackedGifPacket(data, sizeBytes))
         return false;
+    if (g_gsCaptureArmed.load(std::memory_order_relaxed))
+        captureEvent(GSCaptureEvent::NativePacked, nullptr, 0u, data, sizeBytes);
 
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
                                                 {
@@ -876,6 +1052,11 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                            uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (g_gsCaptureArmed.load(std::memory_order_relaxed))
+    {
+        const uint64_t head[4] = {bitbltbuf, trxpos, trxreg, trxdir};
+        captureEvent(GSCaptureEvent::ImageUpload, head, sizeof(head), data, sizeBytes);
+    }
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
 }
 
@@ -1154,6 +1335,11 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (g_gsCaptureArmed.load(std::memory_order_relaxed))
+    {
+        const uint64_t head[2] = {regAddr, value};
+        captureEvent(GSCaptureEvent::Register, head, sizeof(head));
+    }
     writeRegisterUnlocked(regAddr, value);
 }
 
@@ -1710,6 +1896,11 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (g_gsCaptureArmed.load(std::memory_order_relaxed))
+    {
+        const uint32_t head[2] = {contextIndex, rgba};
+        captureEvent(GSCaptureEvent::Clear, head, sizeof(head));
+    }
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
@@ -1722,6 +1913,8 @@ bool GS::clearActiveFramebuffer(uint32_t rgba)
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (g_gsCaptureArmed.load(std::memory_order_relaxed))
+        captureEvent(GSCaptureEvent::ConsumeLocal, &maxBytes, sizeof(maxBytes));
     return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
 }
 

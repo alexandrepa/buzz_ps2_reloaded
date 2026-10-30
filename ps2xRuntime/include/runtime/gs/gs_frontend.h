@@ -96,6 +96,20 @@ struct GSDebugHistoryEntry
     bool usedPreferred = false;
 };
 
+// buzz-native: events of a GS frame capture (PS2X_GS_CAPTURE, replayed by tools/rwcap/gsreplay)
+enum class GSCaptureEvent : uint8_t
+{
+    VBlank = 0,       // head: tick (u64) + GSRegisters
+    Gif = 1,          // data: GIF packet
+    NativePacked = 2, // data: packed GIF packet
+    ImageUpload = 3,  // head: bitbltbuf, trxpos, trxreg, trxdir (u64); data: pixels
+    Register = 4,     // head: register (u64), value (u64)
+    Clear = 5,        // head: context, rgba (u32)
+    ConsumeLocal = 6, // head: bytes requested (u32)
+    Present = 7,
+    End = 0xFF,       // followed by the final state
+};
+
 class GS
 {
 public:
@@ -151,7 +165,14 @@ public:
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
 
+    // buzz-native: frontend registers, privileged registers and backend state (VRAM, CLUT, transfer) of a frame
+    // capture; same build only (raw structure bytes)
+    void saveCaptureState(std::vector<uint8_t> &out);
+    bool loadCaptureState(const uint8_t *data, size_t size);
+
 private:
+    void captureEvent(GSCaptureEvent kind, const void *head = nullptr, uint32_t headSize = 0u, const void *data = nullptr,
+                      uint32_t dataSize = 0u);
     void snapshotVRAM();
     void writeRegisterUnlocked(uint8_t regAddr, uint64_t value);
     void writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi);

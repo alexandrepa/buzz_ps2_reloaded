@@ -2389,6 +2389,38 @@ void GSGpuBackend::Reset()
                 m->texturesDirty = true; });
 }
 
+// buzz-native: GS frame capture (PS2X_GS_CAPTURE): the VRAM with every render target written back; loading it
+// reuploads the existing targets from it, as Reset does
+void GSGpuBackend::SaveState(std::vector<uint8_t> &out) const
+{
+    m->call([&]
+            {
+                if (m->glReady)
+                    m->writeBackAll();
+                m->cpu.SaveState(out); });
+}
+
+bool GSGpuBackend::LoadState(const uint8_t *data, size_t size)
+{
+    bool ok = false;
+    m->call([&]
+            {
+                ok = m->cpu.LoadState(data, size);
+                m->vertices.clear();
+                m->haveKey = false;
+                for (auto &rt : m->targets)
+                {
+                    rt.gpuNewer = false;
+                    rt.dirtyY0 = rt.height; rt.dirtyY1 = 0u;
+                    rt.vramY0 = 0u; rt.vramY1 = rt.height;
+                    m->upTag = "load";
+                    if (m->glReady) m->uploadTarget(rt,0u,rt.height);
+                }
+                m->pageDirty.fill(1u);
+                m->texturesDirty = true; });
+    return ok;
+}
+
 void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
     m->enqueueDraw(batch);
