@@ -547,6 +547,8 @@ namespace GSMem
 	// buzz-native: count consecutive pixels of row y from x (src: little-endian, unaligned), as count single writes
 	void WriteCT32Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
 	void WriteCT16Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
+	// buzz-native: row y's first count raw texels (CT32, T8, T4: false for the other formats)
+	bool ReadTextureRow(const u8* data, u32 psm, u32 bp, u32 bw, u32 y, u32 count, u32* out);
 	void WriteCT16SRow(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
 	void WriteT8Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
 	void WriteZ32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);

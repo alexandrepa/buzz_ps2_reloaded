@@ -2100,6 +2100,48 @@ void GSCpuBackend::DecodeTexture(const GSDrawState &state, uint32_t *out)
 {
     const auto &tex = state.context.tex0;
     const int texW = 1 << std::min<int>(tex.tw, 10), texH = 1 << std::min<int>(tex.th, 10);
+    // buzz-native: CT32, T8 and T4 read a row at a time, indexed formats through their palette computed once
+    // (PS2X_DECODE_VERIFY=1 compares with the texel by texel decoding below)
+    static const bool s_verify = std::getenv("PS2X_DECODE_VERIFY") != nullptr;
+    if (m_vram && (tex.psm == GS_PSM_CT32 || tex.psm == GS_PSM_T8 || tex.psm == GS_PSM_T4))
+    {
+        uint32_t palette[256];
+        const bool indexed = tex.psm != GS_PSM_CT32;
+        for (uint32_t i = 0; indexed && i < (tex.psm == GS_PSM_T4 ? 16u : 256u); ++i)
+            palette[i] = LookupCLUT(state, static_cast<u8>(i), tex.cpsm, tex.csm, tex.csa, tex.psm);
+        uint32_t row[1024];
+        for (int v = 0; v < texH; ++v)
+        {
+            GSMem::ReadTextureRow(m_vram, tex.psm, tex.tbp0, tex.tbw, static_cast<uint32_t>(v), static_cast<uint32_t>(texW), row);
+            uint32_t *dst = out + static_cast<size_t>(v) * texW;
+            if (indexed)
+                for (int u = 0; u < texW; ++u)
+                    dst[u] = palette[row[u]];
+            else
+                for (int u = 0; u < texW; ++u)
+                    dst[u] = applyTexa(state.texa, tex.psm, row[u]);
+        }
+        if (!s_verify)
+            return;
+        static std::vector<uint32_t> fast;
+        fast.assign(out, out + static_cast<size_t>(texW) * texH);
+        DecodeTextureGeneric(state, out);
+        static std::atomic<uint64_t> s_checked{0}, s_bad{0};
+        const bool same = std::memcmp(fast.data(), out, fast.size() * 4u) == 0;
+        if (!same)
+            s_bad.fetch_add(1u);
+        if ((s_checked.fetch_add(1u) + 1u) % 500u == 0u || (!same && s_bad.load() <= 4u))
+            std::fprintf(stderr, "[gs] decode verify: %llu textures, %llu differing (last psm %u)\n",
+                         static_cast<unsigned long long>(s_checked.load()), static_cast<unsigned long long>(s_bad.load()), tex.psm);
+        return;
+    }
+    DecodeTextureGeneric(state, out);
+}
+
+void GSCpuBackend::DecodeTextureGeneric(const GSDrawState &state, uint32_t *out)
+{
+    const auto &tex = state.context.tex0;
+    const int texW = 1 << std::min<int>(tex.tw, 10), texH = 1 << std::min<int>(tex.th, 10);
     for (int v = 0; v < texH; ++v)
         for (int u = 0; u < texW; ++u)
         {

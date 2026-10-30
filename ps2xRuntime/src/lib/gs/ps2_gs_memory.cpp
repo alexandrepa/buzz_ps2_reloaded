@@ -281,6 +281,52 @@ namespace GSMem
         }
     }
 
+    // buzz-native: count consecutive raw texels of row y from x, as count ReadTexture (CT32, T8, T4)
+    template<PixelStorageMode psm, typename Table>
+    void ReadRow(const Table& table, const u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u32* out)
+    {
+        using T = PixelStorageTraits<psm>;
+        constexpr u32 bits = static_cast<u32>(UnpackedBitWidth(psm));
+        const auto &rows = table[bp % T::BlocksPerPage()][y % T::PageExtent().y];
+        while (count != 0u)
+        {
+            const u32 base = static_cast<u32>(T::PageId(bp, bw, x, y)) * static_cast<u32>(T::PixelsPerPage());
+            const u32 xx = x % T::PageExtent().x;
+            const u32 n = std::min<u32>(count, static_cast<u32>(T::PageExtent().x) - xx);
+            for (u32 i = 0; i < n; ++i)
+            {
+                const u32 addr = base + rows[xx + i];
+                if constexpr (bits == 32u)
+                    std::memcpy(&out[i], &data[(addr * 4u) & (MEMORY_SIZE - 4u)], 4u);
+                else if constexpr (bits == 8u)
+                    out[i] = data[addr & (MEMORY_SIZE - 1u)];
+                else
+                    out[i] = (data[(addr >> 1) & (MEMORY_SIZE - 1u)] >> ((addr & 1u) * 4u)) & 0x0Fu;
+            }
+            x += n;
+            out += n;
+            count -= n;
+        }
+    }
+
+    bool ReadTextureRow(const u8* data, u32 psm, u32 bp, u32 bw, u32 y, u32 count, u32* out)
+    {
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32:
+            ReadRow<C32>(PageTableC32, data, bp, bw, 0u, y, count, out);
+            return true;
+        case P8:
+            ReadRow<P8>(PageTableP8, data, bp, bw, 0u, y, count, out);
+            return true;
+        case P4:
+            ReadRow<P4>(PageTableP4, data, bp, bw, 0u, y, count, out);
+            return true;
+        default:
+            return false;
+        }
+    }
+
     void WriteCT32Row(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count)
     {
         WriteRow<C32>(PageTableC32, data, bp, bw, x, y, src, count);
