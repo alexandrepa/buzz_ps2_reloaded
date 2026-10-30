@@ -331,6 +331,9 @@ private:
     FILE *snapshotBegin(const uint8_t *vuCode, uint32_t codeSize, const uint8_t *vuData, uint32_t dataSize, uint32_t startPC,
                         uint32_t top, uint32_t itop, uint32_t maxCycles, bool continuation);
     void snapshotEnd(FILE *snap, const uint8_t *vuData, uint32_t dataSize);
+    // G3_GemGenericPER (rw_native.cpp); program: its description there
+    bool runGemNative(const void *program, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs,
+                      PS2Memory *memory, uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles, int mode);
     bool runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory,
                      uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles);
 

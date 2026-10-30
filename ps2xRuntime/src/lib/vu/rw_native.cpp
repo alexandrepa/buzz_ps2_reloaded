@@ -99,11 +99,13 @@ namespace
         int variantBase;    // added to GenericPER's variant addresses (422, 608, 987)
         bool uvTransform;
         bool skin;          // a skinning pass instead of GenericPER's conversion pass (see skinGeneric)
+        bool gem;           // G3_GemGenericPER: variants 444 / 646 for 422 / 608, the rest in runGem
     };
     constexpr Program kPrograms[] = {
-        {"G3_GenericPER", 0x4dc1c45e778f1d8dull, 0x2ab8u, 0x2aa8u, 764u, 552u, 0, false, false},
-        {"G3_UvaPER", 0x7cd53dc43390320aull, 0x2b60u, 0x2b50u, 750u, 544u, 21, true, false},
-        {"G3_SkinUvaPER", 0x0bf5d3840ff68c34ull, 0x2d88u, 0x2d78u, 565u, 430u, 90, false, true},
+        {"G3_GenericPER", 0x4dc1c45e778f1d8dull, 0x2ab8u, 0x2aa8u, 764u, 552u, 0, false, false, false},
+        {"G3_UvaPER", 0x7cd53dc43390320aull, 0x2b60u, 0x2b50u, 750u, 544u, 21, true, false, false},
+        {"G3_SkinUvaPER", 0x0bf5d3840ff68c34ull, 0x2d88u, 0x2d78u, 565u, 430u, 90, false, true, false},
+        {"G3_GemGenericPER", 0x07c0cf309ebf2a35ull, 0x2b70u, 0x28a8u, 786u, 617u, 0, false, false, true},
     };
 
     int mode()
@@ -211,7 +213,8 @@ namespace
         std::atomic<uint64_t> continued{0}; // batches started by an MSCNT among drawn, culled and clipped
         std::atomic<uint64_t> clipped{0}, clipSwapped{0}, clipFxMismatched{0}; // verify: VU1 buffers swapped after it
         std::atomic<uint64_t> skinned{0}, skinMismatched{0};                   // G3xd skinning passes
-        std::atomic<uint64_t> xdPass2{0}, xdMismatched{0};                     // and whole xd batches (second pass native too)
+        std::atomic<uint64_t> xdPass2{0}, xdMismatched{0};
+        std::atomic<uint64_t> gemDrawn{0}, gemCulled{0}, gemFallback{0}, gemVerified{0}, gemMismatched{0}; // GemGenericPER                     // and whole xd batches (second pass native too)
         std::atomic<uint64_t> reasons[8]{};
         std::atomic<uint64_t> fallbackVertsBySwitch[16]{}; // vertices of the batches left to the VU1, by switch & 0xF
         std::atomic<uint64_t> clipVerts{0};
@@ -245,6 +248,10 @@ namespace
         std::fprintf(stderr, "[rwnative] skinning passes=%llu (verify: differing %llu), whole xd batches (A4DSkinGenericPER, A4DSkinGemPER)=%llu (verify: differing %llu)\n",
                      static_cast<unsigned long long>(g_stats.skinned.load()), static_cast<unsigned long long>(g_stats.skinMismatched.load()),
                      static_cast<unsigned long long>(g_stats.xdPass2.load()), static_cast<unsigned long long>(g_stats.xdMismatched.load()));
+        std::fprintf(stderr, "[rwnative] GemGenericPER drawn=%llu culled=%llu fallback=%llu verified=%llu mismatched=%llu\n",
+                     static_cast<unsigned long long>(g_stats.gemDrawn.load()), static_cast<unsigned long long>(g_stats.gemCulled.load()),
+                     static_cast<unsigned long long>(g_stats.gemFallback.load()), static_cast<unsigned long long>(g_stats.gemVerified.load()),
+                     static_cast<unsigned long long>(g_stats.gemMismatched.load()));
         std::fprintf(stderr, "[rwnative] clipped=%llu (verify: buffers swapped %llu, other side effects differing %llu)\n",
                      static_cast<unsigned long long>(g_stats.clipped.load()), static_cast<unsigned long long>(g_stats.clipSwapped.load()),
                      static_cast<unsigned long long>(g_stats.clipFxMismatched.load()));
@@ -298,7 +305,7 @@ namespace
     // their colours and normals already floats)
     Outcome generic(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, uint8_t *packet, SideEffects &fx,
                     Reason &why, const Continuation *cont, std::vector<uint8_t> *clipOut, const V *uvs,
-                    const uint8_t *vd, uint32_t vtop)
+                    const uint8_t *vd, uint32_t vtop, V *colOut = nullptr)
     {
         const auto uvOf = [&](uint32_t k) { return uvs ? uvs[k] : ld(vd, vtop + 4u * k + 1u); };
         if (itop == 0u || top + 4u * itop > 0x3c3u)
@@ -308,7 +315,10 @@ namespace
         }
         int variant;
         if (cont)
-            variant = static_cast<int>(static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3ff), 1)) & 0xFFFFu) - prog.variantBase; // ILW.y vi12
+        {
+            const int raw = static_cast<int>(static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3ff), 1)) & 0xFFFFu); // ILW.y
+            variant = prog.gem ? (raw == 444 ? 422 : raw == 646 ? 608 : 0) : raw - prog.variantBase;
+        }
         else
         {
             const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(ldi(d, 0x3ff))) & 0xFFFFu;
@@ -321,7 +331,7 @@ namespace
             else
                 variant = 0;
         }
-        if (variant != 422 && variant != 608 && variant != 987)
+        if (variant != 422 && variant != 608 && (variant != 987 || prog.gem))
         {
             why = RSwitch;
             return Fallback;
@@ -439,6 +449,9 @@ namespace
             }
         }
 
+        if (colOut)
+            for (uint32_t k = 0; k < itop; ++k)
+                colOut[k] = col[k];
         // ---- transform (setup 0x0000..0x0130, kept in registers for a continuation)
         V m0, m1, m2, m3, off;
         if (cont)
@@ -471,7 +484,7 @@ namespace
         fx.vf30 = m2;
         fx.vf31 = m3;
         fx.vf2 = off;
-        fx.variant = static_cast<uint32_t>(variant + prog.variantBase);
+        fx.variant = static_cast<uint32_t>(prog.gem ? (variant == 422 ? 444 : 646) : variant + prog.variantBase);
 
         auto transform = [&](uint32_t k)
         {
@@ -934,6 +947,27 @@ namespace
         }
     }
 
+    // qwords of the GIF packet at qword q of VU1 memory (tags up to EOP), as an XGKICK would send it; 0 if malformed
+    uint32_t gifPacketQwords(const uint8_t *d, uint32_t q)
+    {
+        uint32_t at = q;
+        for (int tags = 0; tags < 64; ++tags)
+        {
+            if (at >= 1024u)
+                return 0u;
+            uint64_t lo;
+            std::memcpy(&lo, d + at * 16u, 8);
+            const uint32_t nloop = static_cast<uint32_t>(lo & 0x7FFFu), flg = static_cast<uint32_t>((lo >> 58) & 3u);
+            uint32_t nreg = static_cast<uint32_t>((lo >> 60) & 0xFu);
+            if (nreg == 0u)
+                nreg = 16u;
+            at += 1u + (flg == 0u ? nloop * nreg : flg == 1u ? (nloop * nreg + 1u) / 2u : nloop);
+            if ((lo >> 15) & 1u)
+                return at - q;
+        }
+        return 0u;
+    }
+
     inline void storeXyz(uint8_t *d, uint32_t q, V v)
     {
         float f[4];
@@ -1197,10 +1231,11 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     {
         static CodeRef s_programCode[] = {{kPrograms[0].hash, kPrograms[0].span, ~0u, {}},
                                           {kPrograms[1].hash, kPrograms[1].span, ~0u, {}},
-                                          {kPrograms[2].hash, kPrograms[2].span, ~0u, {}}};
-        static_assert(sizeof(kPrograms) / sizeof(kPrograms[0]) == 3, "one CodeRef per program");
+                                          {kPrograms[2].hash, kPrograms[2].span, ~0u, {}},
+                                          {kPrograms[3].hash, kPrograms[3].span, ~0u, {}}};
+        static_assert(sizeof(kPrograms) / sizeof(kPrograms[0]) == 4, "one CodeRef per program");
         s_program = nullptr;
-        for (size_t i = 0; i < 3u && !s_program; ++i)
+        for (size_t i = 0; i < 4u && !s_program; ++i)
             if (s_programCode[i].matches(vuCode, codeSize))
                 s_program = &kPrograms[i];
         s_generation = generation;
@@ -1208,6 +1243,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     if (!s_program)
         return false;
     const Program &prog = *s_program;
+    if (prog.gem)
+        return runGemNative(&prog, vuCode, codeSize, vuData, dataSize, gs, memory, startPC, top, itop, maxCycles, m);
     // PS2X_RWNATIVE_UVA=0 leaves G3_UvaPER to the VU1
     static const bool s_uva = !(std::getenv("PS2X_RWNATIVE_UVA") && std::atoi(std::getenv("PS2X_RWNATIVE_UVA")) == 0);
     if (prog.uvTransform && !s_uva)
@@ -1464,6 +1501,263 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     m_state.ebit = false;
     m_state.haltAfterDelaySlot = false;
     m_state.branchPending = false;
+    report();
+    return true;
+}
+
+// G3_GemGenericPER: GenericPER's batch (same lighting, projection, clip test and fog: its base pass packet is
+// GenericPER's) plus an environment map pass, with three packet buffers (vi12, vi13, vi14 = A, B, C; 448 and 617/786
+// or 563/678 after a setup). Each part of the batch (the whole batch, or for 646 two parts of 28 and itop - 26
+// vertices) writes the base pass to C and the environment map positions to A, then kicks the fixed packet at 959, C,
+// the fixed packet at 956 and A (environment map: ST = ((N.(q963..965) - q966) * -q966.zw * q, q), colour =
+// min(colour * q965.w, 255)), the buffers turning by two (A, B, C -> C, A, B). Batches that need clipping, variant
+// 970 and the others run on the VU1.
+bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData,
+                                  uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t startPC, uint32_t top,
+                                  uint32_t itop, uint32_t maxCycles, int m)
+{
+    const Program &prog = *static_cast<const Program *>(program);
+    static const bool s_gem = !(std::getenv("PS2X_RWNATIVE_GEM") && std::atoi(std::getenv("PS2X_RWNATIVE_GEM")) == 0);
+    if (!s_gem)
+        return false;
+    const bool continuation = startPC == prog.resumePc;
+    if (startPC != 0u && !continuation)
+        return false;
+    if (continuation && (m_state.vi[15] != 40 || m_state.branchPending))
+        return false;
+    const uint32_t t = top & 0x3FFu, n = itop & 0x3FFu;
+    if (n == 0u || t + 4u * n > 0x3c3u)
+        return false;
+
+    const unsigned previousCsr = _mm_getcsr();
+    _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u);
+    static thread_local uint8_t packet[16u * (1u + 3u * 0x100u)];
+    static thread_local SideEffects fx;
+    static thread_local V col[0x400 / 4];
+    fx.judgements = 0;
+    fx.clipHistory = 0;
+    fx.storesTransformed = false;
+    fx.clipPath = false;
+    Reason why = ROther;
+    Continuation regs;
+    if (continuation)
+    {
+        regs.vf28 = _mm_loadu_ps(m_state.vf[28]);
+        regs.vf29 = _mm_loadu_ps(m_state.vf[29]);
+        regs.vf30 = _mm_loadu_ps(m_state.vf[30]);
+        regs.vf31 = _mm_loadu_ps(m_state.vf[31]);
+        regs.vf2 = _mm_loadu_ps(m_state.vf[2]);
+    }
+    const Outcome outcome = generic(prog, vuData, t, n, packet, fx, why, continuation ? &regs : nullptr, nullptr, nullptr,
+                                    vuData, t, col);
+    if (outcome == Fallback)
+    {
+        _mm_setcsr(previousCsr);
+        g_stats.gemFallback.fetch_add(1);
+        return false;
+    }
+    const bool is646 = fx.variant == 646u;
+    // the three buffers
+    uint32_t A, B, C;
+    if (continuation)
+    {
+        A = static_cast<uint32_t>(m_state.vi[12]) & 0xFFFFu;
+        B = static_cast<uint32_t>(m_state.vi[13]) & 0xFFFFu;
+        C = static_cast<uint32_t>(m_state.vi[14]) & 0xFFFFu;
+    }
+    else
+    {
+        A = 448u;
+        B = is646 ? 563u : 617u;
+        C = is646 ? 678u : 786u;
+    }
+    // the parts and their packets
+    struct Part
+    {
+        uint32_t first, count, base, env;
+    };
+    Part parts[2];
+    int partCount = 0;
+    if (outcome == Drawn)
+    {
+        if (is646 && n > 28u)
+        {
+            parts[0] = {0u, 28u, 0u, 0u};
+            parts[1] = {26u, n - 26u, 0u, 0u};
+            partCount = 2;
+        }
+        else
+        {
+            parts[0] = {0u, n, 0u, 0u};
+            partCount = 1;
+        }
+    }
+    static thread_local uint8_t basePackets[2][16u * (1u + 3u * 0x100u)], envPackets[2][16u * (1u + 3u * 0x100u)];
+    uint32_t a = A, b = B, c = C;
+    bool fits = true;
+    for (int p = 0; p < partCount; ++p)
+    {
+        Part &part = parts[p];
+        part.base = c;
+        part.env = a;
+        if (c + 1u + 3u * part.count > 1024u || a + 1u + 3u * part.count > 1024u)
+            fits = false;
+        // base pass: GenericPER's vertices of the part, its tag with NLOOP = count
+        uint8_t *bp = basePackets[p], *ep = envPackets[p];
+        std::memcpy(bp, packet, 16);
+        const uint32_t tagX = 0x8000u | part.count;
+        std::memcpy(bp, &tagX, 4);
+        std::memcpy(bp + 16, packet + 16u * (1u + 3u * part.first), 48u * part.count);
+        std::memcpy(ep, vuData + 962u * 16u, 16);
+        std::memcpy(ep, &tagX, 4);
+        const V one = _mm_set1_ps(1.0f), zero = _mm_setzero_ps();
+        const V q963 = ld(vuData, 963u), q964 = ld(vuData, 964u), q965 = ld(vuData, 965u), q966 = ld(vuData, 966u);
+        const V vf24 = _mm_setr_ps(lane(sub(zero, bc(q966, 2)), 0), lane(sub(zero, bc(q966, 3)), 0), 0.0f, 0.0f);
+        for (uint32_t j = 0; j < part.count; ++j)
+        {
+            const uint32_t g = part.first + j;
+            const V nrm = mul(itof0(ldi(vuData, (t + 4u * g + 3u) & 0x3FFu)), _mm_set1_ps(0.0078125f));
+            V acc = mul(q963, bc(nrm, 0));
+            acc = madd(q964, bc(nrm, 1), acc);
+            acc = madd(q965, bc(nrm, 2), acc);
+            const uint8_t *bv = bp + 16u * (1u + 3u * j);
+            V st = _mm_loadu_ps(reinterpret_cast<const float *>(bv));
+            const V reflected = msub(q966, one, acc);
+            st = _mm_blend_ps(st, reflected, 0x3);
+            const V scale = mul(vf24, bc(st, 2));
+            st = _mm_blend_ps(st, mul(st, scale), 0x3);
+            V colour = mul(col[g], bc(q965, 3));
+            colour = _mm_blend_ps(col[g], vmin(colour, _mm_set1_ps(255.0f)), 0x7);
+            float cc[4];
+            _mm_storeu_ps(cc, colour);
+            const int32_t rgba[4] = {ftoi(cc[0], 1.0), ftoi(cc[1], 1.0), ftoi(cc[2], 1.0), ftoi(cc[3], 1.0)};
+            uint8_t *ev = ep + 16u * (1u + 3u * j);
+            st4(ev, st);
+            std::memcpy(ev + 16, rgba, 16);
+            std::memcpy(ev + 32, bv + 32, 16);
+        }
+        // the buffers turn by two
+        const uint32_t na = c, nb = a, nc = b;
+        a = na;
+        b = nb;
+        c = nc;
+    }
+    _mm_setcsr(previousCsr);
+    const uint32_t fixed959 = gifPacketQwords(vuData, 959u), fixed956 = gifPacketQwords(vuData, 956u);
+    if (!fits || (partCount && (fixed959 == 0u || fixed956 == 0u)))
+    {
+        g_stats.gemFallback.fetch_add(1);
+        return false;
+    }
+
+    if (m == 2)
+    {
+        // verify: the VU1 runs the batch; the GIF stream it kicks (ST.w aside) and the buffers it leaves are compared
+        std::vector<uint8_t> captured;
+        std::vector<uint8_t> *previous = m_gifCapture;
+        const bool tool = previous != nullptr;
+        if (!tool)
+            m_gifCapture = &captured;
+        const uint32_t clip0 = m_workingClip;
+        runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+        if (!tool)
+            m_gifCapture = nullptr;
+        std::vector<uint8_t> expected;
+        std::vector<uint8_t> ignore;
+        const auto append = [&](const uint8_t *data, uint32_t qwords, bool vertices)
+        {
+            const size_t at = expected.size();
+            expected.insert(expected.end(), data, data + 16u * qwords);
+            ignore.resize(expected.size(), 0u);
+            for (uint32_t v = 0; vertices && 1u + 3u * v < qwords; ++v)
+                std::memset(&ignore[at + 16u * (1u + 3u * v) + 12u], 1, 4); // ST.w
+        };
+        // the fixed packets as the VU1 left them (they do not change)
+        for (int p = 0; p < partCount; ++p)
+        {
+            append(vuData + 959u * 16u, fixed959, false);
+            append(basePackets[p], 1u + 3u * parts[p].count, true);
+            append(vuData + 956u * 16u, fixed956, false);
+            append(envPackets[p], 1u + 3u * parts[p].count, true);
+        }
+        bool same = tool || captured.size() == expected.size();
+        for (size_t i = 0; same && !tool && i < expected.size(); ++i)
+            same = ignore[i] || captured[i] == expected[i];
+        same = same && (m_state.vi[12] & 0xFFFF) == static_cast<int32_t>(a) && (m_state.vi[13] & 0xFFFF) == static_cast<int32_t>(b) &&
+               (m_state.vi[14] & 0xFFFF) == static_cast<int32_t>(c) && m_state.vi[15] == 40;
+        if (fx.judgements != 0u)
+        {
+            const uint32_t shift = std::min(fx.judgements, 4u) * 6u;
+            const uint32_t clipExpected = ((shift >= 24u ? 0u : (clip0 << shift)) | fx.clipHistory) & 0xFFFFFFu;
+            same = same && clipExpected == m_workingClip;
+            for (uint32_t k = 0; same && k < n; ++k)
+                same = std::memcmp(vuData + ((t + 4u * k) & 0x3FFu) * 16u, &fx.transformed[k], 16) == 0;
+        }
+        if (!same && g_stats.gemMismatched.fetch_add(1) < 8)
+        {
+            std::fprintf(stderr, "[rwnative] GEM MISMATCH %s variant=%u itop=%u parts=%d bytes vu=%zu native=%zu vi12..15=%d %d %d %d (expected %u %u %u)\n",
+                         outcome == Culled ? "culled" : "drawn", fx.variant, n, partCount, captured.size(), expected.size(),
+                         m_state.vi[12], m_state.vi[13], m_state.vi[14], m_state.vi[15], a, b, c);
+            for (size_t i = 0; i < std::min(captured.size(), expected.size()); i += 16)
+                if (std::memcmp(&captured[i], &expected[i], 16) != 0)
+                {
+                    const uint32_t *x = reinterpret_cast<const uint32_t *>(&captured[i]), *y = reinterpret_cast<const uint32_t *>(&expected[i]);
+                    std::fprintf(stderr, "  at qword %zu vu %08x %08x %08x %08x native %08x %08x %08x %08x\n", i / 16, x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]);
+                    break;
+                }
+        }
+        g_stats.gemVerified.fetch_add(1);
+        report();
+        return true;
+    }
+
+    // native: finish the previous program's packet first
+    m_activeVuData = vuData;
+    m_activeVuDataSize = dataSize;
+    m_activeGs = &gs;
+    m_activeMemory = memory;
+    if (m_xgkick.active)
+    {
+        advanceXgkickTo(m_xgkick.progressCycle + (1ull << 20));
+        if (m_xgkick.active)
+            return false;
+    }
+    m_cycle += 120u + 96u * n;
+    m_state.cycles = m_cycle;
+    if (fx.judgements != 0u)
+    {
+        const uint32_t shift = std::min(fx.judgements, 4u) * 6u;
+        m_workingClip = ((shift >= 24u ? 0u : (m_workingClip << shift)) | fx.clipHistory) & 0xFFFFFFu;
+        m_state.clip = m_workingClip;
+        for (uint32_t k = 0; k < n; ++k)
+            _mm_storeu_ps(reinterpret_cast<float *>(vuData + ((t + 4u * k) & 0x3FFu) * 16u), fx.transformed[k]);
+    }
+    for (int p = 0; p < partCount; ++p)
+    {
+        std::memcpy(vuData + parts[p].base * 16u, basePackets[p], 16u * (1u + 3u * parts[p].count));
+        std::memcpy(vuData + parts[p].env * 16u, envPackets[p], 16u * (1u + 3u * parts[p].count));
+        for (uint32_t q : {959u, parts[p].base, 956u, parts[p].env})
+        {
+            startXgkick(q);
+            flushPipelines();
+        }
+    }
+    // the registers a continuation reuses
+    _mm_storeu_ps(m_state.vf[28], fx.vf28);
+    _mm_storeu_ps(m_state.vf[29], fx.vf29);
+    _mm_storeu_ps(m_state.vf[30], fx.vf30);
+    _mm_storeu_ps(m_state.vf[31], fx.vf31);
+    _mm_storeu_ps(m_state.vf[2], fx.vf2);
+    std::memcpy(vuData + 0x3ff * 16 + 4, &fx.variant, 4);
+    m_state.vi[12] = static_cast<int32_t>(a);
+    m_state.vi[13] = static_cast<int32_t>(b);
+    m_state.vi[14] = static_cast<int32_t>(c);
+    m_state.vi[15] = 40;
+    m_state.pc = prog.resumePc;
+    m_state.ebit = false;
+    m_state.haltAfterDelaySlot = false;
+    m_state.branchPending = false;
+    (outcome == Culled ? g_stats.gemCulled : g_stats.gemDrawn).fetch_add(1);
     report();
     return true;
 }
