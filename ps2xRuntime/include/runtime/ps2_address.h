@@ -50,8 +50,15 @@ static inline constexpr bool Ps2IsPhysicalSpecialAddress(uint32_t physAddr)
            (physAddr >= PS2_VU0_DATA_BASE && physAddr < (PS2_VU1_CODE_BASE + PS2_VU1_CODE_SIZE));
 }
 
+static_assert(PS2_IO_BASE <= PS2_BIOS_BASE && PS2_IO_BASE <= PS2_SCRATCHPAD_BASE && PS2_IO_BASE <= PS2_GS_PRIV_REG_BASE &&
+                  PS2_IO_BASE <= PS2_VU0_DATA_BASE && PS2_IO_BASE <= PS2_KSEG0_BASE,
+              "Ps2IsSpecialAddress: no special region below the I/O registers");
 static inline constexpr bool Ps2IsSpecialAddress(uint32_t addr)
 {
+    // buzz-native: the common case first, RAM and its mirrors: nothing special lies below the I/O registers
+    // (0x10000000; VU at 0x11000000, GS at 0x12000000, BIOS at 0x1fc00000, scratchpad at 0x70000000, kseg above)
+    if (addr < PS2_IO_BASE)
+        return false;
     if (Ps2IsKseg23Address(addr))
         return true;
 
