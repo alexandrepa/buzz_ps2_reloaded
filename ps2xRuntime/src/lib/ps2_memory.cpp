@@ -427,6 +427,8 @@ bool PS2Memory::initialize(size_t ramSize)
 void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
+    m_eeTimerPendingCycles = 0u;
+    m_eeTimerHorizon = 0u;
 }
 
 uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
@@ -449,6 +451,31 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
     if (m_gifStatRegister)
         *m_gifStatRegister &= ~kGifFqcMask;
 
+    // buzz-native: the timers move lazily; advancing them by the sum of the steps is the same (the clock remainder
+    // carries over), and no interrupt can happen before the horizon
+    m_eeTimerPendingCycles += eeCycles;
+    if (m_eeTimerPendingCycles < m_eeTimerHorizon)
+        return 0u;
+    const uint64_t pending = m_eeTimerPendingCycles;
+    m_eeTimerPendingCycles = 0u;
+    const uint32_t interrupts = applyEeTimerCycles(pending);
+    m_eeTimerHorizon = cyclesUntilNextEeTimerEvent();
+    return interrupts;
+}
+
+void PS2Memory::flushEeTimers() noexcept
+{
+    if (m_eeTimerPendingCycles != 0u)
+    {
+        // an interrupt cannot be due (the pending cycles stay below the horizon)
+        applyEeTimerCycles(m_eeTimerPendingCycles);
+        m_eeTimerPendingCycles = 0u;
+    }
+    m_eeTimerHorizon = 0u; // recomputed at the next accounting
+}
+
+uint32_t PS2Memory::applyEeTimerCycles(uint64_t eeCycles) noexcept
+{
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
     {
@@ -513,6 +540,14 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 }
 
 uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
+{
+    const uint64_t cycles = cyclesUntilNextEeTimerEvent();
+    if (cycles == std::numeric_limits<uint64_t>::max())
+        return cycles;
+    return cycles > m_eeTimerPendingCycles ? cycles - m_eeTimerPendingCycles : 1u;
+}
+
+uint64_t PS2Memory::cyclesUntilNextEeTimerEvent() const noexcept
 {
     uint64_t nearest = std::numeric_limits<uint64_t>::max();
     for (const EeTimer &timer : m_eeTimers)
@@ -1218,6 +1253,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        flushEeTimers();
         EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
@@ -2878,6 +2914,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        flushEeTimers();
         const EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {

@@ -472,6 +472,14 @@ private:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    // buzz-native: EE cycles not applied to the timers yet (lazily: advanceEeTimers runs at every cycle accounting),
+    // applied once they reach m_eeTimerHorizon (the cycles to the next possible interrupt) or before a timer register
+    // is read or written
+    uint64_t m_eeTimerPendingCycles = 0;
+    uint64_t m_eeTimerHorizon = 0;
+    uint32_t applyEeTimerCycles(uint64_t eeCycles) noexcept;
+    void flushEeTimers() noexcept;
+    uint64_t cyclesUntilNextEeTimerEvent() const noexcept;
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     void completeDmacChannel(uint32_t channelBase, uint32_t cause);
     void queueCompletedDmacCause(uint32_t cause);
