@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 #include <atomic>
@@ -427,6 +428,9 @@ public:
         uint32_t srcAddr = 0;
         uint32_t qwc = 0;
         std::vector<uint8_t> chainData;
+        // buzz-native: while a VU capture is armed, (offset in chainData, EE address) of each chunk a chain appended
+        // (bit 31: scratchpad), the stable identity of pre-instanced geometry for tools/rwcap
+        std::vector<std::pair<uint32_t, uint32_t>> sources;
     };
     // buzz-native MTVU (default, PS2X_MTVU=0 disables): GIF and VIF1 transfers, with the VU1 programs VIF1 starts, run in order on a
     // worker thread (ps2_memory.cpp); the EE side waits for it (syncVuWorker) before touching GIF/VIF1/GS state itself

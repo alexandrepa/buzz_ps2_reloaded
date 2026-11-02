@@ -31,6 +31,8 @@ namespace buzz::ipu
     size_t popOutput(uint8_t *dst, size_t bytes);
 }
 
+// buzz-native: a VU capture is armed (PS2Memory::armVuCapture): DMA chains also record their source addresses
+static std::atomic<bool> g_vuCaptureArmed{false};
 
 namespace
 {
@@ -1548,6 +1550,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
                     const int kMaxChainTags = 4096;
                     std::vector<uint8_t> chainBuf = takeChainBuffer();
+                    std::vector<std::pair<uint32_t, uint32_t>> chainSources;
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1569,6 +1572,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             maxSz2 = PS2_RAM_SIZE;
                         }
 
+                        if (g_vuCaptureArmed.load(std::memory_order_relaxed))
+                            chainSources.emplace_back(static_cast<uint32_t>(chainBuf.size()),
+                                                      (src & 0x7FFFFFFFu) | (scratch ? 0x80000000u : 0u));
                         while (bytes > 0)
                         {
                             if (src >= maxSz2)
@@ -1752,6 +1758,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         pt.srcAddr = 0;
                         pt.qwc = 0;
                         pt.chainData = std::move(chainBuf);
+                        pt.sources = std::move(chainSources);
                         if (channelBase == 0x1000A000)
                         {
                             m_pendingGifTransfers.push_back(std::move(pt));
@@ -1919,7 +1926,6 @@ namespace
         FILE *file = nullptr;
         bool done = false;
     };
-    std::atomic<bool> g_vuCaptureArmed{false};
     VuCaptureControl g_vuCapture;
 }
 
@@ -2355,7 +2361,7 @@ void PS2Memory::vuCaptureJob(const std::vector<PendingTransfer> &gif, const std:
     {
         if (tick < c.startTick || !(c.file = std::fopen((c.prefix + ".vu").c_str(), "wb")))
             return;
-        const uint32_t header[2] = {0x50414356u, 1u}; // "VCAP"
+        const uint32_t header[2] = {0x50414356u, 2u}; // "VCAP", version 2: each transfer ends with its sources
         std::fwrite(header, sizeof(header), 1, c.file);
         saveVuCaptureState(payload);
         const uint32_t n = static_cast<uint32_t>(payload.size());
@@ -2395,6 +2401,9 @@ void PS2Memory::vuCaptureJob(const std::vector<PendingTransfer> &gif, const std:
             {
                 appendRaw(payload, static_cast<uint32_t>(t.chainData.size()));
                 payload.insert(payload.end(), t.chainData.begin(), t.chainData.end());
+                appendRaw(payload, static_cast<uint32_t>(t.sources.size()));
+                for (const auto &source : t.sources)
+                    appendRaw(payload, source);
                 continue;
             }
             // not materialized: the bytes the transfer will read (wrapping like executeTransfers)
@@ -2412,6 +2421,8 @@ void PS2Memory::vuCaptureJob(const std::vector<PendingTransfer> &gif, const std:
             const uint32_t limit = t.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
             for (uint32_t i = 0; i < bytes; ++i)
                 payload.push_back(base[(src + i) % limit]);
+            appendRaw(payload, 1u); // one source: the transfer's own address
+            appendRaw(payload, std::pair<uint32_t, uint32_t>(0u, (src & 0x7FFFFFFFu) | (t.fromScratchpad ? 0x80000000u : 0u)));
         }
     }
     event(1u, payload);
