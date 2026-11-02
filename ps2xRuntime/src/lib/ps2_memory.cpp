@@ -11,6 +11,7 @@
 
 std::vector<uint8_t> takeChainBuffer(); // buzz-native: a recycled DMA chain buffer (see the MTVU section)
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/ps2_vu1.h"
 #include "ps2_log.h"
 #include <atomic>
 #include <immintrin.h>
@@ -1898,6 +1899,30 @@ std::vector<uint8_t> takeChainBuffer()
     return buffer;
 }
 
+namespace buzz
+{
+    extern thread_local bool t_gsFeederThread;
+    void gsCaptureMarker(bool begin);
+    void armGsCaptureByMarker(const std::string &path);
+}
+
+namespace
+{
+    // buzz-native: VU capture control (PS2Memory::armVuCapture); file "VCAP", version, state, then events
+    // {u8 kind, u32 size, payload}: 0 VBlank (tick), 1 job (GIF then VIF1 transfers), 0xFF end
+    struct VuCaptureControl
+    {
+        std::mutex mutex;
+        std::string prefix;
+        uint64_t startTick = 0u, lastTick = 0u;
+        uint32_t frames = 2u, seen = 0u;
+        FILE *file = nullptr;
+        bool done = false;
+    };
+    std::atomic<bool> g_vuCaptureArmed{false};
+    VuCaptureControl g_vuCapture;
+}
+
 struct PS2Memory::VuWorker
 {
     static void giveBackChainBuffers(std::vector<PendingTransfer> &list)
@@ -1976,6 +2001,8 @@ struct PS2Memory::VuWorker
             idleCv.notify_all();
             const auto start = std::chrono::steady_clock::now();
             std::vector<PendingTransfer> none;
+            if (g_vuCaptureArmed.load(std::memory_order_relaxed))
+                memory->vuCaptureJob(job.gif, job.vif1);
             memory->executeTransfers(job.gif, none, job.vif1);
             giveBackChainBuffers(job.gif);
             giveBackChainBuffers(job.vif1);
@@ -2043,9 +2070,11 @@ struct PS2Memory::GsFeeder
         if (thread.joinable())
             thread.join();
     }
+    static constexpr uint32_t kCaptureMarker = 0x4b52414du; // 16-byte queue entry, never a GIF packet (no EOP tag)
     void loop()
     {
         pthread_setname_np(pthread_self(), "GsFeeder");
+        buzz::t_gsFeederThread = true;
         std::vector<std::vector<uint8_t>> work;
         for (;;)
         {
@@ -2077,7 +2106,13 @@ struct PS2Memory::GsFeeder
             }
             idleCv.notify_all(); // room in the queue
             for (const auto &packet : work)
-                sink(packet.data(), static_cast<uint32_t>(packet.size()));
+            {
+                uint32_t marker[4];
+                if (packet.size() == sizeof(marker) && (std::memcpy(marker, packet.data(), sizeof(marker)), marker[0] == kCaptureMarker))
+                    buzz::gsCaptureMarker(marker[1] == 1u); // VU capture: the GS capture starts or ends here
+                else
+                    sink(packet.data(), static_cast<uint32_t>(packet.size()));
+            }
         }
     }
     void push(const uint8_t *data, uint32_t size)
@@ -2199,6 +2234,187 @@ void PS2Memory::syncVuWorker()
         m_vuWorker->drain();
     if (m_gsFeeder && !(m_vuWorker && std::this_thread::get_id() == m_vuWorker->id))
         m_gsFeeder->drain(); // what the VU worker produced has reached the GS too
+}
+
+void PS2Memory::armVuCapture(const std::string &prefix, uint32_t frames, uint64_t tick)
+{
+    std::lock_guard<std::mutex> lock(g_vuCapture.mutex);
+    if (g_vuCapture.file)
+        return;
+    g_vuCapture.prefix = prefix;
+    g_vuCapture.frames = std::max(1u, frames);
+    g_vuCapture.startTick = tick;
+    g_vuCapture.seen = 0u;
+    g_vuCapture.done = false;
+    buzz::armGsCaptureByMarker(prefix + ".gs");
+    g_vuCaptureArmed.store(true, std::memory_order_relaxed);
+}
+
+int PS2Memory::vuCaptureStatus()
+{
+    std::lock_guard<std::mutex> lock(g_vuCapture.mutex);
+    return !g_vuCaptureArmed.load(std::memory_order_relaxed) ? 0 : g_vuCapture.done ? 2 : 1;
+}
+
+namespace
+{
+    template <typename T>
+    void appendRaw(std::vector<uint8_t> &out, const T &value)
+    {
+        const uint8_t *p = reinterpret_cast<const uint8_t *>(&value);
+        out.insert(out.end(), p, p + sizeof(T));
+    }
+    template <typename T>
+    bool takeRaw(const uint8_t *&p, const uint8_t *end, T &value)
+    {
+        if (static_cast<size_t>(end - p) < sizeof(T))
+            return false;
+        std::memcpy(static_cast<void *>(&value), p, sizeof(T));
+        p += sizeof(T);
+        return true;
+    }
+}
+
+// VU1 code and data memory, VU1 interpreter, VIF1 registers and pending PATH2 state, masked PATH3 queue
+void PS2Memory::saveVuCaptureState(std::vector<uint8_t> &out)
+{
+    out.assign(m_vu1Code, m_vu1Code + PS2_VU1_CODE_SIZE);
+    out.insert(out.end(), m_vu1Data, m_vu1Data + PS2_VU1_DATA_SIZE);
+    std::vector<uint8_t> vu;
+    if (m_vu1ForCapture)
+        m_vu1ForCapture->saveCaptureState(vu);
+    appendRaw(out, static_cast<uint32_t>(vu.size()));
+    out.insert(out.end(), vu.begin(), vu.end());
+    appendRaw(out, vif1_regs);
+    appendRaw(out, m_vif1PendingPath2ImageQwc);
+    appendRaw(out, m_vif1PendingPath2DirectHl);
+    appendRaw(out, m_path3Masked);
+    appendRaw(out, m_path3MaskedOffset);
+    appendRaw(out, static_cast<uint32_t>(m_path3MaskedFifo.size()));
+    for (const auto &entry : m_path3MaskedFifo)
+    {
+        appendRaw(out, static_cast<uint32_t>(entry.size()));
+        out.insert(out.end(), entry.begin(), entry.end());
+    }
+}
+
+bool PS2Memory::loadVuCaptureState(const uint8_t *data, size_t size)
+{
+    const uint8_t *p = data, *end = data + size;
+    if (size < PS2_VU1_CODE_SIZE + PS2_VU1_DATA_SIZE)
+        return false;
+    std::memcpy(m_vu1Code, p, PS2_VU1_CODE_SIZE), p += PS2_VU1_CODE_SIZE;
+    std::memcpy(m_vu1Data, p, PS2_VU1_DATA_SIZE), p += PS2_VU1_DATA_SIZE;
+    markVU1CodeModified();
+    uint32_t vuSize = 0, count = 0;
+    if (!takeRaw(p, end, vuSize) || static_cast<size_t>(end - p) < vuSize ||
+        (m_vu1ForCapture && !m_vu1ForCapture->loadCaptureState(p, vuSize)))
+        return false;
+    p += vuSize;
+    if (!takeRaw(p, end, vif1_regs) || !takeRaw(p, end, m_vif1PendingPath2ImageQwc) ||
+        !takeRaw(p, end, m_vif1PendingPath2DirectHl) || !takeRaw(p, end, m_path3Masked) ||
+        !takeRaw(p, end, m_path3MaskedOffset) || !takeRaw(p, end, count))
+        return false;
+    m_path3MaskedFifo.assign(count, {});
+    for (auto &entry : m_path3MaskedFifo)
+    {
+        uint32_t n = 0;
+        if (!takeRaw(p, end, n) || static_cast<size_t>(end - p) < n)
+            return false;
+        entry.assign(p, p + n);
+        p += n;
+    }
+    return p == end;
+}
+
+// VU worker thread, before each job
+void PS2Memory::vuCaptureJob(const std::vector<PendingTransfer> &gif, const std::vector<PendingTransfer> &vif1)
+{
+    VuCaptureControl &c = g_vuCapture;
+    std::lock_guard<std::mutex> lock(c.mutex);
+    if (c.done)
+        return;
+    const uint64_t tick = gs_regs.vsyncTick.load(std::memory_order_relaxed);
+    const auto marker = [&](uint32_t kind)
+    {
+        const uint32_t entry[4] = {0x4b52414du, kind, 0u, 0u};
+        if (m_gsFeeder)
+            m_gsFeeder->push(reinterpret_cast<const uint8_t *>(entry), sizeof(entry));
+        else
+            buzz::gsCaptureMarker(kind == 1u);
+    };
+    const auto event = [&](uint8_t kind, const std::vector<uint8_t> &payload)
+    {
+        const uint32_t n = static_cast<uint32_t>(payload.size());
+        std::fwrite(&kind, 1, 1, c.file);
+        std::fwrite(&n, 4, 1, c.file);
+        std::fwrite(payload.data(), 1, n, c.file);
+    };
+    std::vector<uint8_t> payload;
+    if (!c.file)
+    {
+        if (tick < c.startTick || !(c.file = std::fopen((c.prefix + ".vu").c_str(), "wb")))
+            return;
+        const uint32_t header[2] = {0x50414356u, 1u}; // "VCAP"
+        std::fwrite(header, sizeof(header), 1, c.file);
+        saveVuCaptureState(payload);
+        const uint32_t n = static_cast<uint32_t>(payload.size());
+        std::fwrite(&n, 4, 1, c.file);
+        std::fwrite(payload.data(), 1, n, c.file);
+        c.lastTick = tick;
+        marker(1u);
+        std::fprintf(stderr, "[vu-capture] start at VBlank %llu\n", static_cast<unsigned long long>(tick));
+    }
+    if (tick != c.lastTick)
+    {
+        payload.clear();
+        appendRaw(payload, tick);
+        event(0u, payload);
+        c.lastTick = tick;
+        if (++c.seen >= c.frames)
+        {
+            event(0xFFu, {});
+            std::fclose(c.file);
+            c.file = nullptr;
+            c.done = true;
+            marker(2u);
+            std::fprintf(stderr, "[vu-capture] %u VBlanks written to %s.vu\n", c.seen, c.prefix.c_str());
+            return;
+        }
+    }
+    payload.clear();
+    for (const auto *list : {&gif, &vif1})
+    {
+        appendRaw(payload, static_cast<uint32_t>(list->size()));
+        for (const PendingTransfer &t : *list)
+        {
+            appendRaw(payload, static_cast<uint8_t>(t.fromScratchpad));
+            appendRaw(payload, t.srcAddr);
+            appendRaw(payload, t.qwc);
+            if (!t.chainData.empty() || t.qwc == 0u)
+            {
+                appendRaw(payload, static_cast<uint32_t>(t.chainData.size()));
+                payload.insert(payload.end(), t.chainData.begin(), t.chainData.end());
+                continue;
+            }
+            // not materialized: the bytes the transfer will read (wrapping like executeTransfers)
+            const uint32_t bytes = t.qwc * 16u;
+            appendRaw(payload, bytes);
+            uint32_t src = 0;
+            try
+            {
+                src = translateAddress(t.srcAddr);
+            }
+            catch (const std::exception &)
+            {
+            }
+            const uint8_t *base = t.fromScratchpad ? m_scratchpad : m_rdram;
+            const uint32_t limit = t.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+            for (uint32_t i = 0; i < bytes; ++i)
+                payload.push_back(base[(src + i) % limit]);
+        }
+    }
+    event(1u, payload);
 }
 
 void PS2Memory::executeTransfers(std::vector<PendingTransfer> &gif, std::vector<PendingTransfer> &vif0,

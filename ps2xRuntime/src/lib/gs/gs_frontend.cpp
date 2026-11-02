@@ -133,6 +133,7 @@ namespace
         uint64_t lastTick = 0u;
         uint32_t seen = 0u;
         bool done = false;
+        bool markerMode = false; // started and ended by the VU capture's markers (GsFeeder), not by VBlanks
     };
     std::atomic<bool> g_gsCaptureArmed{std::getenv("PS2X_GS_CAPTURE") != nullptr};
     GsCaptureControl &gsCapture()
@@ -173,7 +174,28 @@ namespace buzz
         c.startTick = tick;
         c.seen = 0u;
         c.done = false;
+        c.markerMode = false;
         g_gsCaptureArmed.store(true, std::memory_order_relaxed);
+    }
+    // the VU capture (ps2_memory.cpp): the GS part starts and ends where its markers reach the GS frontend thread
+    void armGsCaptureByMarker(const std::string &path)
+    {
+        GsCaptureControl &c = gsCapture();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        if (c.file)
+            return;
+        c.path = path;
+        c.seen = 0u;
+        c.done = false;
+        c.markerMode = true;
+        g_gsCaptureArmed.store(true, std::memory_order_relaxed);
+    }
+    thread_local bool t_gsFeederThread = false; // GIF packets produced by the VU worker (GsFeeder), tagged in captures
+    GS *g_gsCaptureTarget = nullptr;
+    void gsCaptureMarker(bool begin)
+    {
+        if (g_gsCaptureTarget)
+            g_gsCaptureTarget->captureMarker(begin);
     }
     // 0: none, 1: armed or recording, 2: written
     int gsCaptureStatus()
@@ -253,14 +275,9 @@ void GS::captureEvent(GSCaptureEvent kind, const void *head, uint32_t headSize, 
     std::vector<uint8_t> state;
     if (!c.file)
     {
-        if (tick < c.startTick || !(c.file = std::fopen(c.path.c_str(), "wb")))
+        if (c.markerMode || tick < c.startTick || !(c.file = std::fopen(c.path.c_str(), "wb")))
             return;
-        const uint32_t header[2] = {0x50414347u, 1u}; // "GCAP"
-        std::fwrite(header, sizeof(header), 1, c.file);
-        saveCaptureState(state);
-        writeBlock(c.file, state);
-        c.lastTick = tick;
-        std::fprintf(stderr, "[gs-capture] start at VBlank %llu\n", static_cast<unsigned long long>(tick));
+        captureBeginUnlocked(tick);
     }
     if (tick != c.lastTick)
     {
@@ -270,25 +287,71 @@ void GS::captureEvent(GSCaptureEvent kind, const void *head, uint32_t headSize, 
             std::memcpy(vblank + 8, static_cast<const void *>(m_privRegs), sizeof(GSRegisters));
         event(GSCaptureEvent::VBlank, vblank, sizeof(vblank), nullptr, 0u);
         c.lastTick = tick;
-        if (++c.seen >= c.frames)
+        if (++c.seen >= c.frames && !c.markerMode)
         {
-            event(GSCaptureEvent::End, nullptr, 0u, nullptr, 0u);
-            saveCaptureState(state);
-            writeBlock(c.file, state);
-            std::fclose(c.file);
-            c.file = nullptr;
-            c.done = true;
-            std::fprintf(stderr, "[gs-capture] %u VBlanks written to %s\n", c.seen, c.path.c_str());
+            captureEndUnlocked();
             return;
         }
     }
+    if (kind == GSCaptureEvent::Gif)
+    { // head: 1 when the packet comes from the VU worker (replaced by the VU capture's replay)
+        const uint8_t source = buzz::t_gsFeederThread ? 1u : 0u;
+        event(kind, &source, 1u, data, dataSize);
+        return;
+    }
     event(kind, head, headSize, data, dataSize);
+}
+
+// c.mutex held, c.file open
+void GS::captureBeginUnlocked(uint64_t tick)
+{
+    GsCaptureControl &c = gsCapture();
+    const uint32_t header[2] = {0x50414347u, 2u}; // "GCAP", version 2: GIF events carry their source
+    std::fwrite(header, sizeof(header), 1, c.file);
+    std::vector<uint8_t> state;
+    saveCaptureState(state);
+    writeBlock(c.file, state);
+    c.lastTick = tick;
+    std::fprintf(stderr, "[gs-capture] start at VBlank %llu\n", static_cast<unsigned long long>(tick));
+}
+
+void GS::captureEndUnlocked()
+{
+    GsCaptureControl &c = gsCapture();
+    const uint8_t end = static_cast<uint8_t>(GSCaptureEvent::End);
+    const uint32_t zero = 0u;
+    std::fwrite(&end, 1, 1, c.file);
+    std::fwrite(&zero, 4, 1, c.file);
+    std::fwrite(&zero, 4, 1, c.file);
+    std::vector<uint8_t> state;
+    saveCaptureState(state);
+    writeBlock(c.file, state);
+    std::fclose(c.file);
+    c.file = nullptr;
+    c.done = true;
+    std::fprintf(stderr, "[gs-capture] %u VBlanks written to %s\n", c.seen, c.path.c_str());
+}
+
+void GS::captureMarker(bool begin)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    GsCaptureControl &c = gsCapture();
+    std::lock_guard<std::mutex> controlLock(c.mutex);
+    if (!c.markerMode || c.done || !buzz::g_gsVsyncTick)
+        return;
+    if (begin && !c.file && (c.file = std::fopen(c.path.c_str(), "wb")))
+        captureBeginUnlocked(buzz::g_gsVsyncTick->load(std::memory_order_relaxed));
+    else if (!begin && c.file)
+        captureEndUnlocked();
 }
 
 void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 {
     if (privRegs)
+    {
         buzz::g_gsVsyncTick = &privRegs->vsyncTick; // frameskip (gs_cpu_backend.cpp)
+        buzz::g_gsCaptureTarget = this;             // VU capture markers
+    }
     m_localMemoryStorage = vram;
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;

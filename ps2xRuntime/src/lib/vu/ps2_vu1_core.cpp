@@ -120,6 +120,26 @@ void VU1Interpreter::resetScheduler()
     m_pendingHaltT = false;
 }
 
+void VU1Interpreter::saveCaptureState(std::vector<uint8_t> &out) const
+{
+    const uint8_t *first = reinterpret_cast<const uint8_t *>(&m_flagPipeline);
+    const size_t pipes = reinterpret_cast<const uint8_t *>(&m_viBranchBackupValid + 1) - first;
+    out.resize(sizeof(m_state) + pipes);
+    std::memcpy(out.data(), &m_state, sizeof(m_state));
+    std::memcpy(out.data() + sizeof(m_state), first, pipes);
+}
+
+bool VU1Interpreter::loadCaptureState(const uint8_t *data, size_t size)
+{
+    uint8_t *first = reinterpret_cast<uint8_t *>(&m_flagPipeline);
+    const size_t pipes = reinterpret_cast<uint8_t *>(&m_viBranchBackupValid + 1) - first;
+    if (size != sizeof(m_state) + pipes)
+        return false;
+    std::memcpy(&m_state, data, sizeof(m_state));
+    std::memcpy(first, data + sizeof(m_state), pipes);
+    return true;
+}
+
 void VU1Interpreter::reset()
 {
     std::memset(&m_state, 0, sizeof(m_state));

@@ -6,6 +6,7 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 #include <unordered_map>
 #include <atomic>
@@ -23,6 +24,7 @@
 #endif
 
 class GS;
+class VU1Interpreter;
 
 constexpr uint32_t PS2_RAM_SIZE = 32u * 1024u * 1024u; // 32MB
 constexpr uint32_t PS2_RAM_MASK = PS2_RAM_SIZE - 1u;   // Mask for 32MB alignment
@@ -433,12 +435,22 @@ public:
     struct GsFeeder;
     std::shared_ptr<GsFeeder> m_gsFeeder;
     bool vuWorkerWanted();
+    VU1Interpreter *m_vu1ForCapture = nullptr;
+    void vuCaptureJob(const std::vector<PendingTransfer> &gif, const std::vector<PendingTransfer> &vif1);
     void materializeTransfers(std::vector<PendingTransfer> &list);
     void enqueueTransferJob(std::vector<PendingTransfer> gif, std::vector<PendingTransfer> vif1);
     void executeTransfers(std::vector<PendingTransfer> &gif, std::vector<PendingTransfer> &vif0, std::vector<PendingTransfer> &vif1);
 
 public:
     void syncVuWorker();
+    // buzz-native: VU capture (control socket `vucap`, tools/rwcap/vureplay): from a VU worker job on, the VU1/VIF1
+    // state then every GIF/VIF1 transfer job for n VBlanks to PREFIX.vu, with the GS capture PREFIX.gs started and
+    // ended at the same points of the GIF stream (markers through the GsFeeder queue)
+    void setVu1ForCapture(VU1Interpreter *vu) { m_vu1ForCapture = vu; }
+    void armVuCapture(const std::string &prefix, uint32_t frames, uint64_t tick);
+    int vuCaptureStatus();
+    void saveVuCaptureState(std::vector<uint8_t> &out);
+    bool loadVuCaptureState(const uint8_t *data, size_t size);
 
 private:
     std::vector<PendingTransfer> m_pendingGifTransfers;

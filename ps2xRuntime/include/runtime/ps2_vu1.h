@@ -54,6 +54,9 @@ public:
     explicit VU1Interpreter(Unit unit = Unit::VU1);
 
     void reset();
+    // buzz-native: registers, pipelines and PATH1 in flight for the VU capture (ps2_memory.cpp), raw bytes
+    void saveCaptureState(std::vector<uint8_t> &out) const;
+    bool loadCaptureState(const uint8_t *data, size_t size);
 
     void execute(uint8_t *vuCode, uint32_t codeSize,
                  uint8_t *vuData, uint32_t dataSize,

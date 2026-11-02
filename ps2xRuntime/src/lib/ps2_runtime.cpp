@@ -389,6 +389,7 @@ namespace
 //   regs                running thread pc + 32 GPRs (low words)     -> pc=X r0 .. r31
 //   trace               log the next 3000 dispatches ([pc], [pc-stack]) -> ok
 //   gscap <path> [n]    GS frame capture of n VBlanks from now (tools/rwcap/gsreplay) -> ok; `gscap` alone: none|busy|done
+//   vucap <prefix> [n]  VU + GS capture (prefix.vu, prefix.gs; tools/rwcap/vureplay)  -> ok; `vucap` alone: none|busy|done
 namespace buzz { extern std::atomic<uint32_t> g_controlButtons; extern std::atomic<uint32_t> g_pcTraceArm;
                  void armGsCapture(const std::string &path, uint32_t frames, uint64_t tick); int gsCaptureStatus(); }
 namespace
@@ -517,6 +518,20 @@ namespace
                     }
                     else if (cmd == "tick")
                         reply = std::to_string(rt->eeScheduler().currentVSyncTick());
+                    else if (cmd == "vucap")
+                    {
+                        std::string target;
+                        uint32_t frames = 2u;
+                        line >> target >> frames;
+                        const int status = rt->memory().vuCaptureStatus();
+                        if (target.empty())
+                            reply = status == 2 ? "done" : status == 1 ? "busy" : "none";
+                        else
+                        {
+                            rt->memory().armVuCapture(target, frames, rt->eeScheduler().currentVSyncTick() + 1u);
+                            reply = "ok";
+                        }
+                    }
                     else if (cmd == "gscap")
                     {
                         std::string target;
@@ -902,6 +917,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                             m_gs.processGIFPacket(data, size); });
     m_memory.setGsPacketSink([this](const uint8_t *data, uint32_t size) { m_gs.processGIFPacket(data, size); });
     m_memory.setGifArbiter(&m_gifArbiter);
+    m_memory.setVu1ForCapture(&m_vu1);
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
                                      R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
