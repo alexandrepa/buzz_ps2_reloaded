@@ -23,6 +23,8 @@ public:
     void Reset() override;
 
     void Submit(const GSPrimitiveBatch &batch) override;
+    // buzz-native: count / 3 triangles (count vertices) sharing one state, as one command
+    void SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count);
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;

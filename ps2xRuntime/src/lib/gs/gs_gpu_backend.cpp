@@ -401,6 +401,7 @@ struct GSGpuBackend::Impl
         enum class Kind : uint8_t
         {
             Draw,
+            DrawList, // triangles sharing batch.state, GSVertex array in data
             LoadClut,
             BeginTransfer,
             Upload,
@@ -440,7 +441,7 @@ struct GSGpuBackend::Impl
     {
         std::lock_guard<std::mutex> lock(spareMutex);
         for (Command &command : done)
-            if (command.kind == Command::Kind::Upload && command.data.capacity() != 0u && command.data.capacity() <= (1u << 20) && spareData.size() < 64u)
+            if ((command.kind == Command::Kind::Upload || command.kind == Command::Kind::DrawList) && command.data.capacity() != 0u && command.data.capacity() <= (1u << 20) && spareData.size() < 64u)
                 spareData.push_back(std::move(command.data));
     }
 
@@ -713,6 +714,21 @@ struct GSGpuBackend::Impl
         if (pending.size() >= 64u)
             handOver(nullptr);
     }
+    // a triangle list: one command, handed over once the pending commands hold about 64 primitives
+    uint32_t pendingListPrims = 0;
+    void enqueueList(const GSDrawState &state, const GSVertex *vertices, uint32_t count)
+    {
+        std::vector<uint8_t> data = takeSpare();
+        data.assign(reinterpret_cast<const uint8_t *>(vertices), reinterpret_cast<const uint8_t *>(vertices + count));
+        std::lock_guard<std::mutex> producer(pendingMutex);
+        Command &command = pending.emplace_back();
+        command.kind = Command::Kind::DrawList;
+        command.batch.state = state;
+        command.data = std::move(data);
+        pendingListPrims += count / 3u;
+        if (pending.size() + pendingListPrims >= 64u)
+            handOver(nullptr);
+    }
     // pendingMutex held
     void handOver(Command *last)
     {
@@ -727,6 +743,7 @@ struct GSGpuBackend::Impl
             for (Command &command : pending)
                 queue.push_back(std::move(command));
         pending.clear();
+        pendingListPrims = 0;
         if (last)
             queue.push_back(std::move(*last));
         const bool any = !queue.empty();
@@ -945,7 +962,11 @@ struct GSGpuBackend::Impl
         switch (command.kind)
         {
         case Command::Kind::Draw:
-            draw(command.batch);
+            draw(command.batch.state, command.batch.vertices.data(), command.batch.vertexCount);
+            break;
+        case Command::Kind::DrawList:
+            drawList(command.batch.state, reinterpret_cast<const GSVertex *>(command.data.data()),
+                     static_cast<uint32_t>(command.data.size() / sizeof(GSVertex)));
             break;
         case Command::Kind::LoadClut:
             cpu.LoadClut(command.tex0, command.texclut);
@@ -1496,13 +1517,29 @@ struct GSGpuBackend::Impl
     }
 
     // ---------------------------------------------------------------- drawing
-    void draw(const GSPrimitiveBatch &batch)
+    // a triangle list with one state: the key, the texture and the target rows once for all of them, except with
+    // DATE (each triangle tests the destination alpha the previous ones leave)
+    void drawList(const GSDrawState &state, const GSVertex *v, uint32_t count)
     {
-        const GSDrawState &state = batch.state;
+        count -= count % 3u;
+        if (((state.context.test >> 14) & 1u) != 0u && state.context.frame.psm != GS_PSM_CT24)
+        {
+            for (uint32_t i = 0; i < count; i += 3u)
+                draw(state, v + i, 3u);
+            return;
+        }
+        if (count != 0u)
+            draw(state, v, count);
+    }
+
+    // one sprite (n = 2) or n / 3 triangles
+    void draw(const GSDrawState &state, const GSVertex *verts, uint32_t n)
+    {
         const GSContext &ctx = state.context;
         const GSPrimType type = state.prim.type;
         const bool sprite = type == GS_PRIM_SPRITE;
-        if (!sprite && batch.vertexCount < 3u)
+        const uint32_t used = sprite ? 2u : n;
+        if (!sprite && n < 3u)
         {
             unsupported(0);
             return;
@@ -1537,7 +1574,7 @@ struct GSGpuBackend::Impl
         k.colclamp = static_cast<uint32_t>(state.colclamp & 1u);
         if (k.tme)
         {
-            sampledRows(batch, sampleY0, sampleY1);
+            sampledRows(state, verts, used, sampleY0, sampleY1);
             if (texturesDirty || !haveKey || !key.tme || (feedbackTexture && lastTexName == feedbackTexture) ||
                 std::memcmp(&lastTex0, &ctx.tex0, sizeof(lastTex0)) != 0 ||
                 std::memcmp(&lastTexa, &state.texa, sizeof(lastTexa)) != 0)
@@ -1584,9 +1621,9 @@ struct GSGpuBackend::Impl
         // rows the primitive can touch (bottom vertex, clipped by the scissor): the target's extent in VRAM
         {
             float minY = static_cast<float>(rt.height), maxY = 0.0f;
-            for (int i = 0; i < (sprite ? 2 : 3); ++i)
+            for (uint32_t i = 0; i < used; ++i)
             {
-                const float y = batch.vertices[i].y - (sprite ? static_cast<float>(ofy) : static_cast<float>(ctx.xyoffset.ofy) / 16.0f);
+                const float y = verts[i].y - (sprite ? static_cast<float>(ofy) : static_cast<float>(ctx.xyoffset.ofy) / 16.0f);
                 minY = std::min(minY, y);
                 maxY = std::max(maxY, y);
             }
@@ -1625,12 +1662,12 @@ struct GSGpuBackend::Impl
         const double zscale = 1.0 / static_cast<double>(zMax(static_cast<uint8_t>(k.zpsm)));
         const auto depthOf = [&](double z) -> float
         { return static_cast<float>(std::min(std::max(z, 0.0), static_cast<double>(zMax(static_cast<uint8_t>(k.zpsm)))) * zscale); };
-        prims.fetch_add(1u, std::memory_order_relaxed);
+        prims.fetch_add(sprite ? 1u : n / 3u, std::memory_order_relaxed);
         if (!sprite)
         {
-            for (int i = 0; i < 3; ++i)
+            for (uint32_t i = 0; i < n; ++i)
             {
-                const GSVertex &v = batch.vertices[i];
+                const GSVertex &v = verts[i];
                 Vertex out;
                 // the offset with its 1/16 pixel fraction (as GSCpuBackend's triangles)
                 out.x = v.x - static_cast<float>(ctx.xyoffset.ofx) / 16.0f;
@@ -1665,7 +1702,7 @@ struct GSGpuBackend::Impl
         }
 
         // sprite: the rectangle GSCpuBackend::DrawSprite fills, texture coordinates from its left/top to right/bottom
-        const GSVertex &v0 = batch.vertices[0], &v1 = batch.vertices[1];
+        const GSVertex &v0 = verts[0], &v1 = verts[1];
         int x0 = static_cast<int>(v0.x) - ofx, y0 = static_cast<int>(v0.y) - ofy;
         int x1 = static_cast<int>(v1.x) - ofx, y1 = static_cast<int>(v1.y) - ofy;
         if (x0 > x1)
@@ -1739,19 +1776,18 @@ struct GSGpuBackend::Impl
     // coordinates leave it): a render target used as a texture only needs these rows in step with VRAM
     uint32_t sampleY0 = 0u, sampleY1 = 1024u;
     int lastTexTarget = -1; // index of the render target the current texture is, -1 for a decoded texture
-    void sampledRows(const GSPrimitiveBatch &batch, uint32_t &y0, uint32_t &y1) const
+    void sampledRows(const GSDrawState &state, const GSVertex *verts, uint32_t count, uint32_t &y0, uint32_t &y1) const
     {
-        const GSTex0Reg &tex = batch.state.context.tex0;
+        const GSTex0Reg &tex = state.context.tex0;
         const uint32_t texH = 1u << std::min<uint32_t>(tex.th, 10u);
         y0 = 0u;
         y1 = texH;
-        const int count = batch.state.prim.type == GS_PRIM_SPRITE ? 2 : 3;
         float lo = 1e30f, hi = -1e30f;
-        for (int i = 0; i < count && i < batch.vertexCount; ++i)
+        for (uint32_t i = 0; i < count; ++i)
         {
-            const GSVertex &v = batch.vertices[i];
+            const GSVertex &v = verts[i];
             float t;
-            if (batch.state.prim.fst)
+            if (state.prim.fst)
                 t = static_cast<float>(v.v) / 16.0f;
             else
             {
@@ -1766,7 +1802,7 @@ struct GSGpuBackend::Impl
         }
         if (lo > hi)
             return;
-        const uint32_t wmt = static_cast<uint32_t>((batch.state.context.clamp >> 2) & 3u);
+        const uint32_t wmt = static_cast<uint32_t>((state.context.clamp >> 2) & 3u);
         if (wmt == 1u) // CLAMP
         {
             lo = std::min(std::max(lo, 0.0f), static_cast<float>(texH));
@@ -1774,8 +1810,8 @@ struct GSGpuBackend::Impl
         }
         else if (wmt == 2u) // REGION_CLAMP
         {
-            const float minv = static_cast<float>((batch.state.context.clamp >> 24) & 0x3FFu);
-            const float maxv = static_cast<float>((batch.state.context.clamp >> 34) & 0x3FFu) + 1.0f;
+            const float minv = static_cast<float>((state.context.clamp >> 24) & 0x3FFu);
+            const float maxv = static_cast<float>((state.context.clamp >> 34) & 0x3FFu) + 1.0f;
             lo = std::min(std::max(lo, minv), maxv);
             hi = std::min(std::max(hi, minv), maxv);
         }
@@ -2424,6 +2460,11 @@ bool GSGpuBackend::LoadState(const uint8_t *data, size_t size)
 void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
     m->enqueueDraw(batch);
+}
+
+void GSGpuBackend::SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count)
+{
+    m->enqueueList(state, vertices, count);
 }
 
 void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)

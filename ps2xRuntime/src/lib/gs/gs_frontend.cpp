@@ -1024,6 +1024,96 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         for (uint32_t i = 0; i < nreg; ++i)
             regs[i] = static_cast<uint8_t>((tagHi >> (i * 4)) & 0xF);
 
+        // buzz-native: triangles in PACKED mode whose registers are only ST, RGBAQ and XYZF2/XYZ2 (the VU1 and
+        // rw_native packets) are decoded here as writeRegisterPacked and vertexKick would, and the triangles they
+        // draw handed to the backend as one list sharing the state (one buildDrawBatch, one GPU command per tag)
+        static const bool s_triangleLists = !(std::getenv("PS2X_GS_TRILIST") && std::atoi(std::getenv("PS2X_GS_TRILIST")) == 0);
+        bool triangles = s_triangleLists && flg == GIF_FMT_PACKED && nloop != 0u && m_debugHistoryPaused && m_vtxCount >= 0 && m_vtxCount < 3 &&
+                         (m_prim.type == GS_PRIM_TRIANGLE || m_prim.type == GS_PRIM_TRISTRIP || m_prim.type == GS_PRIM_TRIFAN) &&
+                         offset + nloop * nreg * 16u <= sizeBytes;
+        for (uint32_t r = 0; r < nreg && triangles; ++r)
+            triangles = regs[r] == 0x01 || regs[r] == 0x02 || regs[r] == 0x04 || regs[r] == 0x05;
+        if (triangles)
+        {
+            static thread_local std::vector<GSVertex> list;
+            list.clear();
+            const GSPrimType type = m_prim.type;
+            for (uint32_t loop = 0; loop < nloop; ++loop)
+            {
+                for (uint32_t r = 0; r < nreg; ++r)
+                {
+                    const uint64_t lo = loadLE64(data + offset);
+                    const uint64_t hi = loadLE64(data + offset + 8);
+                    offset += 16;
+                    if (regs[r] == 0x01)
+                    {
+                        m_curR = static_cast<uint8_t>(lo & 0xFF);
+                        m_curG = static_cast<uint8_t>((lo >> 32) & 0xFF);
+                        m_curB = static_cast<uint8_t>(hi & 0xFF);
+                        m_curA = static_cast<uint8_t>((hi >> 32) & 0xFF);
+                        continue;
+                    }
+                    if (regs[r] == 0x02)
+                    {
+                        const uint32_t sBits = static_cast<uint32_t>(lo), tBits = static_cast<uint32_t>(lo >> 32);
+                        const uint32_t qBits = static_cast<uint32_t>(hi);
+                        std::memcpy(&m_curS, &sBits, 4);
+                        std::memcpy(&m_curT, &tBits, 4);
+                        std::memcpy(&m_curQ, &qBits, 4);
+                        if (m_curQ == 0.0f)
+                            m_curQ = 1.0f;
+                        continue;
+                    }
+                    GSVertex &vtx = m_vtxQueue[m_vtxCount];
+                    vtx.x = static_cast<float>(static_cast<uint16_t>(lo & 0xFFFF)) / 16.0f;
+                    vtx.y = static_cast<float>(static_cast<uint16_t>((lo >> 32) & 0xFFFF)) / 16.0f;
+                    if (regs[r] == 0x04)
+                    {
+                        vtx.z = static_cast<float>(static_cast<uint32_t>((hi >> 4) & 0xFFFFFF));
+                        vtx.fog = static_cast<uint8_t>((hi >> 36) & 0xFF);
+                    }
+                    else
+                    {
+                        vtx.z = static_cast<float>(static_cast<uint32_t>(hi & 0xFFFFFFFF));
+                        vtx.fog = m_curFog;
+                    }
+                    vtx.r = m_curR;
+                    vtx.g = m_curG;
+                    vtx.b = m_curB;
+                    vtx.a = m_curA;
+                    vtx.q = m_curQ;
+                    vtx.s = m_curS;
+                    vtx.t = m_curT;
+                    vtx.u = m_curU;
+                    vtx.v = m_curV;
+                    ++m_vtxIndex;
+                    if (++m_vtxCount < 3)
+                        continue;
+                    if (((hi >> 47) & 1) == 0) // no ADC: the vertex closes a triangle
+                        list.insert(list.end(), m_vtxQueue, m_vtxQueue + 3);
+                    if (type == GS_PRIM_TRISTRIP)
+                        m_vtxQueue[0] = m_vtxQueue[1];
+                    if (type != GS_PRIM_TRIANGLE)
+                        m_vtxQueue[1] = m_vtxQueue[2];
+                    m_vtxCount = type == GS_PRIM_TRIANGLE ? 0 : 2;
+                }
+            }
+            if (!list.empty() && m_backend)
+            {
+                GSPrimitiveBatch batch = buildDrawBatch(3);
+                updatePreferredDisplaySourceForDraw(batch);
+                if (auto *gpu = dynamic_cast<GSGpuBackend *>(m_backend.get()))
+                    gpu->SubmitTriangles(batch.state, list.data(), static_cast<uint32_t>(list.size()));
+                else
+                    for (size_t i = 0; i < list.size(); i += 3)
+                    {
+                        std::copy(list.begin() + i, list.begin() + i + 3, batch.vertices.begin());
+                        m_backend->Submit(batch);
+                    }
+            }
+            continue;
+        }
+
         if (flg == GIF_FMT_PACKED)
         {
             for (uint32_t loop = 0; loop < nloop; ++loop)
