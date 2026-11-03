@@ -183,6 +183,7 @@ uniform ivec2 uTexLimit; // size of the bound texture
 uniform ivec2 uTexScale; // render targets sampled as textures are stored at the internal scale (x, y)
 uniform ivec4 uWrap;     // WMS, WMT
 uniform ivec4 uRegion;   // MINU, MAXU, MINV, MAXV
+uniform ivec4 uTexa;     // render target sampled in place as RGB24 (1) or RGBA16 (2): mode, TA0, TA1, AEM
 uniform float uFix;      // FIX / 128 when the blend uses FIX, -1 for As
 uniform vec3 uFogColor;
 layout(location = 0, index = 0) out vec4 oColor;
@@ -199,7 +200,14 @@ vec4 texelAt(int u, int v, ivec2 sub)
 {
     u = wrapc(u, uTexSize.x, uWrap.x, uRegion.x, uRegion.y);
     v = wrapc(v, uTexSize.y, uWrap.y, uRegion.z, uRegion.w);
-    return texelFetch(uTex, clamp(ivec2(u, v), ivec2(0), uTexLimit - 1) * uTexScale + sub, 0) * 255.0;
+    vec4 t = texelFetch(uTex, clamp(ivec2(u, v), ivec2(0), uTexLimit - 1) * uTexScale + sub, 0) * 255.0;
+    if (uTexa.x == 0) return t;
+    // what a write-back then a CPU decode give: 5 bits per component kept, alpha from TEXA
+    t = floor(t + 0.5);
+    if (uTexa.x == 2) t.rgb = floor(t.rgb / 8.0) * 8.0;
+    bool zero = all(equal(t.rgb, vec3(0.0)));
+    t.a = uTexa.x == 2 && t.a >= 128.0 ? float(uTexa.z) : (uTexa.w != 0 && zero ? 0.0 : float(uTexa.y));
+    return t;
 }
 vec4 texel(int u, int v) { return texelAt(u, v, uTexScale / 2); }
 // a texel of the upscaled grid (q in fine texels)
@@ -212,9 +220,12 @@ vec4 sampleTexture()
 {
     float q = abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0;
     vec2 uv = uFst != 0 ? vTex.xy : vTex.xy / q * vec2(uTexSize);
+    // an RGB16 / RGB24 target is sampled like its native write-back: the centre of each texel, filtered natively
+    if (uLinear == 0 && uTexa.x != 0)
+        return texel(int(uv.x), int(uv.y));
     if (uLinear == 0) // an upscaled render target is sampled at the fragment's own sub-texel
         return texelAt(int(uv.x), int(uv.y), min(ivec2(fract(uv) * vec2(uTexScale)), uTexScale - 1));
-    if (uTexScale != ivec2(1)) // bilinear on the upscaled grid
+    if (uTexScale != ivec2(1) && uTexa.x == 0) // bilinear on the upscaled grid
     {
         vec2 fs = uv * vec2(uTexScale) - 0.5;
         ivec2 q0 = ivec2(floor(fs));
@@ -511,7 +522,7 @@ struct GSGpuBackend::Impl
     struct Uniforms
     {
         GLint viewport, tex, tme, fst, tfx, tcc, iip, linear, fge, fba, pabe, atst, aref, atPass, texSize, texLimit, texScale, wrap,
-            region, fix, fogColor, dest, date, datm;
+            region, texa, fix, fogColor, dest, date, datm;
     } u{};
 
     struct RenderTarget
@@ -572,7 +583,7 @@ struct GSGpuBackend::Impl
         uint16_t sx0, sx1, sy0, sy1;
         uint64_t test, alpha, clamp;
         uint32_t tme, fst, iip, abe, fge, pabe, fba, linear, tfx, tcc;
-        uint32_t texName, texW, texH, limitW, limitH, texScale;
+        uint32_t texName, texW, texH, limitW, limitH, texScale, texa;
         uint32_t fogRgb, colclamp;
         bool operator==(const DrawKey &o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
     };
@@ -933,7 +944,7 @@ struct GSGpuBackend::Impl
         BUZZ_UNIFORM(tfx, "uTfx") BUZZ_UNIFORM(tcc, "uTcc") BUZZ_UNIFORM(iip, "uIip") BUZZ_UNIFORM(linear, "uLinear")
         BUZZ_UNIFORM(fge, "uFge") BUZZ_UNIFORM(fba, "uFba") BUZZ_UNIFORM(pabe, "uPabe") BUZZ_UNIFORM(atst, "uAtst")
         BUZZ_UNIFORM(aref, "uAref") BUZZ_UNIFORM(atPass, "uAtPass") BUZZ_UNIFORM(texSize, "uTexSize")
-        BUZZ_UNIFORM(texLimit, "uTexLimit") BUZZ_UNIFORM(texScale, "uTexScale") BUZZ_UNIFORM(wrap, "uWrap") BUZZ_UNIFORM(region, "uRegion") BUZZ_UNIFORM(fix, "uFix")
+        BUZZ_UNIFORM(texLimit, "uTexLimit") BUZZ_UNIFORM(texScale, "uTexScale") BUZZ_UNIFORM(wrap, "uWrap") BUZZ_UNIFORM(region, "uRegion") BUZZ_UNIFORM(texa, "uTexa") BUZZ_UNIFORM(fix, "uFix")
         BUZZ_UNIFORM(fogColor, "uFogColor")
         BUZZ_UNIFORM(dest, "uDest") BUZZ_UNIFORM(date, "uDate") BUZZ_UNIFORM(datm, "uDatm")
 #undef BUZZ_UNIFORM
@@ -1400,6 +1411,7 @@ struct GSGpuBackend::Impl
         uint32_t first, end;
         pageRange(tex.tbp0, tex.tbw, tex.psm, 1u << th, first, end);
         lastTexTarget = -1;
+        lastTexTexa = 0u;
         for (RenderTarget &rt : targets)
         {
             if (!(rt.pageFirst < end && first < rt.pageEnd))
@@ -1407,15 +1419,10 @@ struct GSGpuBackend::Impl
             if (tex.psm == rt.psm && (tex.tbp0 & 31u) == 0u && tex.tbp0 / 32u == rt.fbp && tex.tbw == rt.fbw)
             {
                 syncTarget(rt, sampleY0, sampleY1);
+                // RGB16 / RGB24: the shader quantizes and applies TEXA, which a CPU decode would do after a write-back
                 if (tex.psm != GS_PSM_CT32)
-                {
-                    // CPU decoding expands packed RGB16 and applies TEXA to
-                    // RGB16/RGB24. A raw colour attachment has neither TEXA
-                    // substitution nor the implicit RGB16 quantization.
-                    wbTag = "texture non-CT32";
-                    writeBack(rt);
-                    break;
-                }
+                    lastTexTexa = (color16(tex.psm) ? 2u : 1u) | (static_cast<uint32_t>(state.texa.ta0) << 8) |
+                                  (static_cast<uint32_t>(state.texa.ta1) << 16) | (state.texa.aem ? 1u << 24 : 0u);
                 limitW = rt.width;
                 limitH = rt.height;
                 if (rt.fbp == state.context.frame.fbp && rt.fbw == std::max<uint32_t>(1u, state.context.frame.fbw) &&
@@ -1595,6 +1602,7 @@ struct GSGpuBackend::Impl
             k.texName = lastTexName;
             k.limitW = lastLimitW;
             k.texScale = lastTexScale;
+            k.texa = lastTexTexa;
             k.limitH = lastLimitH;
             k.texW = 1u << std::min<uint32_t>(ctx.tex0.tw, 10u);
             k.texH = 1u << std::min<uint32_t>(ctx.tex0.th, 10u);
@@ -1828,6 +1836,7 @@ struct GSGpuBackend::Impl
 
     GSTex0Reg lastTex0{};
     GSTexaReg lastTexa{};
+    uint32_t lastTexTexa = 0; // uTexa of the current texture: nonzero for an RGB16 / RGB24 render target sampled in place
     GLuint lastTexName = 0;
     uint32_t lastLimitW = 1, lastLimitH = 1, lastTexScale = 0; // texScale: 1 when the texture is upscaled
 
@@ -1968,6 +1977,8 @@ struct GSGpuBackend::Impl
             setI2(u.texSize, k.texW, k.texH);
             setI2(u.texLimit, k.limitW, k.limitH);
             setI2(u.texScale, k.texScale ? static_cast<GLint>(scale) : 1, k.texScale ? static_cast<GLint>(scaleY) : 1);
+            setI4(u.texa, static_cast<int>(k.texa & 3u), static_cast<int>((k.texa >> 8) & 0xFFu),
+                  static_cast<int>((k.texa >> 16) & 0xFFu), static_cast<int>(k.texa >> 24));
             setI4(u.wrap, static_cast<int>(k.clamp & 3u), static_cast<int>((k.clamp >> 2) & 3u), 0, 0);
             setI4(u.region, static_cast<int>((k.clamp >> 4) & 0x3FFu), static_cast<int>((k.clamp >> 14) & 0x3FFu),
                          static_cast<int>((k.clamp >> 24) & 0x3FFu), static_cast<int>((k.clamp >> 34) & 0x3FFu));
