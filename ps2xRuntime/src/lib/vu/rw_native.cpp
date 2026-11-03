@@ -18,6 +18,7 @@
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_rw_object.h"
 
 #include <immintrin.h>
 #include <atomic>
@@ -223,6 +224,18 @@ namespace
     const char *kReasonNames[8] = {"morph", "switch", "light", "clip", "bounds", "kick", "nonfinite", "other"};
     enum Reason { RMorph, RSwitch, RLight, RClip, RBounds, RKick, RNonFinite, ROther };
 
+    // Per-program counters (one per kPrograms entry, plus one for the G3xd skinning passes of runRwNative's
+    // skinEntry > 0 branch, which is not one of kPrograms): batches by outcome, vertices (itop) of the drawn and
+    // clipped ones, and the CPU time spent computing the batch natively (generic()/skinGeneric()/runGemNative(), or
+    // skinPass() + the pass2 helpers for the skinning entry), regardless of outcome.
+    struct ProgStats
+    {
+        std::atomic<uint64_t> drawn{0}, clipped{0}, culled{0}, fallback{0}, verts{0}, ns{0};
+    };
+    constexpr int kSkinProgIndex = 4; // the G3xd skinning passes, not a kPrograms entry
+    ProgStats g_progStats[5];
+    const char *kProgStatNames[5] = {"G3_GenericPER", "G3_UvaPER", "G3_SkinUvaPER", "G3_GemGenericPER", "G3xd_skin"};
+
     void report()
     {
         // PS2X_RWNATIVE_REPORT=seconds between the count lines (default 10, 0: after every batch)
@@ -261,6 +274,16 @@ namespace
                      static_cast<unsigned long long>(g_stats.fallback.load()), reasons,
                      static_cast<unsigned long long>(g_stats.verified.load()), static_cast<unsigned long long>(g_stats.mismatched.load()),
                      verts ? static_cast<double>(g_stats.vuCycles.load()) / verts : 0.0);
+        for (int i = 0; i < 5; ++i)
+        {
+            const ProgStats &p = g_progStats[i];
+            const uint64_t drawn = p.drawn.load(), clipped = p.clipped.load(), culled = p.culled.load(), fb = p.fallback.load();
+            if (drawn || clipped || culled || fb)
+                std::fprintf(stderr, "[rwnative] prog %s drawn=%llu clipped=%llu culled=%llu fallback=%llu verts=%llu us=%llu\n",
+                             kProgStatNames[i], static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(clipped),
+                             static_cast<unsigned long long>(culled), static_cast<unsigned long long>(fb),
+                             static_cast<unsigned long long>(p.verts.load()), static_cast<unsigned long long>(p.ns.load() / 1000ull));
+        }
     }
 
     enum Outcome { Fallback, Culled, Drawn, Clipped };
@@ -1028,6 +1051,111 @@ namespace
 
 // the registers and memory the program leaves for a later MSCNT, which resumes at 0x138 without the setup; out is the
 // buffer the batch wrote its packet to (vi14 at the start), other the second one (vi13), swapped when it kicks
+namespace
+{
+    // PS2X_RWOBJ=1: the GenericPER batches drawn without clipping (G3_GenericPER, G3_UvaPER, G3_SkinUvaPER) go to the
+    // GS as objects (gs_rw_object.h: object space vertices, matrix, lights, fog) instead of their GIF packet
+    bool objectsWanted()
+    {
+        static const bool s_on = std::getenv("PS2X_RWOBJ") && std::atoi(std::getenv("PS2X_RWOBJ")) != 0;
+        return s_on;
+    }
+
+    // The object of a batch generic() drew (Drawn), from the same inputs: fx holds the setup registers it used.
+    // Run with the VU rounding mode set (the per-batch light constants are computed as the VU1 does).
+    bool objectPacket(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, const uint8_t *vd, uint32_t vtop,
+                      const V *uvs, const SideEffects &fx, std::vector<uint8_t> &o)
+    {
+        rwobj::RwObjectLight lights[24];
+        uint32_t nLights = 0;
+        const V surf = ld(d, 0x3fc);
+        const bool lit = (static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3d4), 3)) & 0xFFFFu) != 0u;
+        if (lit)
+        {
+            const V r0 = ld(d, 0x3d0), r1 = ld(d, 0x3d1), r2 = ld(d, 0x3d2), r3 = ld(d, 0x3d3);
+            const V one = _mm_set1_ps(1.0f);
+            for (uint32_t q = 0x3d4u;;)
+            {
+                if (q + 1u >= 0x3f0u || nLights == 24u)
+                    return false;
+                const uint32_t type = static_cast<uint32_t>(_mm_extract_epi32(ldi(d, q), 3)) & 0xFFFFu;
+                const V c = ld(d, q), p = ld(d, q + 1u);
+                V acc = mul(r0, bc(p, 0));
+                acc = madd(r1, bc(p, 1), acc);
+                V dir = madd(r2, bc(p, 2), acc);
+                acc = madd(r2, bc(p, 2), acc);
+                const V lpos = madd(r3, one, acc);
+                rwobj::RwObjectLight &l = lights[nLights];
+                l = {};
+                l.type = type;
+                if (type == rwobj::LAmbient)
+                {
+                    _mm_storeu_ps(l.colour, mul(c, bc(surf, 0)));
+                    q += 1u;
+                }
+                else if (type == rwobj::LDirectional)
+                {
+                    const float negW = lane(msub(_mm_set1_ps(1.0f), bc(r3, 3), _mm_setzero_ps()), 3);
+                    _mm_storeu_ps(l.colour, mul(c, bc(surf, 2)));
+                    _mm_storeu_ps(l.vec, mul(dir, _mm_set1_ps(negW)));
+                    q += 2u;
+                }
+                else if (type == rwobj::LPoint)
+                {
+                    const float invR = vuDiv(1.0f, lane(mul(p, r0), 3));
+                    _mm_storeu_ps(l.colour, mul(c, bc(surf, 2)));
+                    _mm_storeu_ps(l.vec, setLane(lpos, 3, -invR));
+                    q += 2u;
+                }
+                else if (type == 129u || type == 130u)
+                    return false;
+                else
+                    break;
+                ++nLights;
+            }
+        }
+        const uint32_t bytes = rwobj::packetBytes(itop, nLights);
+        o.resize(bytes);
+        rwobj::writeCarrierTag(o.data(), bytes);
+        rwobj::RwObjectHeader h{};
+        h.magic = rwobj::kMagic;
+        h.version = rwobj::kVersion;
+        h.nVerts = itop;
+        h.nLights = nLights;
+        h.flags = static_cast<uint16_t>((lit ? rwobj::FLit : 0u) | (fx.storesTransformed ? rwobj::FFog : 0u));
+        __m128i tag = _mm_insert_epi32(ldi(d, 0x3fa), static_cast<int>(0x8000u | itop), 0);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(&h.tagLo), tag);
+        _mm_storeu_ps(h.m[0], fx.vf28);
+        _mm_storeu_ps(h.m[1], fx.vf29);
+        _mm_storeu_ps(h.m[2], fx.vf30);
+        _mm_storeu_ps(h.m[3], fx.vf31);
+        _mm_storeu_ps(h.off, fx.vf2);
+        const V scale = ld(d, 0x3fb);
+        _mm_storeu_ps(h.scale, scale);
+        const V f6 = ld(d, 0x3f6);
+        h.fog[0] = lane(f6, 2);
+        h.fog[1] = lane(f6, 3);
+        uint8_t *at = o.data() + 16u;
+        std::memcpy(at, &h, sizeof(h));
+        at += sizeof(h);
+        std::memcpy(at, lights, nLights * sizeof(rwobj::RwObjectLight));
+        at += nLights * sizeof(rwobj::RwObjectLight);
+        const V inv128 = _mm_set1_ps(0.0078125f);
+        for (uint32_t k = 0; k < itop; ++k, at += sizeof(rwobj::RwObjectVertex))
+        {
+            rwobj::RwObjectVertex v{};
+            _mm_storeu_ps(v.pos, ld(vd, vtop + 4u * k));
+            _mm_storeu_ps(v.uv, uvs ? uvs[k] : ld(vd, vtop + 4u * k + 1u));
+            const V base = prog.skin ? ld(vd, vtop + 4u * k + 2u) : itof0(ldi(d, top + 4u * k + 2u));
+            _mm_storeu_ps(v.col, lit || prog.skin ? base : mul(base, scale));
+            if (lit)
+                _mm_storeu_ps(v.nrm, prog.skin ? ld(vd, vtop + 4u * k + 3u) : mul(itof0(ldi(d, top + 4u * k + 3u)), inv128));
+            std::memcpy(at, &v, sizeof(v));
+        }
+        return true;
+    }
+}
+
 #define applySetupState(vu, vuData, fx, drawn, out, other)                                                              \
     do                                                                                                                  \
     {                                                                                                                   \
@@ -1072,6 +1200,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         static thread_local V pos[0x400 / 4], nrm[0x400 / 4];
         const unsigned previousCsr = _mm_getcsr();
         _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u); // round to zero, FTZ, DAZ
+        const auto xdTimeStart = std::chrono::steady_clock::now();
         skinPass(vuData, t, n, pos, nrm);
         // A4DSkinGenericPER's second pass too, for batches without fog or culling, continued after a setup
         static CodeRef s_genericPass2{kXdGenericPass2Hash, kXdGenericPass2Size, ~0u, {}};
@@ -1099,6 +1228,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             else
                 xdGenericPass2(vuData, t, n, pos, nrm, mats, _mm_loadu_ps(m_state.vf[2]), xdPacket);
         }
+        g_progStats[kSkinProgIndex].ns.fetch_add(static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - xdTimeStart).count()));
         _mm_setcsr(previousCsr);
         if (m == 2)
         {
@@ -1151,6 +1282,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 }
                 g_stats.xdPass2.fetch_add(1);
                 g_stats.skinned.fetch_add(1);
+                g_progStats[kSkinProgIndex].drawn.fetch_add(1);
+                g_progStats[kSkinProgIndex].verts.fetch_add(n);
                 report();
                 return true;
             }
@@ -1164,6 +1297,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 std::fprintf(stderr, "[rwnative] SKIN MISMATCH top=%x itop=%u bones=%x\n", t, n,
                              *reinterpret_cast<const uint32_t *>(vuData + 724u * 16u + 12u));
             g_stats.skinned.fetch_add(1);
+            g_progStats[kSkinProgIndex].fallback.fetch_add(1);
             report();
             return true;
         }
@@ -1204,6 +1338,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 m_state.branchPending = false;
                 g_stats.xdPass2.fetch_add(1);
                 g_stats.skinned.fetch_add(1);
+                g_progStats[kSkinProgIndex].drawn.fetch_add(1);
+                g_progStats[kSkinProgIndex].verts.fetch_add(n);
                 report();
                 return true;
             }
@@ -1216,6 +1352,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         m_cycle += 28u * n; // the pass's VU1 time
         m_state.cycles = m_cycle;
         g_stats.skinned.fetch_add(1);
+        g_progStats[kSkinProgIndex].fallback.fetch_add(1);
         report();
         runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
         return true;
@@ -1243,6 +1380,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     if (!s_program)
         return false;
     const Program &prog = *s_program;
+    const int progIdx = static_cast<int>(s_program - kPrograms);
     if (prog.gem)
         return runGemNative(&prog, vuCode, codeSize, vuData, dataSize, gs, memory, startPC, top, itop, maxCycles, m);
     // PS2X_RWNATIVE_UVA=0 leaves G3_UvaPER to the VU1
@@ -1307,14 +1445,21 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     const bool skinLit = (static_cast<uint32_t>(_mm_extract_epi32(ldi(vuData, 0x3d4), 3)) & 0xFFFFu) != 0u;
     const bool skinOk = !prog.skin || (lane(ld(vuData, 0x3fc), 3) == 0.0f && (itop & 0x3FFu) != 0u &&
                                        5u * (itop & 0x3FFu) + 5u <= 0x3c0u - (top & 0x3FFu));
+    const auto progTimeStart = std::chrono::steady_clock::now();
     if (prog.skin && skinOk)
         skinGeneric(vuData, top & 0x3FFu, itop & 0x3FFu, skinLit, skinned);
     const Outcome outcome = !skinOk ? Fallback
                           : generic(prog, vuData, top & 0x3FFu, itop & 0x3FFu, packet, fx, why, continuation ? &regs : nullptr,
                                     s_clip ? &clipPacket : nullptr, prog.uvTransform ? uvs : nullptr,
                                     prog.skin ? skinned : vuData, prog.skin ? 0u : (top & 0x3FFu));
+    g_progStats[progIdx].ns.fetch_add(static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - progTimeStart).count()));
     if (!skinOk)
         why = RMorph;
+    static thread_local std::vector<uint8_t> objPacket;
+    const bool asObject = outcome == Drawn && m != 2 && objectsWanted() &&
+                          objectPacket(prog, vuData, top & 0x3FFu, itop & 0x3FFu, prog.skin ? skinned : vuData,
+                                       prog.skin ? 0u : (top & 0x3FFu), prog.uvTransform ? uvs : nullptr, fx, objPacket);
     const auto skinStoresMatch = [&]()
     {
         for (uint32_t q = 0; prog.skin && q < 4u * (itop & 0x3FFu); ++q)
@@ -1349,6 +1494,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             g_stats.clipVerts.fetch_add(itop & 0x3FFu);
         g_stats.reasons[why].fetch_add(1);
         g_stats.fallback.fetch_add(1);
+        g_progStats[progIdx].fallback.fetch_add(1);
         report();
         return false;
     }
@@ -1378,6 +1524,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                              m_state.vi[13], m_state.vi[14], m_state.vi[15], out, other, m_state.pc);
             g_stats.clipped.fetch_add(1);
             g_stats.verified.fetch_add(1);
+            g_progStats[progIdx].clipped.fetch_add(1);
+            g_progStats[progIdx].verts.fetch_add(itop & 0x3FFu);
             if (continuation)
                 g_stats.continued.fetch_add(1);
             report();
@@ -1439,6 +1587,9 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             }
         }
         (outcome == Culled ? g_stats.culled : g_stats.drawn).fetch_add(1);
+        (outcome == Culled ? g_progStats[progIdx].culled : g_progStats[progIdx].drawn).fetch_add(1);
+        if (outcome == Drawn)
+            g_progStats[progIdx].verts.fetch_add(itop & 0x3FFu);
         if (continuation)
             g_stats.continued.fetch_add(1);
         report();
@@ -1457,6 +1608,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         {
             g_stats.reasons[RKick].fetch_add(1);
             g_stats.fallback.fetch_add(1);
+            g_progStats[progIdx].fallback.fetch_add(1);
             return false;
         }
     }
@@ -1481,19 +1633,31 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     }
     if (outcome == Drawn)
     {
-        std::memcpy(vuData + out * 16u, packet, packetBytes);
-        startXgkick(out);
-        flushPipelines(); // as at the end of a VU1 program: PATH1 sends the whole packet before the VU1 is idle
+        if (asObject)
+            memory->submitGifPacket(GifPathId::Path1, objPacket.data(), static_cast<uint32_t>(objPacket.size()));
+        else
+        {
+            std::memcpy(vuData + out * 16u, packet, packetBytes);
+            startXgkick(out);
+            flushPipelines(); // as at the end of a VU1 program: PATH1 sends the whole packet before the VU1 is idle
+        }
         g_stats.drawn.fetch_add(1);
+        g_progStats[progIdx].drawn.fetch_add(1);
+        g_progStats[progIdx].verts.fetch_add(itop & 0x3FFu);
     }
     else if (outcome == Clipped)
     {
         // straight to PATH1 (the clipped packet may not fit the VU1 buffer), as the end of an XGKICK would
         memory->submitGifPacket(GifPathId::Path1, clipPacket.data(), static_cast<uint32_t>(clipPacket.size()));
         g_stats.clipped.fetch_add(1);
+        g_progStats[progIdx].clipped.fetch_add(1);
+        g_progStats[progIdx].verts.fetch_add(itop & 0x3FFu);
     }
     else
+    {
         g_stats.culled.fetch_add(1);
+        g_progStats[progIdx].culled.fetch_add(1);
+    }
     applySetupState(*this, vuData, fx, outcome != Culled, out, other);
     if (continuation)
         g_stats.continued.fetch_add(1);
@@ -1517,6 +1681,7 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
                                   uint32_t itop, uint32_t maxCycles, int m)
 {
     const Program &prog = *static_cast<const Program *>(program);
+    const int progIdx = static_cast<int>(&prog - kPrograms);
     static const bool s_gem = !(std::getenv("PS2X_RWNATIVE_GEM") && std::atoi(std::getenv("PS2X_RWNATIVE_GEM")) == 0);
     if (!s_gem)
         return false;
@@ -1548,12 +1713,16 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
         regs.vf31 = _mm_loadu_ps(m_state.vf[31]);
         regs.vf2 = _mm_loadu_ps(m_state.vf[2]);
     }
+    const auto progTimeStart = std::chrono::steady_clock::now();
     const Outcome outcome = generic(prog, vuData, t, n, packet, fx, why, continuation ? &regs : nullptr, nullptr, nullptr,
                                     vuData, t, col);
+    g_progStats[progIdx].ns.fetch_add(static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - progTimeStart).count()));
     if (outcome == Fallback)
     {
         _mm_setcsr(previousCsr);
         g_stats.gemFallback.fetch_add(1);
+        g_progStats[progIdx].fallback.fetch_add(1);
         return false;
     }
     const bool is646 = fx.variant == 646u;
@@ -1647,6 +1816,7 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
     if (!fits || (partCount && (fixed959 == 0u || fixed956 == 0u)))
     {
         g_stats.gemFallback.fetch_add(1);
+        g_progStats[progIdx].fallback.fetch_add(1);
         return false;
     }
 
@@ -1758,6 +1928,9 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
     m_state.haltAfterDelaySlot = false;
     m_state.branchPending = false;
     (outcome == Culled ? g_stats.gemCulled : g_stats.gemDrawn).fetch_add(1);
+    (outcome == Culled ? g_progStats[progIdx].culled : g_progStats[progIdx].drawn).fetch_add(1);
+    if (outcome == Drawn)
+        g_progStats[progIdx].verts.fetch_add(n);
     report();
     return true;
 }

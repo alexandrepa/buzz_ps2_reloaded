@@ -2,6 +2,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/gs/gs_rw_object.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -949,6 +950,88 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     return true;
 }
 
+namespace
+{
+    // buzz-native: the vertices of a RenderWare object batch (gs_rw_object.h) as the GIF packet of its VU1 program would
+    // give them (lighting, projection, fog, then the packet's fixed point: 1/16 pixel XY, integer Z), computed with
+    // plain floats; the triangles of its primitive (list, strip, fan) appended to tris
+    void rwObjectTriangles(const uint8_t *packet, const rwobj::RwObjectHeader &h, std::vector<GSVertex> &verts,
+                           std::vector<GSVertex> &tris)
+    {
+        const uint8_t *at = packet + 16u + sizeof(rwobj::RwObjectHeader);
+        static thread_local std::vector<rwobj::RwObjectLight> lights;
+        lights.resize(h.nLights);
+        if (h.nLights)
+            std::memcpy(lights.data(), at, h.nLights * sizeof(rwobj::RwObjectLight));
+        at += h.nLights * sizeof(rwobj::RwObjectLight);
+        verts.resize(h.nVerts);
+        const bool lit = (h.flags & rwobj::FLit) != 0u, fog = (h.flags & rwobj::FFog) != 0u;
+        const auto toInt = [](float v, float scale)
+        {
+            const double s = static_cast<double>(v) * scale;
+            return s >= 2147483647.0 ? INT32_MAX : s <= -2147483648.0 ? INT32_MIN : static_cast<int32_t>(s);
+        };
+        for (uint32_t k = 0; k < h.nVerts; ++k)
+        {
+            rwobj::RwObjectVertex in;
+            std::memcpy(&in, at + k * sizeof(in), sizeof(in));
+            float c[4] = {in.col[0], in.col[1], in.col[2], in.col[3]};
+            if (lit)
+            {
+                for (const rwobj::RwObjectLight &l : lights)
+                {
+                    if (l.type == rwobj::LAmbient)
+                    {
+                        for (int i = 0; i < 3; ++i)
+                            c[i] += l.colour[i];
+                    }
+                    else if (l.type == rwobj::LDirectional)
+                    {
+                        const float d = std::max(in.nrm[0] * l.vec[0] + in.nrm[1] * l.vec[1] + in.nrm[2] * l.vec[2], 0.0f);
+                        for (int i = 0; i < 3; ++i)
+                            c[i] += l.colour[i] * d;
+                    }
+                    else if (l.type == rwobj::LPoint)
+                    {
+                        const float L[3] = {l.vec[0] - in.pos[0], l.vec[1] - in.pos[1], l.vec[2] - in.pos[2]};
+                        const float d2 = L[0] * L[0] + L[1] * L[1] + L[2] * L[2];
+                        const float d = std::max(L[0] * in.nrm[0] + L[1] * in.nrm[1] + L[2] * in.nrm[2], 0.0f);
+                        const float att = (d2 > 0.0f ? 1.0f / std::sqrt(d2) : 3.4e38f) + l.vec[3];
+                        for (int i = 0; i < 3; ++i)
+                            c[i] = std::max(c[i] + l.colour[i] * d * att, c[i]);
+                    }
+                }
+                for (int i = 0; i < 4; ++i)
+                    c[i] = std::min(c[i], 255.0f) * h.scale[i];
+            }
+            float v[4];
+            for (int i = 0; i < 4; ++i)
+                v[i] = h.m[3][i] + h.m[0][i] * in.pos[0] + h.m[1][i] * in.pos[1] + h.m[2][i] * in.pos[2];
+            const float q = v[3] != 0.0f ? 1.0f / v[3] : 3.4e38f;
+            GSVertex &o = verts[k];
+            o.x = static_cast<float>(static_cast<uint16_t>(toInt(v[0] * q + h.off[0], 16.0f))) / 16.0f;
+            o.y = static_cast<float>(static_cast<uint16_t>(toInt(v[1] * q + h.off[1], 16.0f))) / 16.0f;
+            o.z = static_cast<double>((static_cast<uint32_t>(toInt(h.m[3][2] * q + h.off[2], 16.0f)) >> 4) & 0xFFFFFFu);
+            const float f = fog ? std::min(std::max((v[3] - h.fog[1]) * h.fog[0], 0.0f), 255.0f) : 0.0f;
+            o.fog = static_cast<uint8_t>(static_cast<uint32_t>(toInt(f, 16.0f)) >> 4);
+            o.r = static_cast<uint8_t>(toInt(c[0], 1.0f));
+            o.g = static_cast<uint8_t>(toInt(c[1], 1.0f));
+            o.b = static_cast<uint8_t>(toInt(c[2], 1.0f));
+            o.a = static_cast<uint8_t>(toInt(c[3], 1.0f));
+            o.s = in.uv[0] * q;
+            o.t = in.uv[1] * q;
+            o.q = q != 0.0f ? q : 1.0f;
+        }
+        const uint32_t type = static_cast<uint32_t>(h.tagLo >> 47) & 7u;
+        for (uint32_t k = 2; k < h.nVerts; k += type == GS_PRIM_TRIANGLE ? 3u : 1u)
+        {
+            tris.push_back(verts[type == GS_PRIM_TRIFAN ? 0u : k - 2u]);
+            tris.push_back(verts[k - 1u]);
+            tris.push_back(verts[k]);
+        }
+    }
+}
+
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
@@ -971,6 +1054,42 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                 std::fclose(f);
                 ++captured;
             }
+    }
+
+    if (const rwobj::RwObjectHeader *object = rwobj::match(data, sizeBytes))
+    {
+        rwobj::RwObjectHeader h;
+        std::memcpy(&h, object, sizeof(h));
+        m_curQ = 1.0f;
+        writeRegisterUnlocked(GS_REG_PRIM, (h.tagLo >> 47) & 0x7FF);
+        const uint32_t type = static_cast<uint32_t>(m_prim.type);
+        if (type != GS_PRIM_TRIANGLE && type != GS_PRIM_TRISTRIP && type != GS_PRIM_TRIFAN)
+            return; // rw_native only sends triangles
+        static thread_local std::vector<GSVertex> verts, list;
+        list.clear();
+        rwObjectTriangles(data, h, verts, list);
+        if (!verts.empty())
+        {
+            // the GS registers the packet would leave (its last vertex)
+            const GSVertex &last = verts.back();
+            m_curR = last.r, m_curG = last.g, m_curB = last.b, m_curA = last.a;
+            m_curS = last.s, m_curT = last.t, m_curQ = last.q;
+            m_vtxCount = 0;
+        }
+        if (!list.empty())
+        {
+            GSPrimitiveBatch batch = buildDrawBatch(3);
+            updatePreferredDisplaySourceForDraw(batch);
+            if (auto *gpu = dynamic_cast<GSGpuBackend *>(m_backend.get()))
+                gpu->SubmitTriangles(batch.state, list.data(), static_cast<uint32_t>(list.size()));
+            else
+                for (size_t i = 0; i < list.size(); i += 3)
+                {
+                    std::copy(list.begin() + i, list.begin() + i + 3, batch.vertices.begin());
+                    m_backend->Submit(batch);
+                }
+        }
+        return;
     }
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
