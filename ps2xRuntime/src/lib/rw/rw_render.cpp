@@ -1,0 +1,448 @@
+// buzz-native: native RenderWare rendering, see rw_render.h.
+//
+// The vertex stage of gs_rw_object.h (rwobj::vertices) as a GLSL vertex shader: same lights, projection, fog and
+// fixed point (1/16 pixel XY, integer Z, byte colours), in the units gs_gpu_backend's fragment shader expects. Meshes
+// are uploaded once per source and drawn with uniforms only. Offline (tools/rwcap/rwrender), transform() runs it by
+// transform feedback and reads the vertices back, so that the GPU backend draws them in the replayed GS target, in
+// stream order; in game, V5 links the same shader with the backend's fragment shader.
+#include "rw_render.h"
+
+#if defined(__ANDROID__)
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#else
+#include <GL/glcorearb.h>
+extern "C" void *glfwGetProcAddress(const char *name);
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
+
+namespace buzz::rwrender
+{
+    namespace
+    {
+        constexpr uint32_t kMaxLights = 24u; // rw_native sends at most 24
+        constexpr GLenum kTimeElapsed = 0x88BF; // GL_TIME_ELAPSED (GL 3.3), GL_TIME_ELAPSED_EXT (GLES)
+        constexpr GLenum kQueryResult = 0x8866;
+        constexpr uint32_t kOutFloats = 11u;    // vScreen 3, vColor 4, vTex 3, vFog 1
+        constexpr uint64_t kMeshBudget = 64ull << 20;
+
+        void *glProc(const char *name)
+        {
+#if defined(__ANDROID__)
+            return reinterpret_cast<void *>(eglGetProcAddress(name));
+#else
+            return glfwGetProcAddress(name);
+#endif
+        }
+
+        // OpenGL entry points (named without the gl prefix): the subset common to OpenGL 3.3 core and OpenGL ES 3.0
+#define RW_GL_FUNCS(X)                                                                                            \
+    X(GLenum, GetError, (void))                                                                                   \
+    X(GLuint, CreateShader, (GLenum))                                                                             \
+    X(void, ShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *))                                \
+    X(void, CompileShader, (GLuint))                                                                              \
+    X(void, GetShaderiv, (GLuint, GLenum, GLint *))                                                               \
+    X(void, GetShaderInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *))                                             \
+    X(void, DeleteShader, (GLuint))                                                                               \
+    X(GLuint, CreateProgram, (void))                                                                              \
+    X(void, AttachShader, (GLuint, GLuint))                                                                       \
+    X(void, TransformFeedbackVaryings, (GLuint, GLsizei, const GLchar *const *, GLenum))                          \
+    X(void, LinkProgram, (GLuint))                                                                                \
+    X(void, GetProgramiv, (GLuint, GLenum, GLint *))                                                              \
+    X(void, GetProgramInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *))                                            \
+    X(void, DeleteProgram, (GLuint))                                                                              \
+    X(void, UseProgram, (GLuint))                                                                                 \
+    X(GLint, GetUniformLocation, (GLuint, const GLchar *))                                                        \
+    X(void, Uniform1i, (GLint, GLint))                                                                            \
+    X(void, Uniform2f, (GLint, GLfloat, GLfloat))                                                                 \
+    X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *))                                                        \
+    X(void, Uniform1iv, (GLint, GLsizei, const GLint *))                                                          \
+    X(void, GenBuffers, (GLsizei, GLuint *))                                                                      \
+    X(void, DeleteBuffers, (GLsizei, const GLuint *))                                                             \
+    X(void, BindBuffer, (GLenum, GLuint))                                                                         \
+    X(void, BufferData, (GLenum, GLsizeiptr, const void *, GLenum))                                               \
+    X(void, BindBufferBase, (GLenum, GLuint, GLuint))                                                             \
+    X(void *, MapBufferRange, (GLenum, GLintptr, GLsizeiptr, GLbitfield))                                         \
+    X(GLboolean, UnmapBuffer, (GLenum))                                                                           \
+    X(void, GenVertexArrays, (GLsizei, GLuint *))                                                                 \
+    X(void, DeleteVertexArrays, (GLsizei, const GLuint *))                                                        \
+    X(void, BindVertexArray, (GLuint))                                                                            \
+    X(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *))                       \
+    X(void, EnableVertexAttribArray, (GLuint))                                                                    \
+    X(void, Enable, (GLenum))                                                                                     \
+    X(void, Disable, (GLenum))                                                                                    \
+    X(void, BeginTransformFeedback, (GLenum))                                                                     \
+    X(void, EndTransformFeedback, (void))                                                                         \
+    X(void, DrawArrays, (GLenum, GLint, GLsizei))                                                                 \
+    X(void, GenQueries, (GLsizei, GLuint *))                                                                      \
+    X(void, DeleteQueries, (GLsizei, const GLuint *))                                                             \
+    X(void, BeginQuery, (GLenum, GLuint))                                                                         \
+    X(void, EndQuery, (GLenum))
+        struct GlApi
+        {
+#define RW_GL_DECLARE(ret, name, args) ret(*name) args = nullptr;
+            RW_GL_FUNCS(RW_GL_DECLARE)
+#undef RW_GL_DECLARE
+            void (*GetQueryObjectui64v)(GLuint, GLenum, uint64_t *) = nullptr; // GL 3.3, or EXT_disjoint_timer_query
+            bool load()
+            {
+                bool ok = true;
+#define RW_GL_LOAD(ret, name, args)                                                                               \
+    name = reinterpret_cast<ret(*) args>(glProc("gl" #name));                                                     \
+    if (!name)                                                                                                    \
+    {                                                                                                             \
+        std::fprintf(stderr, "[rwrender] missing gl" #name "\n");                                                 \
+        ok = false;                                                                                               \
+    }
+                RW_GL_FUNCS(RW_GL_LOAD)
+#undef RW_GL_LOAD
+                GetQueryObjectui64v = reinterpret_cast<decltype(GetQueryObjectui64v)>(glProc("glGetQueryObjectui64v"));
+                if (!GetQueryObjectui64v)
+                    GetQueryObjectui64v = reinterpret_cast<decltype(GetQueryObjectui64v)>(glProc("glGetQueryObjectui64vEXT"));
+                return ok;
+            }
+        };
+
+        const char *kVertexBody = R"(#define RW_MAX_LIGHTS 24
+layout(location = 0) in vec3 aPos;  // object space
+layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aCol;  // lit: base colour before the lights; unlit: final colour
+layout(location = 3) in vec3 aNrm;  // object space (lit only)
+uniform vec4 uMat[4];               // vf28..vf31: object -> clip rows (z lane of row 3: the z scale)
+uniform vec4 uOff;                  // vf2: screen offset
+uniform vec4 uScale;                // q3fb: colour scale after the lights
+uniform vec2 uFog;                  // multiplier, start
+uniform int uLit, uFogOn, uLights;
+uniform int uLightType[RW_MAX_LIGHTS];   // 2 ambient, 1 directional, 128 point
+uniform vec4 uLightColour[RW_MAX_LIGHTS];
+uniform vec4 uLightVec[RW_MAX_LIGHTS];   // directional: direction (negated); point: position, w = -1 / radius
+uniform vec4 uTarget;               // GS pixels -> clip space: origin (x, y), 2 / viewport (z, w)
+uniform float uZScale;              // 1 / zmax of the Z format
+NOPERSPECTIVE out vec3 vTex;
+NOPERSPECTIVE out vec4 vColor;
+NOPERSPECTIVE out float vFog;
+flat out vec4 vFlat;
+#if RW_FEEDBACK
+out vec3 vScreen;
+#endif
+// the GIF packet's conversions: truncation, then wrap to the field's width
+float fixedWrap(float v, float scale, float range) { return mod(trunc(v * scale), range); }
+void main()
+{
+    vec4 c = aCol;
+    if (uLit != 0)
+    {
+        for (int i = 0; i < uLights; ++i)
+        {
+            vec3 colour = uLightColour[i].rgb;
+            vec4 p = uLightVec[i];
+            if (uLightType[i] == 2)
+                c.rgb += colour;
+            else if (uLightType[i] == 1)
+                c.rgb += colour * max(dot(aNrm, p.xyz), 0.0);
+            else if (uLightType[i] == 128)
+            {
+                vec3 L = p.xyz - aPos;
+                float d2 = dot(L, L);
+                float att = (d2 > 0.0 ? 1.0 / sqrt(d2) : 3.4e38) + p.w;
+                c.rgb = max(c.rgb + colour * max(dot(L, aNrm), 0.0) * att, c.rgb);
+            }
+        }
+        c = min(c, 255.0) * uScale;
+    }
+    vec4 v = uMat[3] + uMat[0] * aPos.x + uMat[1] * aPos.y + uMat[2] * aPos.z;
+    float q = v.w != 0.0 ? 1.0 / v.w : 3.4e38;
+    vec2 xy = vec2(fixedWrap(v.x * q + uOff.x, 16.0, 65536.0), fixedWrap(v.y * q + uOff.y, 16.0, 65536.0)) / 16.0;
+    float z = mod(floor(trunc((uMat[3].z * q + uOff.z) * 16.0) / 16.0), 16777216.0);
+    float f = uFogOn != 0 ? floor(clamp((v.w - uFog.y) * uFog.x, 0.0, 255.0)) : 0.0;
+    vec4 col = vec4(fixedWrap(c.r, 1.0, 256.0), fixedWrap(c.g, 1.0, 256.0), fixedWrap(c.b, 1.0, 256.0), fixedWrap(c.a, 1.0, 256.0));
+    vTex = vec3(aUv * q, q != 0.0 ? q : 1.0);
+    vColor = col;
+    vFlat = col;
+    vFog = f;
+#if RW_FEEDBACK
+    vScreen = vec3(xy, z);
+    gl_PointSize = 1.0;
+#endif
+    gl_Position = vec4((xy - uTarget.xy) * uTarget.zw - 1.0, z * uZScale * 2.0 - 1.0, 1.0);
+}
+)";
+        // transform feedback only: nothing is rasterised
+        const char *kFragmentBody = R"(out vec4 oColor;
+void main() { oColor = vec4(0.0); }
+)";
+
+        std::string prefix(bool es, bool feedback)
+        {
+            std::string header = es ? "#version 300 es\nprecision highp float;\nprecision highp int;\n" : "#version 330 core\n";
+            header += es ? "#define NOPERSPECTIVE\n" : "#define NOPERSPECTIVE noperspective\n";
+            header += feedback ? "#define RW_FEEDBACK 1\n" : "#define RW_FEEDBACK 0\n";
+            return header;
+        }
+
+        uint64_t hashBytes(const uint8_t *p, size_t n)
+        {
+            uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+            size_t i = 0;
+            for (; i + 8 <= n; i += 8)
+            {
+                uint64_t w;
+                std::memcpy(&w, p + i, 8);
+                h = (h ^ w) * 0xFF51AFD7ED558CCDull;
+                h ^= h >> 32;
+            }
+            for (; i < n; ++i)
+                h = (h ^ p[i]) * 0x100000001B3ull;
+            return h;
+        }
+    }
+
+    std::string vertexShader(bool es, bool feedback) { return prefix(es, feedback) + kVertexBody; }
+
+    struct ObjectRenderer::Impl
+    {
+        struct Mesh
+        {
+            GLuint vbo = 0, vao = 0;
+            uint32_t nVerts = 0;
+        };
+        GlApi gl;
+        bool ready = false, timer = false;
+        GLuint program = 0, feedback = 0, query = 0;
+        size_t feedbackBytes = 0;
+        struct
+        {
+            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec;
+        } loc{};
+        std::unordered_map<uint64_t, Mesh> meshes;
+        uint64_t meshBytes = 0;
+        std::vector<float> staging;
+        Stats stats;
+
+        GLuint compile(GLenum type, const std::string &text)
+        {
+            const GLuint s = gl.CreateShader(type);
+            const char *src = text.c_str();
+            gl.ShaderSource(s, 1, &src, nullptr);
+            gl.CompileShader(s);
+            GLint ok = 0;
+            gl.GetShaderiv(s, GL_COMPILE_STATUS, &ok);
+            if (!ok)
+            {
+                char log[2048] = {};
+                gl.GetShaderInfoLog(s, sizeof(log), nullptr, log);
+                std::fprintf(stderr, "[rwrender] shader: %s\n", log);
+            }
+            return s;
+        }
+
+        bool init(bool es)
+        {
+            if (!gl.load())
+                return false;
+            const GLuint vs = compile(GL_VERTEX_SHADER, vertexShader(es, true));
+            const GLuint fs = compile(GL_FRAGMENT_SHADER, prefix(es, true) + kFragmentBody);
+            program = gl.CreateProgram();
+            gl.AttachShader(program, vs);
+            gl.AttachShader(program, fs);
+            const char *varyings[] = {"vScreen", "vColor", "vTex", "vFog"};
+            gl.TransformFeedbackVaryings(program, 4, varyings, GL_INTERLEAVED_ATTRIBS);
+            gl.LinkProgram(program);
+            gl.DeleteShader(vs);
+            gl.DeleteShader(fs);
+            GLint ok = 0;
+            gl.GetProgramiv(program, GL_LINK_STATUS, &ok);
+            if (!ok)
+            {
+                char log[2048] = {};
+                gl.GetProgramInfoLog(program, sizeof(log), nullptr, log);
+                std::fprintf(stderr, "[rwrender] link: %s\n", log);
+                return false;
+            }
+            loc.mat = gl.GetUniformLocation(program, "uMat");
+            loc.off = gl.GetUniformLocation(program, "uOff");
+            loc.scale = gl.GetUniformLocation(program, "uScale");
+            loc.fog = gl.GetUniformLocation(program, "uFog");
+            loc.lit = gl.GetUniformLocation(program, "uLit");
+            loc.fogOn = gl.GetUniformLocation(program, "uFogOn");
+            loc.lights = gl.GetUniformLocation(program, "uLights");
+            loc.type = gl.GetUniformLocation(program, "uLightType");
+            loc.colour = gl.GetUniformLocation(program, "uLightColour");
+            loc.vec = gl.GetUniformLocation(program, "uLightVec");
+            gl.GenBuffers(1, &feedback);
+            if (gl.GetQueryObjectui64v)
+            {
+                gl.GenQueries(1, &query);
+                gl.GetError();
+                gl.BeginQuery(kTimeElapsed, query);
+                gl.EndQuery(kTimeElapsed);
+                timer = gl.GetError() == GL_NO_ERROR;
+            }
+            ready = gl.GetError() == GL_NO_ERROR;
+            return ready;
+        }
+
+        void evict()
+        {
+            for (auto &[key, mesh] : meshes)
+            {
+                gl.DeleteBuffers(1, &mesh.vbo);
+                gl.DeleteVertexArrays(1, &mesh.vao);
+            }
+            meshes.clear();
+            meshBytes = 0;
+        }
+
+        const Mesh &mesh(const uint8_t *verts, uint32_t nVerts, uint64_t source)
+        {
+            const uint64_t key = (source ? source : hashBytes(verts, nVerts * sizeof(rwobj::RwObjectVertex))) ^
+                                 (static_cast<uint64_t>(nVerts) << 48);
+            if (auto it = meshes.find(key); it != meshes.end())
+            {
+                ++stats.meshHits;
+                return it->second;
+            }
+            ++stats.meshMisses;
+            if (meshBytes > kMeshBudget)
+                evict();
+            // per vertex: position 3, UV 2, colour 4, normal 3
+            staging.resize(nVerts * 12u);
+            for (uint32_t k = 0; k < nVerts; ++k)
+            {
+                rwobj::RwObjectVertex in;
+                std::memcpy(&in, verts + k * sizeof(in), sizeof(in));
+                float *o = staging.data() + k * 12u;
+                std::memcpy(o, in.pos, 12), std::memcpy(o + 3, in.uv, 8), std::memcpy(o + 5, in.col, 16), std::memcpy(o + 9, in.nrm, 12);
+            }
+            Mesh m;
+            m.nVerts = nVerts;
+            gl.GenVertexArrays(1, &m.vao);
+            gl.BindVertexArray(m.vao);
+            gl.GenBuffers(1, &m.vbo);
+            gl.BindBuffer(GL_ARRAY_BUFFER, m.vbo);
+            const GLsizeiptr bytes = static_cast<GLsizeiptr>(staging.size() * sizeof(float));
+            gl.BufferData(GL_ARRAY_BUFFER, bytes, staging.data(), GL_STATIC_DRAW);
+            const GLsizei stride = 12 * sizeof(float);
+            const int sizes[4] = {3, 2, 4, 3}, offsets[4] = {0, 3, 5, 9};
+            for (GLuint a = 0; a < 4; ++a)
+            {
+                gl.VertexAttribPointer(a, sizes[a], GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(static_cast<uintptr_t>(offsets[a] * sizeof(float))));
+                gl.EnableVertexAttribArray(a);
+            }
+            gl.BindVertexArray(0);
+            stats.uploadBytes += static_cast<uint64_t>(bytes);
+            meshBytes += static_cast<uint64_t>(bytes);
+            stats.meshes = meshes.size() + 1u;
+            return meshes.emplace(key, m).first->second;
+        }
+
+        void uniforms(const uint8_t *packet, const rwobj::RwObjectHeader &h)
+        {
+            gl.Uniform4fv(loc.mat, 4, &h.m[0][0]);
+            gl.Uniform4fv(loc.off, 1, h.off);
+            gl.Uniform4fv(loc.scale, 1, h.scale);
+            gl.Uniform2f(loc.fog, h.fog[0], h.fog[1]);
+            gl.Uniform1i(loc.lit, (h.flags & rwobj::FLit) != 0u);
+            gl.Uniform1i(loc.fogOn, (h.flags & rwobj::FFog) != 0u);
+            gl.Uniform1i(loc.lights, static_cast<GLint>(h.nLights));
+            if (!h.nLights)
+                return;
+            GLint types[kMaxLights];
+            float colour[kMaxLights][4], vec[kMaxLights][4];
+            const uint8_t *at = packet + 16u + sizeof(rwobj::RwObjectHeader);
+            for (uint32_t i = 0; i < h.nLights; ++i)
+            {
+                rwobj::RwObjectLight l;
+                std::memcpy(&l, at + i * sizeof(l), sizeof(l));
+                types[i] = static_cast<GLint>(l.type);
+                std::memcpy(colour[i], l.colour, 16), std::memcpy(vec[i], l.vec, 16);
+            }
+            gl.Uniform1iv(loc.type, static_cast<GLsizei>(h.nLights), types);
+            gl.Uniform4fv(loc.colour, static_cast<GLsizei>(h.nLights), &colour[0][0]);
+            gl.Uniform4fv(loc.vec, static_cast<GLsizei>(h.nLights), &vec[0][0]);
+        }
+
+        bool transform(const uint8_t *packet, const rwobj::RwObjectHeader &h, std::vector<GSVertex> &out, uint64_t source)
+        {
+            if (!ready || h.nLights > kMaxLights || !h.nVerts)
+                return false;
+            const uint8_t *verts = packet + 16u + sizeof(rwobj::RwObjectHeader) + h.nLights * sizeof(rwobj::RwObjectLight);
+            const Mesh &m = mesh(verts, h.nVerts, source);
+            gl.UseProgram(program);
+            uniforms(packet, h);
+            const size_t bytes = static_cast<size_t>(h.nVerts) * kOutFloats * sizeof(float);
+            gl.BindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, feedback);
+            if (bytes > feedbackBytes)
+            {
+                feedbackBytes = std::max<size_t>(bytes, 64u << 10);
+                gl.BufferData(GL_TRANSFORM_FEEDBACK_BUFFER, static_cast<GLsizeiptr>(feedbackBytes), nullptr, GL_STREAM_READ);
+            }
+            gl.BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, feedback);
+            gl.BindVertexArray(m.vao);
+            gl.Enable(GL_RASTERIZER_DISCARD);
+            if (timer)
+                gl.BeginQuery(kTimeElapsed, query);
+            gl.BeginTransformFeedback(GL_POINTS);
+            gl.DrawArrays(GL_POINTS, 0, static_cast<GLsizei>(h.nVerts));
+            gl.EndTransformFeedback();
+            if (timer)
+                gl.EndQuery(kTimeElapsed);
+            gl.Disable(GL_RASTERIZER_DISCARD);
+            gl.BindVertexArray(0);
+            const auto *f = static_cast<const float *>(gl.MapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes), GL_MAP_READ_BIT));
+            if (!f)
+                return false;
+            out.resize(h.nVerts);
+            for (uint32_t k = 0; k < h.nVerts; ++k, f += kOutFloats)
+            {
+                GSVertex &o = out[k];
+                o = GSVertex{};
+                o.x = f[0], o.y = f[1], o.z = static_cast<double>(f[2]);
+                o.r = static_cast<uint8_t>(f[3]), o.g = static_cast<uint8_t>(f[4]), o.b = static_cast<uint8_t>(f[5]), o.a = static_cast<uint8_t>(f[6]);
+                o.s = f[7], o.t = f[8], o.q = f[9];
+                o.fog = static_cast<uint8_t>(f[10]);
+            }
+            gl.UnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
+            gl.BindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
+            if (timer)
+            {
+                uint64_t ns = 0;
+                gl.GetQueryObjectui64v(query, kQueryResult, &ns);
+                stats.gpuNs += ns;
+                ++stats.timedDraws;
+            }
+            ++stats.draws;
+            stats.vertices += h.nVerts;
+            return true;
+        }
+    };
+
+    ObjectRenderer::ObjectRenderer() : m(std::make_unique<Impl>()) {}
+    ObjectRenderer::~ObjectRenderer()
+    {
+        if (m->ready)
+        {
+            m->evict();
+            m->gl.DeleteBuffers(1, &m->feedback);
+            m->gl.DeleteProgram(m->program);
+            if (m->query)
+                m->gl.DeleteQueries(1, &m->query);
+        }
+    }
+    bool ObjectRenderer::init(bool es) { return m->init(es); }
+    bool ObjectRenderer::transform(const uint8_t *packet, const rwobj::RwObjectHeader &h, std::vector<GSVertex> &verts, uint64_t source)
+    {
+        return m->transform(packet, h, verts, source);
+    }
+    const ObjectRenderer::Stats &ObjectRenderer::stats() const { return m->stats; }
+    void ObjectRenderer::resetStats()
+    {
+        const uint64_t meshes = m->stats.meshes;
+        m->stats = Stats{};
+        m->stats.meshes = meshes;
+    }
+}
