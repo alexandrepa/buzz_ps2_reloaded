@@ -17,6 +17,13 @@ namespace buzz::rwrender
     // captured with the other outputs by transform feedback.
     std::string vertexShader(bool es, bool feedback);
 
+    // object-space extent of a mesh and the range of its UVs (rows a draw can touch and sample, without its vertices)
+    struct MeshBounds
+    {
+        float lo[3] = {3.4e38f, 3.4e38f, 3.4e38f}, hi[3] = {-3.4e38f, -3.4e38f, -3.4e38f};
+        float uvLo[2] = {3.4e38f, 3.4e38f}, uvHi[2] = {-3.4e38f, -3.4e38f};
+    };
+
     // Meshes (static per-vertex data: position, UV, base colour, normal) live in VBOs keyed by their source; per
     // draw, only uniforms: matrix, screen offset, colour scale, fog, lights. Needs a current OpenGL 3.3 or
     // OpenGL ES 3.0 context on the calling thread, from init() on.
@@ -36,6 +43,16 @@ namespace buzz::rwrender
         // object's vertices).
         bool transform(const uint8_t *packet, const rwobj::RwObjectHeader &h, std::vector<GSVertex> &verts,
                        uint64_t source = 0);
+
+        // Drawing (gs_gpu_backend's worker, V5): the vertex stage linked with fragment (the backend's fragment shader,
+        // whole source); returns the program (0 on failure), whose fragment uniforms the backend sets itself
+        uint32_t initDraw(bool es, const std::string &fragment);
+        // the object's mesh, uploaded if new: its bounds (nullptr when it cannot be drawn), valid until bindDraw
+        const MeshBounds *prepare(const uint8_t *packet, const rwobj::RwObjectHeader &h, uint64_t source = 0);
+        // uses the draw program, sets the vertex stage's uniforms and binds the prepared mesh's vertex array; target:
+        // GS primitive coordinates of the target's origin (x, y) and 2 / its size (z, w); zScale: 1 / zmax. Returns
+        // the vertices to draw with the object's primitive (0: nothing prepared)
+        uint32_t bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale);
         const Stats &stats() const;
         void resetStats();
 

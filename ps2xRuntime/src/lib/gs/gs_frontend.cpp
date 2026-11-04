@@ -985,6 +985,23 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             return; // rw_native only sends triangles
         static thread_local std::vector<GSVertex> verts, list;
         list.clear();
+#ifndef PS2X_NO_GS_GPU
+        // PS2X_RWGPU=1: drawn by the GPU backend from a persistent mesh (rw/rw_render.cpp); only the last vertex
+        // (the registers the packet leaves) on the CPU
+        static const bool s_rwGpu = std::getenv("PS2X_RWGPU") && std::atoi(std::getenv("PS2X_RWGPU")) != 0;
+        if (s_rwGpu && !rwobj::g_vertexStage && h.nVerts >= 3u)
+            if (auto *gpu = dynamic_cast<GSGpuBackend *>(m_backend.get()))
+            {
+                rwobj::vertices(data, h, verts, h.nVerts - 1u);
+                const GSVertex &last = verts.back();
+                m_curR = last.r, m_curG = last.g, m_curB = last.b, m_curA = last.a;
+                m_curS = last.s, m_curT = last.t, m_curQ = last.q;
+                m_vtxCount = 0;
+                GSPrimitiveBatch batch = buildDrawBatch(3);
+                gpu->SubmitObject(batch.state, data, sizeBytes);
+                return;
+            }
+#endif
         if (!rwobj::g_vertexStage || !rwobj::g_vertexStage(data, h, verts))
             rwobj::vertices(data, h, verts);
         rwobj::triangles(h, verts, list);

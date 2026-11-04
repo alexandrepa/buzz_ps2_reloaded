@@ -25,6 +25,9 @@ public:
     void Submit(const GSPrimitiveBatch &batch) override;
     // buzz-native: count / 3 triangles (count vertices) sharing one state, as one command
     void SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count);
+    // buzz-native: a RenderWare object carrier packet (gs_rw_object.h) drawn in state: from its persistent mesh by the
+    // native vertex stage with PS2X_RWGPU=1 (rw/rw_render.cpp), else from its vertices computed on the worker
+    void SubmitObject(const GSDrawState &state, const uint8_t *packet, uint32_t bytes);
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;

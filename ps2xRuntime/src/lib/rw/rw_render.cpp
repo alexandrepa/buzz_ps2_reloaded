@@ -58,6 +58,7 @@ namespace buzz::rwrender
     X(void, UseProgram, (GLuint))                                                                                 \
     X(GLint, GetUniformLocation, (GLuint, const GLchar *))                                                        \
     X(void, Uniform1i, (GLint, GLint))                                                                            \
+    X(void, Uniform1f, (GLint, GLfloat))                                                                          \
     X(void, Uniform2f, (GLint, GLfloat, GLfloat))                                                                 \
     X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *))                                                        \
     X(void, Uniform1iv, (GLint, GLsizei, const GLint *))                                                          \
@@ -168,7 +169,7 @@ void main()
     vScreen = vec3(xy, z);
     gl_PointSize = 1.0;
 #endif
-    gl_Position = vec4((xy - uTarget.xy) * uTarget.zw - 1.0, z * uZScale * 2.0 - 1.0, 1.0);
+    gl_Position = vec4((xy - uTarget.xy) * uTarget.zw - 1.0, clamp(z * uZScale, 0.0, 1.0) * 2.0 - 1.0, 1.0);
 }
 )";
         // transform feedback only: nothing is rasterised
@@ -209,15 +210,19 @@ void main() { oColor = vec4(0.0); }
         {
             GLuint vbo = 0, vao = 0;
             uint32_t nVerts = 0;
+            MeshBounds bounds;
         };
         GlApi gl;
         bool ready = false, timer = false;
         GLuint program = 0, feedback = 0, query = 0;
         size_t feedbackBytes = 0;
-        struct
+        struct Locations
         {
-            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec;
-        } loc{};
+            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale;
+        };
+        Locations loc{}, drawLoc{}; // transform feedback program, draw program
+        GLuint drawProgram = 0;
+        bool loaded = false;
         std::unordered_map<uint64_t, Mesh> meshes;
         uint64_t meshBytes = 0;
         std::vector<float> staging;
@@ -240,9 +245,66 @@ void main() { oColor = vec4(0.0); }
             return s;
         }
 
+        Locations locations(GLuint p)
+        {
+            Locations l;
+            l.mat = gl.GetUniformLocation(p, "uMat");
+            l.off = gl.GetUniformLocation(p, "uOff");
+            l.scale = gl.GetUniformLocation(p, "uScale");
+            l.fog = gl.GetUniformLocation(p, "uFog");
+            l.lit = gl.GetUniformLocation(p, "uLit");
+            l.fogOn = gl.GetUniformLocation(p, "uFogOn");
+            l.lights = gl.GetUniformLocation(p, "uLights");
+            l.type = gl.GetUniformLocation(p, "uLightType");
+            l.colour = gl.GetUniformLocation(p, "uLightColour");
+            l.vec = gl.GetUniformLocation(p, "uLightVec");
+            l.target = gl.GetUniformLocation(p, "uTarget");
+            l.zScale = gl.GetUniformLocation(p, "uZScale");
+            return l;
+        }
+
+        bool load()
+        {
+            if (!loaded && !gl.load())
+                return false;
+            loaded = true;
+            return true;
+        }
+
+        GLuint link(GLuint vs, GLuint fs)
+        {
+            const GLuint p = gl.CreateProgram();
+            gl.AttachShader(p, vs);
+            gl.AttachShader(p, fs);
+            gl.LinkProgram(p);
+            gl.DeleteShader(vs);
+            gl.DeleteShader(fs);
+            GLint ok = 0;
+            gl.GetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (!ok)
+            {
+                char log[2048] = {};
+                gl.GetProgramInfoLog(p, sizeof(log), nullptr, log);
+                std::fprintf(stderr, "[rwrender] link: %s\n", log);
+                gl.DeleteProgram(p);
+                return 0;
+            }
+            return p;
+        }
+
+        uint32_t initDraw(bool es, const std::string &fragment)
+        {
+            if (!load())
+                return 0;
+            drawProgram = link(compile(GL_VERTEX_SHADER, vertexShader(es, false)), compile(GL_FRAGMENT_SHADER, fragment));
+            if (drawProgram)
+                drawLoc = locations(drawProgram);
+            return drawProgram;
+        }
+
         bool init(bool es)
         {
-            if (!gl.load())
+            if (!load())
                 return false;
             const GLuint vs = compile(GL_VERTEX_SHADER, vertexShader(es, true));
             const GLuint fs = compile(GL_FRAGMENT_SHADER, prefix(es, true) + kFragmentBody);
@@ -263,16 +325,7 @@ void main() { oColor = vec4(0.0); }
                 std::fprintf(stderr, "[rwrender] link: %s\n", log);
                 return false;
             }
-            loc.mat = gl.GetUniformLocation(program, "uMat");
-            loc.off = gl.GetUniformLocation(program, "uOff");
-            loc.scale = gl.GetUniformLocation(program, "uScale");
-            loc.fog = gl.GetUniformLocation(program, "uFog");
-            loc.lit = gl.GetUniformLocation(program, "uLit");
-            loc.fogOn = gl.GetUniformLocation(program, "uFogOn");
-            loc.lights = gl.GetUniformLocation(program, "uLights");
-            loc.type = gl.GetUniformLocation(program, "uLightType");
-            loc.colour = gl.GetUniformLocation(program, "uLightColour");
-            loc.vec = gl.GetUniformLocation(program, "uLightVec");
+            loc = locations(program);
             gl.GenBuffers(1, &feedback);
             if (gl.GetQueryObjectui64v)
             {
@@ -319,6 +372,15 @@ void main() { oColor = vec4(0.0); }
                 std::memcpy(o, in.pos, 12), std::memcpy(o + 3, in.uv, 8), std::memcpy(o + 5, in.col, 16), std::memcpy(o + 9, in.nrm, 12);
             }
             Mesh m;
+            m.bounds = MeshBounds{};
+            for (uint32_t k = 0; k < nVerts; ++k)
+            {
+                const float *o = staging.data() + k * 12u;
+                for (int i = 0; i < 3; ++i)
+                    m.bounds.lo[i] = std::min(m.bounds.lo[i], o[i]), m.bounds.hi[i] = std::max(m.bounds.hi[i], o[i]);
+                for (int i = 0; i < 2; ++i)
+                    m.bounds.uvLo[i] = std::min(m.bounds.uvLo[i], o[3 + i]), m.bounds.uvHi[i] = std::max(m.bounds.uvHi[i], o[3 + i]);
+            }
             m.nVerts = nVerts;
             gl.GenVertexArrays(1, &m.vao);
             gl.BindVertexArray(m.vao);
@@ -340,7 +402,7 @@ void main() { oColor = vec4(0.0); }
             return meshes.emplace(key, m).first->second;
         }
 
-        void uniforms(const uint8_t *packet, const rwobj::RwObjectHeader &h)
+        void uniforms(const uint8_t *packet, const rwobj::RwObjectHeader &h, const Locations &loc)
         {
             gl.Uniform4fv(loc.mat, 4, &h.m[0][0]);
             gl.Uniform4fv(loc.off, 1, h.off);
@@ -373,7 +435,7 @@ void main() { oColor = vec4(0.0); }
             const uint8_t *verts = packet + 16u + sizeof(rwobj::RwObjectHeader) + h.nLights * sizeof(rwobj::RwObjectLight);
             const Mesh &m = mesh(verts, h.nVerts, source);
             gl.UseProgram(program);
-            uniforms(packet, h);
+            uniforms(packet, h, loc);
             const size_t bytes = static_cast<size_t>(h.nVerts) * kOutFloats * sizeof(float);
             gl.BindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, feedback);
             if (bytes > feedbackBytes)
@@ -419,6 +481,32 @@ void main() { oColor = vec4(0.0); }
             stats.vertices += h.nVerts;
             return true;
         }
+
+        const Mesh *current = nullptr; // prepare()'s mesh, bound by bindDraw()
+
+        const MeshBounds *prepare(const uint8_t *packet, const rwobj::RwObjectHeader &h, uint64_t source)
+        {
+            current = nullptr;
+            if (!drawProgram || h.nLights > kMaxLights || !h.nVerts)
+                return nullptr;
+            const uint8_t *verts = packet + 16u + sizeof(rwobj::RwObjectHeader) + h.nLights * sizeof(rwobj::RwObjectLight);
+            current = &mesh(verts, h.nVerts, source);
+            return &current->bounds;
+        }
+
+        uint32_t bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale)
+        {
+            if (!current)
+                return 0;
+            gl.UseProgram(drawProgram);
+            uniforms(packet, h, drawLoc);
+            gl.Uniform4fv(drawLoc.target, 1, target);
+            gl.Uniform1f(drawLoc.zScale, zScale);
+            gl.BindVertexArray(current->vao);
+            ++stats.draws;
+            stats.vertices += h.nVerts;
+            return h.nVerts;
+        }
     };
 
     ObjectRenderer::ObjectRenderer() : m(std::make_unique<Impl>()) {}
@@ -429,6 +517,11 @@ void main() { oColor = vec4(0.0); }
             m->evict();
             m->gl.DeleteBuffers(1, &m->feedback);
             m->gl.DeleteProgram(m->program);
+        }
+        if (m->drawProgram)
+        {
+            m->evict();
+            m->gl.DeleteProgram(m->drawProgram);
             if (m->query)
                 m->gl.DeleteQueries(1, &m->query);
         }
@@ -437,6 +530,15 @@ void main() { oColor = vec4(0.0); }
     bool ObjectRenderer::transform(const uint8_t *packet, const rwobj::RwObjectHeader &h, std::vector<GSVertex> &verts, uint64_t source)
     {
         return m->transform(packet, h, verts, source);
+    }
+    uint32_t ObjectRenderer::initDraw(bool es, const std::string &fragment) { return m->initDraw(es, fragment); }
+    const MeshBounds *ObjectRenderer::prepare(const uint8_t *packet, const rwobj::RwObjectHeader &h, uint64_t source)
+    {
+        return m->prepare(packet, h, source);
+    }
+    uint32_t ObjectRenderer::bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale)
+    {
+        return m->bindDraw(packet, h, target, zScale);
     }
     const ObjectRenderer::Stats &ObjectRenderer::stats() const { return m->stats; }
     void ObjectRenderer::resetStats()

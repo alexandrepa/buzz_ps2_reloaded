@@ -84,8 +84,8 @@ namespace rwobj
         return h;
     }
     // the vertices of an object as the GIF packet of its VU1 program would give them (lighting, projection, fog, then
-    // the packet's fixed point: 1/16 pixel XY, integer Z), computed with plain floats
-    inline void vertices(const uint8_t *packet, const RwObjectHeader &h, std::vector<GSVertex> &verts)
+    // the packet's fixed point: 1/16 pixel XY, integer Z), computed with plain floats; from vertex first on
+    inline void vertices(const uint8_t *packet, const RwObjectHeader &h, std::vector<GSVertex> &verts, uint32_t first = 0)
     {
         const uint8_t *at = packet + 16u + sizeof(RwObjectHeader);
         static thread_local std::vector<RwObjectLight> lights;
@@ -93,14 +93,14 @@ namespace rwobj
         if (h.nLights)
             std::memcpy(lights.data(), at, h.nLights * sizeof(RwObjectLight));
         at += h.nLights * sizeof(RwObjectLight);
-        verts.resize(h.nVerts);
+        verts.resize(h.nVerts > first ? h.nVerts - first : 0u);
         const bool lit = (h.flags & FLit) != 0u, fog = (h.flags & FFog) != 0u;
         const auto toInt = [](float v, float scale)
         {
             const double s = static_cast<double>(v) * scale;
             return s >= 2147483647.0 ? INT32_MAX : s <= -2147483648.0 ? INT32_MIN : static_cast<int32_t>(s);
         };
-        for (uint32_t k = 0; k < h.nVerts; ++k)
+        for (uint32_t k = first; k < h.nVerts; ++k)
         {
             RwObjectVertex in;
             std::memcpy(&in, at + k * sizeof(in), sizeof(in));
@@ -137,7 +137,7 @@ namespace rwobj
             for (int i = 0; i < 4; ++i)
                 v[i] = h.m[3][i] + h.m[0][i] * in.pos[0] + h.m[1][i] * in.pos[1] + h.m[2][i] * in.pos[2];
             const float q = v[3] != 0.0f ? 1.0f / v[3] : 3.4e38f;
-            GSVertex &o = verts[k];
+            GSVertex &o = verts[k - first];
             o.x = static_cast<float>(static_cast<uint16_t>(toInt(v[0] * q + h.off[0], 16.0f))) / 16.0f;
             o.y = static_cast<float>(static_cast<uint16_t>(toInt(v[1] * q + h.off[1], 16.0f))) / 16.0f;
             o.z = static_cast<double>((static_cast<uint32_t>(toInt(h.m[3][2] * q + h.off[2], 16.0f)) >> 4) & 0xFFFFFFu);

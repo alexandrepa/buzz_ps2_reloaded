@@ -1057,7 +1057,8 @@ namespace
     // GS as objects (gs_rw_object.h: object space vertices, matrix, lights, fog) instead of their GIF packet
     bool objectsWanted()
     {
-        static const bool s_on = std::getenv("PS2X_RWOBJ") && std::atoi(std::getenv("PS2X_RWOBJ")) != 0;
+        static const bool s_on = (std::getenv("PS2X_RWOBJ") && std::atoi(std::getenv("PS2X_RWOBJ")) != 0) ||
+                                 (std::getenv("PS2X_RWGPU") && std::atoi(std::getenv("PS2X_RWGPU")) != 0);
         return s_on;
     }
 

@@ -8,6 +8,8 @@
 // the generation counters of the VRAM pages it was decoded from are unchanged (an upload bumps a page's generation
 // only when its content really changed: RenderWare re-uploads the same textures every frame).
 #include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/gs/gs_rw_object.h"
+#include "../rw/rw_render.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 
@@ -491,6 +493,7 @@ struct GSGpuBackend::Impl
         {
             Draw,
             DrawList, // triangles sharing batch.state, GSVertex array in data
+            DrawObject, // a RenderWare object (gs_rw_object.h) in batch.state, its carrier packet in data
             LoadClut,
             BeginTransfer,
             Upload,
@@ -530,7 +533,7 @@ struct GSGpuBackend::Impl
     {
         std::lock_guard<std::mutex> lock(spareMutex);
         for (Command &command : done)
-            if ((command.kind == Command::Kind::Upload || command.kind == Command::Kind::DrawList) && command.data.capacity() != 0u && command.data.capacity() <= (1u << 20) && spareData.size() < 64u)
+            if ((command.kind == Command::Kind::Upload || command.kind == Command::Kind::DrawList || command.kind == Command::Kind::DrawObject) && command.data.capacity() != 0u && command.data.capacity() <= (1u << 20) && spareData.size() < 64u)
                 spareData.push_back(std::move(command.data));
     }
 
@@ -538,6 +541,11 @@ struct GSGpuBackend::Impl
     bool glReady = false;
     bool es = false, dual = true; // GLES context; dual-source blending available
     GLuint program = 0, vao = 0, vbo = 0;
+    // buzz-native: RenderWare objects drawn from persistent meshes (PS2X_RWGPU): the native vertex stage linked with
+    // the fragment shader below
+    std::unique_ptr<buzz::rwrender::ObjectRenderer> objects;
+    GLuint objectProgram = 0;
+    uint64_t objectDraws = 0, objectFallbacks = 0;
     GLuint depthPackProgram = 0, depthPackTex = 0, depthPackFbo = 0; // GLES: depth read back through an RGBA8 copy
     GLint depthPackSource = -1;
     uint32_t depthPackW = 0, depthPackH = 0;
@@ -565,35 +573,35 @@ struct GSGpuBackend::Impl
             std::memcpy(&b, &f, sizeof(b));
             return b;
         }
-    } uc;
+    } uc, uco; // main program, object program
     void setI(GLint loc, int v)
     {
-        if (uc.changed(loc, static_cast<uint32_t>(v)))
+        if (cuc->changed(loc, static_cast<uint32_t>(v)))
             gl.Uniform1i(loc, v);
     }
     void setI2(GLint loc, int a, int b)
     {
-        if (uc.changed(loc, static_cast<uint32_t>(a), static_cast<uint32_t>(b)))
+        if (cuc->changed(loc, static_cast<uint32_t>(a), static_cast<uint32_t>(b)))
             gl.Uniform2i(loc, a, b);
     }
     void setI4(GLint loc, int a, int b, int c, int d)
     {
-        if (uc.changed(loc, static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<uint32_t>(c), static_cast<uint32_t>(d)))
+        if (cuc->changed(loc, static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<uint32_t>(c), static_cast<uint32_t>(d)))
             gl.Uniform4i(loc, a, b, c, d);
     }
     void setF(GLint loc, float a)
     {
-        if (uc.changed(loc, UniformCache::bits(a)))
+        if (cuc->changed(loc, UniformCache::bits(a)))
             gl.Uniform1f(loc, a);
     }
     void setF2(GLint loc, float a, float b)
     {
-        if (uc.changed(loc, UniformCache::bits(a), UniformCache::bits(b)))
+        if (cuc->changed(loc, UniformCache::bits(a), UniformCache::bits(b)))
             gl.Uniform2f(loc, a, b);
     }
     void setF3(GLint loc, float a, float b, float c)
     {
-        if (uc.changed(loc, UniformCache::bits(a), UniformCache::bits(b), UniformCache::bits(c)))
+        if (cuc->changed(loc, UniformCache::bits(a), UniformCache::bits(b), UniformCache::bits(c)))
             gl.Uniform3f(loc, a, b, c);
     }
     struct
@@ -604,7 +612,9 @@ struct GSGpuBackend::Impl
     {
         GLint viewport, tex, tme, fst, tfx, tcc, iip, linear, fge, fba, pabe, atst, aref, atPass, texSize, texLimit, texScale, wrap,
             region, texa, fix, fogColor, dest, date, datm, factorInAlpha;
-    } u{};
+    } u{}, uo{}; // main program, object program (fragment uniforms only)
+    Uniforms *cu = &u; // the program being drawn with, and its cache
+    UniformCache *cuc = &uc;
 
     struct RenderTarget
     {
@@ -777,6 +787,14 @@ struct GSGpuBackend::Impl
             if (glReady) flushBatch();
             if (feedbackTexture) gl.DeleteTextures(1, &feedbackTexture);
             feedbackTexture = 0;
+            if (objects && std::getenv("PS2X_GS_GPU_STATS"))
+            {
+                const auto &st = objects->stats();
+                std::fprintf(stderr, "[gs-gpu] RenderWare objects: %llu drawn natively (%llu meshes, %llu hits, %.1f KB uploaded), %llu from their vertices\n",
+                             (unsigned long long)objectDraws, (unsigned long long)st.meshes, (unsigned long long)st.meshHits,
+                             st.uploadBytes / 1024.0, (unsigned long long)objectFallbacks);
+            }
+            objects.reset(); // GL objects: on this thread
         });
         {
             std::lock_guard<std::mutex> lock(queueMutex);
@@ -829,6 +847,19 @@ struct GSGpuBackend::Impl
         command.batch.state = state;
         command.data = std::move(data);
         pendingListPrims += count / 3u;
+        if (pending.size() + pendingListPrims >= 64u)
+            handOver(nullptr);
+    }
+    void enqueueObject(const GSDrawState &state, const uint8_t *packet, uint32_t bytes)
+    {
+        std::vector<uint8_t> data = takeSpare();
+        data.assign(packet, packet + bytes);
+        std::lock_guard<std::mutex> producer(pendingMutex);
+        Command &command = pending.emplace_back();
+        command.kind = Command::Kind::DrawObject;
+        command.batch.state = state;
+        command.data = std::move(data);
+        pendingListPrims += 16u;
         if (pending.size() + pendingListPrims >= 64u)
             handOver(nullptr);
     }
@@ -1060,6 +1091,33 @@ struct GSGpuBackend::Impl
 #undef BUZZ_UNIFORM
         gl.Uniform1i(u.tex, 0);
         gl.Uniform1i(u.dest, 1);
+        if (std::getenv("PS2X_RWGPU") && std::atoi(std::getenv("PS2X_RWGPU")) != 0)
+        {
+            objects = std::make_unique<buzz::rwrender::ObjectRenderer>();
+            objectProgram = objects->initDraw(es, shaderSource(kFragmentShader, es, dual));
+            if (!objectProgram)
+            {
+                std::fprintf(stderr, "[gs-gpu] native vertex stage unavailable: RenderWare objects drawn from their vertices\n");
+                objects.reset();
+            }
+            else
+            {
+                gl.UseProgram(objectProgram);
+#define BUZZ_UNIFORM(field, name) uo.field = gl.GetUniformLocation(objectProgram, name);
+                BUZZ_UNIFORM(viewport, "uViewport") BUZZ_UNIFORM(tex, "uTex") BUZZ_UNIFORM(tme, "uTme") BUZZ_UNIFORM(fst, "uFst")
+                BUZZ_UNIFORM(tfx, "uTfx") BUZZ_UNIFORM(tcc, "uTcc") BUZZ_UNIFORM(iip, "uIip") BUZZ_UNIFORM(linear, "uLinear")
+                BUZZ_UNIFORM(fge, "uFge") BUZZ_UNIFORM(fba, "uFba") BUZZ_UNIFORM(pabe, "uPabe") BUZZ_UNIFORM(atst, "uAtst")
+                BUZZ_UNIFORM(aref, "uAref") BUZZ_UNIFORM(atPass, "uAtPass") BUZZ_UNIFORM(texSize, "uTexSize")
+                BUZZ_UNIFORM(texLimit, "uTexLimit") BUZZ_UNIFORM(texScale, "uTexScale") BUZZ_UNIFORM(wrap, "uWrap") BUZZ_UNIFORM(region, "uRegion") BUZZ_UNIFORM(texa, "uTexa") BUZZ_UNIFORM(fix, "uFix")
+                BUZZ_UNIFORM(fogColor, "uFogColor")
+                BUZZ_UNIFORM(dest, "uDest") BUZZ_UNIFORM(date, "uDate") BUZZ_UNIFORM(datm, "uDatm")
+                BUZZ_UNIFORM(factorInAlpha, "uFactorInAlpha")
+#undef BUZZ_UNIFORM
+                gl.Uniform1i(uo.tex, 0);
+                gl.Uniform1i(uo.dest, 1);
+                gl.UseProgram(program);
+            }
+        }
         gl.GenVertexArrays(1, &vao);
         gl.BindVertexArray(vao);
         gl.GenBuffers(1, &vbo);
@@ -1105,6 +1163,9 @@ struct GSGpuBackend::Impl
         case Command::Kind::DrawList:
             drawList(command.batch.state, reinterpret_cast<const GSVertex *>(command.data.data()),
                      static_cast<uint32_t>(command.data.size() / sizeof(GSVertex)));
+            break;
+        case Command::Kind::DrawObject:
+            drawObject(command.batch.state, command.data.data(), static_cast<uint32_t>(command.data.size()));
             break;
         case Command::Kind::LoadClut:
             cpu.LoadClut(command.tex0, command.texclut);
@@ -1688,6 +1749,19 @@ struct GSGpuBackend::Impl
         if (((ctx.test >> 14) & 1u) != 0u && ctx.frame.psm != GS_PSM_CT24)
             flushBatch();
 
+        RenderTarget &rt = prepare(state, verts, used);
+        const DrawKey &k = key;
+        const int ofx = ctx.xyoffset.ofx >> 4, ofy = ctx.xyoffset.ofy >> 4;
+        const double zscale = 1.0 / static_cast<double>(zMax(static_cast<uint8_t>(k.zpsm)));
+        push(state, verts, n, rt, ofx, ofy, zscale);
+    }
+
+    // the draw key of a primitive (flushing the batch when it changes), its frame target and the rows its used
+    // vertices can touch (synchronized with VRAM, marked dirty)
+    RenderTarget &prepare(const GSDrawState &state, const GSVertex *verts, uint32_t used)
+    {
+        const GSContext &ctx = state.context;
+        const bool sprite = state.prim.type == GS_PRIM_SPRITE;
         DrawKey k{};
         k.fbp = ctx.frame.fbp;
         k.fbw = std::max<uint32_t>(ctx.frame.fbw, 1u);
@@ -1753,7 +1827,7 @@ struct GSGpuBackend::Impl
         // frame and depth targets (created on first use, from VRAM)
         RenderTarget &rt = target(k.fbp, k.fbw, static_cast<uint8_t>(k.fpsm));
 
-        const int ofx = ctx.xyoffset.ofx >> 4, ofy = ctx.xyoffset.ofy >> 4;
+        const int ofy = ctx.xyoffset.ofy >> 4;
         if ((ctx.xyoffset.ofy & 15u) == 8u)
             rt.halfLine = true;
         else if ((ctx.xyoffset.ofy & 15u) == 0u && !sprite)
@@ -1799,7 +1873,14 @@ struct GSGpuBackend::Impl
                 pageRange(GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, rt.psm, rt.used, rt.pageFirst, rt.pageEnd);
             }
         }
-        const double zscale = 1.0 / static_cast<double>(zMax(static_cast<uint8_t>(k.zpsm)));
+        return rt;
+    }
+
+    void push(const GSDrawState &state, const GSVertex *verts, uint32_t n, RenderTarget &rt, int ofx, int ofy, double zscale)
+    {
+        const GSContext &ctx = state.context;
+        const bool sprite = state.prim.type == GS_PRIM_SPRITE;
+        const DrawKey &k = key;
         const auto depthOf = [&](double z) -> float
         { return static_cast<float>(std::min(std::max(z, 0.0), static_cast<double>(zMax(static_cast<uint8_t>(k.zpsm)))) * zscale); };
         prims.fetch_add(sprite ? 1u : n / 3u, std::memory_order_relaxed);
@@ -1978,7 +2059,7 @@ struct GSGpuBackend::Impl
         if (!k.abe)
         {
             if (!dual)
-                setI(u.factorInAlpha, 0);
+                setI(cu->factorInAlpha, 0);
             gl.Disable(GL_BLEND);
             return true;
         }
@@ -1997,7 +2078,7 @@ struct GSGpuBackend::Impl
             IX = fix ? GL_ONE_MINUS_CONSTANT_ALPHA : GL_ONE_MINUS_SRC_ALPHA;
             if (fix)
                 gl.BlendColor(0.0f, 0.0f, 0.0f, std::min(1.0f, static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f));
-            setI(u.factorInAlpha, fix ? 0 : 1);
+            setI(cu->factorInAlpha, fix ? 0 : 1);
         }
         bool ok = true;
         if (A == B)
@@ -2060,6 +2141,22 @@ struct GSGpuBackend::Impl
     {
         if (vertices.empty() || !haveKey)
             return;
+        execute(nullptr);
+        vertices.clear();
+    }
+
+    // buzz-native: a RenderWare object drawn by the native vertex stage (rw/rw_render.cpp, PS2X_RWGPU) from its
+    // persistent mesh, in place of the batch's vertices
+    struct ObjectDraw
+    {
+        const uint8_t *packet;
+        const rwobj::RwObjectHeader *header;
+        float originX, originY; // XYOFFSET in pixels
+    };
+
+    // the current key's state, then the batch's vertices or the object
+    void execute(const ObjectDraw *object)
+    {
         const DrawKey &k = key;
         RenderTarget &rt = target(k.fbp, k.fbw, static_cast<uint8_t>(k.fpsm));
         DepthTarget &dt = depthTarget(k.zbp, k.fbw, static_cast<uint8_t>(k.zpsm));
@@ -2071,7 +2168,7 @@ struct GSGpuBackend::Impl
         // Also guard a cached texture when only FRAME changed since resolution.
         const bool date = ((k.test >> 14) & 1u) != 0u && rt.psm != GS_PSM_CT24;
         uint32_t copyX0=0u, copyY0=0u, copyX1=rt.width, copyY1=rt.height;
-        if (date && !(k.tme && (k.texName == rt.tex || (feedbackTexture && k.texName == feedbackTexture))))
+        if (date && !object && !(k.tme && (k.texName == rt.tex || (feedbackTexture && k.texName == feedbackTexture))))
         {
             // DATE fetches only the pixels covered by this primitive. A small
             // mask should not copy an entire 1024-row colour attachment.
@@ -2094,44 +2191,47 @@ struct GSGpuBackend::Impl
         gl.Enable(GL_SCISSOR_TEST);
         gl.Scissor(k.sx0 * scale, k.sy0 * scaleY, std::max(0, static_cast<int>(k.sx1) - static_cast<int>(k.sx0) + 1) * scale,
                    std::max(0, static_cast<int>(k.sy1) - static_cast<int>(k.sy0) + 1) * scaleY);
-        gl.UseProgram(program);
-        setF2(u.viewport, static_cast<float>(rt.width), static_cast<float>(rt.height));
-        setI(u.tme, k.tme);
-        setI(u.fst, k.fst);
-        setI(u.iip, k.iip);
-        setI(u.fge, k.fge);
-        setI(u.fba, k.fba);
-        setI(u.pabe, k.pabe);
-        setI(u.date, date);
-        setI(u.datm, (k.test >> 15) & 1u);
+        cu = object ? &uo : &u;
+        cuc = object ? &uco : &uc;
+        gl.UseProgram(object ? objectProgram : program);
+        if (!object)
+            setF2(cu->viewport, static_cast<float>(rt.width), static_cast<float>(rt.height));
+        setI(cu->tme, k.tme);
+        setI(cu->fst, k.fst);
+        setI(cu->iip, k.iip);
+        setI(cu->fge, k.fge);
+        setI(cu->fba, k.fba);
+        setI(cu->pabe, k.pabe);
+        setI(cu->date, date);
+        setI(cu->datm, (k.test >> 15) & 1u);
         if (date)
         {
             gl.ActiveTexture(GL_TEXTURE1);
             gl.BindTexture(GL_TEXTURE_2D, destinationCopy);
         }
         gl.ActiveTexture(GL_TEXTURE0);
-        setF3(u.fogColor, static_cast<float>(k.fogRgb & 0xFF), static_cast<float>((k.fogRgb >> 8) & 0xFF),
+        setF3(cu->fogColor, static_cast<float>(k.fogRgb & 0xFF), static_cast<float>((k.fogRgb >> 8) & 0xFF),
                      static_cast<float>((k.fogRgb >> 16) & 0xFF));
         if (k.tme)
         {
             gl.ActiveTexture(GL_TEXTURE0);
             gl.BindTexture(GL_TEXTURE_2D, sampledTexture);
-            setI(u.tfx, k.tfx);
-            setI(u.tcc, k.tcc);
-            setI(u.linear, k.linear);
-            setI2(u.texSize, k.texW, k.texH);
-            setI2(u.texLimit, k.limitW, k.limitH);
-            setI2(u.texScale, k.texScale ? static_cast<GLint>(scale) : 1, k.texScale ? static_cast<GLint>(scaleY) : 1);
-            setI4(u.texa, static_cast<int>(k.texa & 3u), static_cast<int>((k.texa >> 8) & 0xFFu),
+            setI(cu->tfx, k.tfx);
+            setI(cu->tcc, k.tcc);
+            setI(cu->linear, k.linear);
+            setI2(cu->texSize, k.texW, k.texH);
+            setI2(cu->texLimit, k.limitW, k.limitH);
+            setI2(cu->texScale, k.texScale ? static_cast<GLint>(scale) : 1, k.texScale ? static_cast<GLint>(scaleY) : 1);
+            setI4(cu->texa, static_cast<int>(k.texa & 3u), static_cast<int>((k.texa >> 8) & 0xFFu),
                   static_cast<int>((k.texa >> 16) & 0xFFu), static_cast<int>(k.texa >> 24));
-            setI4(u.wrap, static_cast<int>(k.clamp & 3u), static_cast<int>((k.clamp >> 2) & 3u), 0, 0);
-            setI4(u.region, static_cast<int>((k.clamp >> 4) & 0x3FFu), static_cast<int>((k.clamp >> 14) & 0x3FFu),
+            setI4(cu->wrap, static_cast<int>(k.clamp & 3u), static_cast<int>((k.clamp >> 2) & 3u), 0, 0);
+            setI4(cu->region, static_cast<int>((k.clamp >> 4) & 0x3FFu), static_cast<int>((k.clamp >> 14) & 0x3FFu),
                          static_cast<int>((k.clamp >> 24) & 0x3FFu), static_cast<int>((k.clamp >> 34) & 0x3FFu));
         }
         else
             gl.BindTexture(GL_TEXTURE_2D, 0); // no stale render-target binding for an untextured draw
         const uint32_t C = (k.alpha >> 4) & 3u;
-        setF(u.fix, k.abe && C == 2u ? static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f : -1.0f);
+        setF(cu->fix, k.abe && C == 2u ? static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f : -1.0f);
         setBlend(k);
 
         // colour write mask (whole channels only)
@@ -2150,22 +2250,34 @@ struct GSGpuBackend::Impl
         gl.DepthFunc(ztst == 0u ? GL_NEVER : ztst == 1u ? GL_ALWAYS : ztst == 2u ? GL_GEQUAL : GL_GREATER);
         const bool zwrite = !k.zmask;
 
-        gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
-        gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(Vertex)), vertices.data(), GL_STREAM_DRAW);
-        gl.BindVertexArray(vao);
+        GLenum mode = GL_TRIANGLES;
+        GLsizei count = static_cast<GLsizei>(vertices.size());
+        if (object)
+        {
+            const float target[4] = {object->originX, object->originY, 2.0f / static_cast<float>(rt.width), 2.0f / static_cast<float>(rt.height)};
+            count = static_cast<GLsizei>(objects->bindDraw(object->packet, *object->header, target,
+                                                           static_cast<float>(1.0 / static_cast<double>(zMax(static_cast<uint8_t>(k.zpsm))))));
+            const uint32_t type = static_cast<uint32_t>(object->header->tagLo >> 47) & 7u;
+            mode = type == GS_PRIM_TRISTRIP ? GL_TRIANGLE_STRIP : type == GS_PRIM_TRIFAN ? GL_TRIANGLE_FAN : GL_TRIANGLES;
+        }
+        else
+        {
+            gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
+            gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(Vertex)), vertices.data(), GL_STREAM_DRAW);
+            gl.BindVertexArray(vao);
+        }
 
         const bool ate = (k.test & 1u) != 0u;
         const int atst = ate ? static_cast<int>((k.test >> 1) & 7u) : 1;
-        setI(u.atst, atst);
-        setI(u.aref, static_cast<int>((k.test >> 4) & 0xFFu));
+        setI(cu->atst, atst);
+        setI(cu->aref, static_cast<int>((k.test >> 4) & 0xFFu));
         const uint32_t afail = static_cast<uint32_t>((k.test >> 12) & 3u);
-        const GLsizei count = static_cast<GLsizei>(vertices.size());
         const auto pass = [&](int atPass, GLboolean r, GLboolean g, GLboolean b, GLboolean a, bool depth)
         {
-            setI(u.atPass, atPass);
+            setI(cu->atPass, atPass);
             gl.ColorMask(r, g, b, a);
             gl.DepthMask(depth ? GL_TRUE : GL_FALSE);
-            gl.DrawArrays(GL_TRIANGLES, 0, count);
+            gl.DrawArrays(mode, 0, count);
             drawCalls.fetch_add(1u, std::memory_order_relaxed);
         };
         if (!ate || atst == 1)
@@ -2189,8 +2301,80 @@ struct GSGpuBackend::Impl
                 break;
             }
         }
-        watch(k, rt, count);
-        vertices.clear();
+        if (object)
+        {
+            cu = &u;
+            cuc = &uc;
+            ++objectDraws;
+            reportObjects();
+        }
+        else
+            watch(k, rt, count);
+    }
+
+    // coverage of the native path, every PS2X_RWGPU_REPORT objects (100000; 0: never)
+    void reportObjects()
+    {
+        static const uint64_t s_every = std::getenv("PS2X_RWGPU_REPORT") ? std::strtoull(std::getenv("PS2X_RWGPU_REPORT"), nullptr, 10) : 100000u;
+        if (!s_every || !objects || (objectDraws + objectFallbacks) % s_every != 0u)
+            return;
+        const auto &st = objects->stats();
+        std::fprintf(stderr, "[rwgpu] objects: %llu native, %llu from their vertices | %llu meshes, %.1f%% hits, %.1f MB uploaded\n",
+                     (unsigned long long)objectDraws, (unsigned long long)objectFallbacks, (unsigned long long)st.meshes,
+                     100.0 * st.meshHits / std::max<uint64_t>(1, st.meshHits + st.meshMisses), st.uploadBytes / 1048576.0);
+    }
+
+    // the object of a carrier packet (gs_rw_object.h) from its persistent mesh: the rows it can touch and sample come
+    // from the projected corners of the mesh's extent; with DATE, or without the object program, its triangles
+    void drawObject(const GSDrawState &state, const uint8_t *packet, uint32_t bytes)
+    {
+        const rwobj::RwObjectHeader *h = rwobj::match(packet, bytes);
+        if (!h)
+            return;
+        const GSContext &ctx = state.context;
+        const bool date = ((ctx.test >> 14) & 1u) != 0u && ctx.frame.psm != GS_PSM_CT24;
+        const buzz::rwrender::MeshBounds *b = objects && !date ? objects->prepare(packet, *h) : nullptr;
+        if (!b)
+        {
+            static thread_local std::vector<GSVertex> verts, list;
+            list.clear();
+            rwobj::vertices(packet, *h, verts);
+            rwobj::triangles(*h, verts, list);
+            drawList(state, list.data(), static_cast<uint32_t>(list.size()));
+            ++objectFallbacks;
+            reportObjects();
+            return;
+        }
+        GSVertex proxy[8]{};
+        bool behind = false;
+        for (uint32_t c = 0; c < 8u; ++c)
+        {
+            const float p[3] = {(c & 1u) ? b->hi[0] : b->lo[0], (c & 2u) ? b->hi[1] : b->lo[1], (c & 4u) ? b->hi[2] : b->lo[2]};
+            float v[4];
+            for (int i = 0; i < 4; ++i)
+                v[i] = h->m[3][i] + h->m[0][i] * p[0] + h->m[1][i] * p[1] + h->m[2][i] * p[2];
+            behind = behind || !(v[3] > 1e-6f);
+            const float q = v[3] > 1e-6f ? 1.0f / v[3] : 0.0f;
+            proxy[c].x = v[0] * q + h->off[0];
+            proxy[c].y = v[1] * q + h->off[1];
+            proxy[c].s = (c & 1u) ? b->uvHi[0] : b->uvLo[0];
+            proxy[c].t = (c & 2u) ? b->uvHi[1] : b->uvLo[1];
+            proxy[c].q = 1.0f;
+        }
+        const float ofx = static_cast<float>(ctx.xyoffset.ofx) / 16.0f, ofy = static_cast<float>(ctx.xyoffset.ofy) / 16.0f;
+        if (behind) // a corner behind the eye: every row of the scissor, every texture row
+            for (uint32_t c = 0; c < 8u; ++c)
+            {
+                proxy[c].x = ofx + static_cast<float>((c & 1u) ? ctx.scissor.x1 + 1u : ctx.scissor.x0);
+                proxy[c].y = ofy + static_cast<float>((c & 2u) ? ctx.scissor.y1 + 1u : ctx.scissor.y0);
+                proxy[c].q = 0.0f;
+            }
+        flushBatch(); // the triangles before it, in stream order
+        prepare(state, proxy, 8u);
+        const uint32_t type = static_cast<uint32_t>(h->tagLo >> 47) & 7u;
+        prims.fetch_add(type == GS_PRIM_TRIANGLE ? h->nVerts / 3u : h->nVerts > 2u ? h->nVerts - 2u : 0u, std::memory_order_relaxed);
+        const ObjectDraw object{packet, h, ofx, ofy};
+        execute(&object);
     }
 
     // PS2X_GS_GPU_WATCH=<ms>: wait for every batch on the GPU and describe the ones slower than that (GPU hang hunt;
@@ -2711,6 +2895,11 @@ bool GSGpuBackend::LoadState(const uint8_t *data, size_t size)
 void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
     m->enqueueDraw(batch);
+}
+
+void GSGpuBackend::SubmitObject(const GSDrawState &state, const uint8_t *packet, uint32_t bytes)
+{
+    m->enqueueObject(state, packet, bytes);
 }
 
 void GSGpuBackend::SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count)
