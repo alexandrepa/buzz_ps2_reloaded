@@ -13,6 +13,8 @@
 // PS2X_RWOBJ). It travels as a valid GIF packet, so the arbiter, the GsFeeder queue and the GS captures carry it
 // unchanged: one PACKED tag with EOP whose single register is NOP (the GS ignores its data), followed by:
 //   RwObjectHeader, nLights * RwObjectLight, nVerts * RwObjectVertex
+// or, for a token (FMesh, PS2X_RWGPU=2), no vertices: those of a mesh read from the guest's PS2All instance data
+// (rw/rw_hooks.cpp, found by g_findMesh), named by source and fetched by g_mesh where they are needed.
 // The frontend recognises it by the tag and the magic, and draws the batch as the packet would (gs_frontend.cpp): the
 // vertex stage below (on the CPU) or g_vertexStage (the GPU one of rw/rw_render.cpp, tools/rwcap/rwrender).
 namespace rwobj
@@ -23,6 +25,7 @@ namespace rwobj
     {
         FLit = 1u,  // colours are lit by the lights (base colour * nothing; scaled after the lights)
         FFog = 2u,  // XYZF2 fog from w (variant 608), else 0
+        FMesh = 4u, // token: the vertices are those of mesh source (unlit colours not yet scaled)
     };
     enum LightType : uint32_t
     {
@@ -39,7 +42,8 @@ namespace rwobj
         float m[4][4];          // vf28..vf31: object -> clip rows (x, y, w lanes; z lane of m3 is the z scale)
         float off[4];           // vf2: screen offset (x, y, z)
         float scale[4];         // q3fb: colour scale applied after the lights
-        float fog[4];           // q3f6.z (multiplier), q3f6.w (start): fog = clamp((w - start) * mul, 0, 255)
+        float fog[2];           // q3f6.z (multiplier), q3f6.w (start): fog = clamp((w - start) * mul, 0, 255)
+        uint32_t source, pad;   // FMesh: the mesh (rw_hooks' identifier, never 0)
     };
     struct alignas(16) RwObjectLight
     {
@@ -56,10 +60,29 @@ namespace rwobj
     };
     static_assert(sizeof(RwObjectHeader) == 144u && sizeof(RwObjectLight) == 48u && sizeof(RwObjectVertex) == 64u, "layout");
 
-    inline uint32_t packetBytes(uint32_t nVerts, uint32_t nLights)
+    inline uint32_t packetBytes(uint32_t nVerts, uint32_t nLights, uint16_t flags = 0)
     {
         return 16u + static_cast<uint32_t>(sizeof(RwObjectHeader)) + nLights * static_cast<uint32_t>(sizeof(RwObjectLight)) +
-               nVerts * static_cast<uint32_t>(sizeof(RwObjectVertex));
+               ((flags & FMesh) ? 0u : nVerts * static_cast<uint32_t>(sizeof(RwObjectVertex)));
+    }
+
+    // the guest meshes (rw/rw_hooks.cpp, PS2X_RWGPU=2): the mesh whose batch has these positions, 0 if none
+    // (any thread); and the vertices of a mesh (nullptr if unknown)
+    inline uint32_t (*g_findMesh)(uint64_t xyzHash, uint32_t nVerts) = nullptr;
+    inline const RwObjectVertex *(*g_mesh)(uint32_t source, uint32_t nVerts) = nullptr;
+    // hash of the positions (x, y, z) of n vertices at stride bytes, a word at a time
+    inline uint64_t xyzHash(const uint8_t *pos, uint32_t n, uint32_t stride)
+    {
+        uint64_t x = 0xCBF29CE484222325ull ^ n;
+        for (uint32_t k = 0; k < n; ++k)
+            for (uint32_t i = 0; i < 12u; i += 4u)
+            {
+                uint32_t w;
+                std::memcpy(&w, pos + k * stride + i, 4);
+                x = (x ^ w) * 0xFF51AFD7ED558CCDull;
+                x ^= x >> 29;
+            }
+        return x;
     }
     // the carrier tag: PACKED, NREG 1, REGS NOP, EOP, NLOOP = payload qwords
     inline void writeCarrierTag(uint8_t *packet, uint32_t bytes)
@@ -79,12 +102,20 @@ namespace rwobj
         if ((lo & ~0x7FFFull) != ((1ull << 15) | (1ull << 60)) || hi != 0xFull || (lo & 0x7FFFull) * 16u + 16u != bytes)
             return nullptr;
         const auto *h = reinterpret_cast<const RwObjectHeader *>(packet + 16);
-        if (h->magic != kMagic || h->version != kVersion || packetBytes(h->nVerts, h->nLights) != bytes)
+        if (h->magic != kMagic || h->version != kVersion || packetBytes(h->nVerts, h->nLights, h->flags) != bytes)
             return nullptr;
         return h;
     }
     // the vertices of an object as the GIF packet of its VU1 program would give them (lighting, projection, fog, then
     // the packet's fixed point: 1/16 pixel XY, integer Z), computed with plain floats; from vertex first on
+    // the object's vertex data: in the packet, or the mesh of a token (nullptr when unknown)
+    inline const uint8_t *vertexData(const uint8_t *packet, const RwObjectHeader &h)
+    {
+        if (h.flags & FMesh)
+            return g_mesh ? reinterpret_cast<const uint8_t *>(g_mesh(h.source, h.nVerts)) : nullptr;
+        return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight);
+    }
+
     inline void vertices(const uint8_t *packet, const RwObjectHeader &h, std::vector<GSVertex> &verts, uint32_t first = 0)
     {
         const uint8_t *at = packet + 16u + sizeof(RwObjectHeader);
@@ -92,9 +123,11 @@ namespace rwobj
         lights.resize(h.nLights);
         if (h.nLights)
             std::memcpy(lights.data(), at, h.nLights * sizeof(RwObjectLight));
-        at += h.nLights * sizeof(RwObjectLight);
-        verts.resize(h.nVerts > first ? h.nVerts - first : 0u);
-        const bool lit = (h.flags & FLit) != 0u, fog = (h.flags & FFog) != 0u;
+        at = vertexData(packet, h);
+        verts.resize(at && h.nVerts > first ? h.nVerts - first : 0u);
+        if (!at)
+            return;
+        const bool lit = (h.flags & FLit) != 0u, fog = (h.flags & FFog) != 0u, scaleUnlit = !lit && (h.flags & FMesh);
         const auto toInt = [](float v, float scale)
         {
             const double s = static_cast<double>(v) * scale;
@@ -133,6 +166,9 @@ namespace rwobj
                 for (int i = 0; i < 4; ++i)
                     c[i] = std::min(c[i], 255.0f) * h.scale[i];
             }
+            else if (scaleUnlit)
+                for (int i = 0; i < 4; ++i)
+                    c[i] *= h.scale[i];
             float v[4];
             for (int i = 0; i < 4; ++i)
                 v[i] = h.m[3][i] + h.m[0][i] * in.pos[0] + h.m[1][i] * in.pos[1] + h.m[2][i] * in.pos[2];
@@ -152,6 +188,33 @@ namespace rwobj
             o.q = q != 0.0f ? q : 1.0f;
         }
     }
+    // a token as the object it stands for (GS captures: replayable without the guest meshes); false if not a token
+    // or its mesh is unknown
+    inline bool expand(const uint8_t *packet, const RwObjectHeader &h, std::vector<uint8_t> &out)
+    {
+        const auto *v = (h.flags & FMesh) ? reinterpret_cast<const RwObjectVertex *>(vertexData(packet, h)) : nullptr;
+        if (!v)
+            return false;
+        RwObjectHeader e = h;
+        e.flags = static_cast<uint16_t>(h.flags & ~FMesh);
+        e.source = 0;
+        const uint32_t bytes = packetBytes(h.nVerts, h.nLights);
+        out.resize(bytes);
+        writeCarrierTag(out.data(), bytes);
+        std::memcpy(out.data() + 16u, &e, sizeof(e));
+        std::memcpy(out.data() + 16u + sizeof(e), packet + 16u + sizeof(h), h.nLights * sizeof(RwObjectLight));
+        auto *o = reinterpret_cast<RwObjectVertex *>(out.data() + 16u + sizeof(e) + h.nLights * sizeof(RwObjectLight));
+        const bool lit = (h.flags & FLit) != 0u;
+        for (uint32_t k = 0; k < h.nVerts; ++k)
+        {
+            o[k] = v[k];
+            if (!lit)
+                for (int i = 0; i < 4; ++i)
+                    o[k].col[i] *= h.scale[i];
+        }
+        return true;
+    }
+
     // the triangles of the object's primitive (list, strip, fan) appended to tris
     inline void triangles(const RwObjectHeader &h, const std::vector<GSVertex> &verts, std::vector<GSVertex> &tris)
     {

@@ -545,7 +545,7 @@ struct GSGpuBackend::Impl
     // the fragment shader below
     std::unique_ptr<buzz::rwrender::ObjectRenderer> objects;
     GLuint objectProgram = 0;
-    uint64_t objectDraws = 0, objectFallbacks = 0;
+    uint64_t objectDraws = 0, objectFallbacks = 0, objectTokens = 0; // tokens: drawn without their vertices (PS2X_RWGPU=2)
     GLuint depthPackProgram = 0, depthPackTex = 0, depthPackFbo = 0; // GLES: depth read back through an RGBA8 copy
     GLint depthPackSource = -1;
     uint32_t depthPackW = 0, depthPackH = 0;
@@ -2319,8 +2319,8 @@ struct GSGpuBackend::Impl
         if (!s_every || !objects || (objectDraws + objectFallbacks) % s_every != 0u)
             return;
         const auto &st = objects->stats();
-        std::fprintf(stderr, "[rwgpu] objects: %llu native, %llu from their vertices | %llu meshes, %.1f%% hits, %.1f MB uploaded\n",
-                     (unsigned long long)objectDraws, (unsigned long long)objectFallbacks, (unsigned long long)st.meshes,
+        std::fprintf(stderr, "[rwgpu] objects: %llu native (%llu tokens), %llu from their vertices | %llu meshes, %.1f%% hits, %.1f MB uploaded\n",
+                     (unsigned long long)objectDraws, (unsigned long long)objectTokens, (unsigned long long)objectFallbacks, (unsigned long long)st.meshes,
                      100.0 * st.meshHits / std::max<uint64_t>(1, st.meshHits + st.meshMisses), st.uploadBytes / 1048576.0);
     }
 
@@ -2371,6 +2371,7 @@ struct GSGpuBackend::Impl
             }
         flushBatch(); // the triangles before it, in stream order
         prepare(state, proxy, 8u);
+        objectTokens += (h->flags & rwobj::FMesh) != 0u;
         const uint32_t type = static_cast<uint32_t>(h->tagLo >> 47) & 7u;
         prims.fetch_add(type == GS_PRIM_TRIANGLE ? h->nVerts / 3u : h->nVerts > 2u ? h->nVerts - 2u : 0u, std::memory_order_relaxed);
         const ObjectDraw object{packet, h, ofx, ofy};

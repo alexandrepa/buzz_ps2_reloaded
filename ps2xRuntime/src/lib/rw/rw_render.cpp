@@ -118,6 +118,7 @@ uniform vec4 uOff;                  // vf2: screen offset
 uniform vec4 uScale;                // q3fb: colour scale after the lights
 uniform vec2 uFog;                  // multiplier, start
 uniform int uLit, uFogOn, uLights;
+uniform int uScaleUnlit;            // token meshes: unlit colours not yet scaled
 uniform int uLightType[RW_MAX_LIGHTS];   // 2 ambient, 1 directional, 128 point
 uniform vec4 uLightColour[RW_MAX_LIGHTS];
 uniform vec4 uLightVec[RW_MAX_LIGHTS];   // directional: direction (negated); point: position, w = -1 / radius
@@ -155,6 +156,8 @@ void main()
         }
         c = min(c, 255.0) * uScale;
     }
+    else if (uScaleUnlit != 0)
+        c *= uScale;
     vec4 v = uMat[3] + uMat[0] * aPos.x + uMat[1] * aPos.y + uMat[2] * aPos.z;
     float q = v.w != 0.0 ? 1.0 / v.w : 3.4e38;
     vec2 xy = vec2(fixedWrap(v.x * q + uOff.x, 16.0, 65536.0), fixedWrap(v.y * q + uOff.y, 16.0, 65536.0)) / 16.0;
@@ -218,7 +221,7 @@ void main() { oColor = vec4(0.0); }
         size_t feedbackBytes = 0;
         struct Locations
         {
-            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale;
+            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale, scaleUnlit;
         };
         Locations loc{}, drawLoc{}; // transform feedback program, draw program
         GLuint drawProgram = 0;
@@ -260,6 +263,7 @@ void main() { oColor = vec4(0.0); }
             l.vec = gl.GetUniformLocation(p, "uLightVec");
             l.target = gl.GetUniformLocation(p, "uTarget");
             l.zScale = gl.GetUniformLocation(p, "uZScale");
+            l.scaleUnlit = gl.GetUniformLocation(p, "uScaleUnlit");
             return l;
         }
 
@@ -339,6 +343,18 @@ void main() { oColor = vec4(0.0); }
             return ready;
         }
 
+        // the vertex layout of the bound VBO in the bound vertex array: position 3, UV 2, colour 4, normal 3
+        void attributes()
+        {
+            const GLsizei stride = 12 * sizeof(float);
+            const int sizes[4] = {3, 2, 4, 3}, offsets[4] = {0, 3, 5, 9};
+            for (GLuint a = 0; a < 4; ++a)
+            {
+                gl.VertexAttribPointer(a, sizes[a], GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(static_cast<uintptr_t>(offsets[a] * sizeof(float))));
+                gl.EnableVertexAttribArray(a);
+            }
+        }
+
         void evict()
         {
             for (auto &[key, mesh] : meshes)
@@ -350,18 +366,24 @@ void main() { oColor = vec4(0.0); }
             meshBytes = 0;
         }
 
-        const Mesh &mesh(const uint8_t *verts, uint32_t nVerts, uint64_t source)
+        Mesh stream; // the vertices of objects without a lasting mesh, sent at each draw
+
+        // persistent: kept in a VBO of its own under its key, else streamed through one shared VBO
+        const Mesh &mesh(const uint8_t *verts, uint32_t nVerts, uint64_t source, bool persistent = true)
         {
-            const uint64_t key = (source ? source : hashBytes(verts, nVerts * sizeof(rwobj::RwObjectVertex))) ^
-                                 (static_cast<uint64_t>(nVerts) << 48);
-            if (auto it = meshes.find(key); it != meshes.end())
+            uint64_t key = 0;
+            if (persistent)
             {
-                ++stats.meshHits;
-                return it->second;
+                key = (source ? source : hashBytes(verts, nVerts * sizeof(rwobj::RwObjectVertex))) ^ (static_cast<uint64_t>(nVerts) << 48);
+                if (auto it = meshes.find(key); it != meshes.end())
+                {
+                    ++stats.meshHits;
+                    return it->second;
+                }
+                ++stats.meshMisses;
+                if (meshBytes > kMeshBudget)
+                    evict();
             }
-            ++stats.meshMisses;
-            if (meshBytes > kMeshBudget)
-                evict();
             // per vertex: position 3, UV 2, colour 4, normal 3
             staging.resize(nVerts * 12u);
             for (uint32_t k = 0; k < nVerts; ++k)
@@ -382,19 +404,32 @@ void main() { oColor = vec4(0.0); }
                     m.bounds.uvLo[i] = std::min(m.bounds.uvLo[i], o[3 + i]), m.bounds.uvHi[i] = std::max(m.bounds.uvHi[i], o[3 + i]);
             }
             m.nVerts = nVerts;
+            const GLsizeiptr bytes = static_cast<GLsizeiptr>(staging.size() * sizeof(float));
+            if (!persistent)
+            {
+                const bool fresh = !stream.vao;
+                if (fresh)
+                {
+                    gl.GenVertexArrays(1, &stream.vao);
+                    gl.GenBuffers(1, &stream.vbo);
+                }
+                m.vao = stream.vao, m.vbo = stream.vbo;
+                stream = m;
+                gl.BindVertexArray(stream.vao);
+                gl.BindBuffer(GL_ARRAY_BUFFER, stream.vbo);
+                gl.BufferData(GL_ARRAY_BUFFER, bytes, staging.data(), GL_STREAM_DRAW);
+                if (fresh)
+                    attributes();
+                gl.BindVertexArray(0);
+                ++stats.streamed;
+                return stream;
+            }
             gl.GenVertexArrays(1, &m.vao);
             gl.BindVertexArray(m.vao);
             gl.GenBuffers(1, &m.vbo);
             gl.BindBuffer(GL_ARRAY_BUFFER, m.vbo);
-            const GLsizeiptr bytes = static_cast<GLsizeiptr>(staging.size() * sizeof(float));
             gl.BufferData(GL_ARRAY_BUFFER, bytes, staging.data(), GL_STATIC_DRAW);
-            const GLsizei stride = 12 * sizeof(float);
-            const int sizes[4] = {3, 2, 4, 3}, offsets[4] = {0, 3, 5, 9};
-            for (GLuint a = 0; a < 4; ++a)
-            {
-                gl.VertexAttribPointer(a, sizes[a], GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(static_cast<uintptr_t>(offsets[a] * sizeof(float))));
-                gl.EnableVertexAttribArray(a);
-            }
+            attributes();
             gl.BindVertexArray(0);
             stats.uploadBytes += static_cast<uint64_t>(bytes);
             meshBytes += static_cast<uint64_t>(bytes);
@@ -410,6 +445,7 @@ void main() { oColor = vec4(0.0); }
             gl.Uniform2f(loc.fog, h.fog[0], h.fog[1]);
             gl.Uniform1i(loc.lit, (h.flags & rwobj::FLit) != 0u);
             gl.Uniform1i(loc.fogOn, (h.flags & rwobj::FFog) != 0u);
+            gl.Uniform1i(loc.scaleUnlit, (h.flags & (rwobj::FMesh | rwobj::FLit)) == rwobj::FMesh);
             gl.Uniform1i(loc.lights, static_cast<GLint>(h.nLights));
             if (!h.nLights)
                 return;
@@ -432,8 +468,10 @@ void main() { oColor = vec4(0.0); }
         {
             if (!ready || h.nLights > kMaxLights || !h.nVerts)
                 return false;
-            const uint8_t *verts = packet + 16u + sizeof(rwobj::RwObjectHeader) + h.nLights * sizeof(rwobj::RwObjectLight);
-            const Mesh &m = mesh(verts, h.nVerts, source);
+            const uint8_t *verts = rwobj::vertexData(packet, h);
+            if (!verts)
+                return false;
+            const Mesh &m = mesh(verts, h.nVerts, (h.flags & rwobj::FMesh) ? h.source | (1ull << 40) : source);
             gl.UseProgram(program);
             uniforms(packet, h, loc);
             const size_t bytes = static_cast<size_t>(h.nVerts) * kOutFloats * sizeof(float);
@@ -489,8 +527,12 @@ void main() { oColor = vec4(0.0); }
             current = nullptr;
             if (!drawProgram || h.nLights > kMaxLights || !h.nVerts)
                 return nullptr;
-            const uint8_t *verts = packet + 16u + sizeof(rwobj::RwObjectHeader) + h.nLights * sizeof(rwobj::RwObjectLight);
-            current = &mesh(verts, h.nVerts, source);
+            const uint8_t *verts = rwobj::vertexData(packet, h);
+            if (!verts)
+                return nullptr;
+            // with the guest meshes (PS2X_RWGPU=2) only tokens keep a mesh: the others are mostly skinned, new each image
+            const bool token = (h.flags & rwobj::FMesh) != 0u;
+            current = &mesh(verts, h.nVerts, token ? h.source | (1ull << 40) : source, token || !rwobj::g_findMesh);
             return &current->bounds;
         }
 

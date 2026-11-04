@@ -956,7 +956,15 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!data || sizeBytes < 16 || !m_backend)
         return;
     if (g_gsCaptureArmed.load(std::memory_order_relaxed))
-        captureEvent(GSCaptureEvent::Gif, nullptr, 0u, data, sizeBytes);
+    {
+        // a token (PS2X_RWGPU=2) recorded as the object it stands for: replayable without the guest meshes
+        static thread_local std::vector<uint8_t> expanded;
+        const rwobj::RwObjectHeader *token = rwobj::match(data, sizeBytes);
+        if (token && (token->flags & rwobj::FMesh) && rwobj::expand(data, *token, expanded))
+            captureEvent(GSCaptureEvent::Gif, nullptr, 0u, expanded.data(), static_cast<uint32_t>(expanded.size()));
+        else
+            captureEvent(GSCaptureEvent::Gif, nullptr, 0u, data, sizeBytes);
+    }
 
     // Optional bounded packet capture for comparing the guest DMA stream with
     // an emulator GS dump. gstrace arms it together with the register history.

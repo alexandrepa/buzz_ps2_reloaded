@@ -32,7 +32,7 @@ namespace buzz::rwrender
     public:
         struct Stats
         {
-            uint64_t draws = 0, vertices = 0, meshHits = 0, meshMisses = 0, uploadBytes = 0, meshes = 0;
+            uint64_t draws = 0, vertices = 0, meshHits = 0, meshMisses = 0, uploadBytes = 0, meshes = 0, streamed = 0;
             uint64_t timedDraws = 0, gpuNs = 0; // GL_TIME_ELAPSED of each draw (none on GLES without the extension)
         };
         ObjectRenderer();

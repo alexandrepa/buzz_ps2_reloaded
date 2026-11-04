@@ -1115,15 +1115,30 @@ namespace
                 ++nLights;
             }
         }
-        const uint32_t bytes = rwobj::packetBytes(itop, nLights);
+        // PS2X_RWGPU=2: a batch of a guest mesh read by rw_hooks (same positions, its own UVs and colours) goes as a
+        // token, without its vertices
+        uint32_t mesh = rwobj::g_findMesh && !prog.skin && !uvs ? rwobj::g_findMesh(rwobj::xyzHash(vd + vtop * 16u, itop, 64u), itop) : 0u;
+        // same UVs (a previous pass of the batch may have animated them in place) and base colours
+        if (const rwobj::RwObjectVertex *mv = mesh ? rwobj::g_mesh(mesh, itop) : nullptr)
+            for (uint32_t k = 0; k < itop && mesh; ++k)
+            {
+                int32_t c[4];
+                std::memcpy(c, d + ((top + 4u * k + 2u) & 0x3FFu) * 16u, 16);
+                if (std::memcmp(vd + ((vtop + 4u * k + 1u) & 0x3FFu) * 16u, mv[k].uv, 8) != 0 || static_cast<float>(c[0]) != mv[k].col[0] ||
+                    static_cast<float>(c[1]) != mv[k].col[1] || static_cast<float>(c[2]) != mv[k].col[2] || static_cast<float>(c[3]) != mv[k].col[3])
+                    mesh = 0u;
+            }
+        const uint16_t meshFlag = mesh ? rwobj::FMesh : 0u;
+        const uint32_t bytes = rwobj::packetBytes(itop, nLights, meshFlag);
         o.resize(bytes);
         rwobj::writeCarrierTag(o.data(), bytes);
         rwobj::RwObjectHeader h{};
+        h.source = mesh;
         h.magic = rwobj::kMagic;
         h.version = rwobj::kVersion;
         h.nVerts = itop;
         h.nLights = nLights;
-        h.flags = static_cast<uint16_t>((lit ? rwobj::FLit : 0u) | (fx.storesTransformed ? rwobj::FFog : 0u));
+        h.flags = static_cast<uint16_t>((lit ? rwobj::FLit : 0u) | (fx.storesTransformed ? rwobj::FFog : 0u) | meshFlag);
         __m128i tag = _mm_insert_epi32(ldi(d, 0x3fa), static_cast<int>(0x8000u | itop), 0);
         _mm_storeu_si128(reinterpret_cast<__m128i *>(&h.tagLo), tag);
         _mm_storeu_ps(h.m[0], fx.vf28);
@@ -1141,6 +1156,8 @@ namespace
         at += sizeof(h);
         std::memcpy(at, lights, nLights * sizeof(rwobj::RwObjectLight));
         at += nLights * sizeof(rwobj::RwObjectLight);
+        if (mesh)
+            return true;
         const V inv128 = _mm_set1_ps(0.0078125f);
         for (uint32_t k = 0; k < itop; ++k, at += sizeof(rwobj::RwObjectVertex))
         {
