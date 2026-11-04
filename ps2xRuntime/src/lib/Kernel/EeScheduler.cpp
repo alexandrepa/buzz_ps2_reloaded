@@ -39,7 +39,7 @@ namespace
 }
 
 void buzzWatchCheck(const uint8_t *rdram, const char *where, uint32_t info);
-namespace buzz { uint64_t g_checkpointTransfers = 0; uint64_t g_idleSkippedCycles = 0; uint64_t g_vblHandlerStarts = 0, g_vblHandlerA0Bad = 0; extern std::atomic<uint64_t> g_gsFinishCount; extern std::atomic<uint64_t> g_gsDrainNs; extern std::atomic<uint64_t> g_vu1Pairs; extern std::atomic<uint64_t> g_vu1Ns; extern std::atomic<uint64_t> g_vu1Cycles, g_vu1Runs; extern std::atomic<uint64_t> g_gsBusyNs; std::atomic<uint64_t> g_eeWaitNs{0}; std::atomic<uint32_t> g_pcTraceArm{0}; }
+namespace buzz { uint64_t g_checkpointTransfers = 0; uint64_t g_idleSkippedCycles = 0; uint64_t g_vblHandlerStarts = 0, g_vblHandlerA0Bad = 0; extern std::atomic<uint64_t> g_gsFinishCount; extern std::atomic<uint64_t> g_gsDrainNs; extern std::atomic<uint64_t> g_vu1Pairs; extern std::atomic<uint64_t> g_vu1Ns; extern std::atomic<uint64_t> g_vu1Cycles, g_vu1Runs; extern std::atomic<uint64_t> g_gsBusyNs; extern std::atomic<uint64_t> g_vuWorkerBusyNs, g_vuWorkerSpinNs, g_vuWorkerJobs, g_vuWorkerSleeps; std::atomic<uint64_t> g_eeWaitNs{0}; std::atomic<uint32_t> g_pcTraceArm{0}; }
 
 namespace
 {
@@ -2166,6 +2166,16 @@ void EeScheduler::processEvent(const EeEvent &event)
             const uint64_t busyNs = buzz::g_gsBusyNs.load(std::memory_order_relaxed);
             std::fprintf(stderr, "gs-busy=%.0f%% ", 100.0 * static_cast<double>(busyNs - s_lastBusy) * 1e-9 / seconds);
             s_lastBusy = busyNs;
+            static uint64_t s_lastVuwBusy = 0, s_lastVuwSpin = 0, s_lastVuwJobs = 0, s_lastVuwSleeps = 0;
+            const uint64_t vuwBusy = buzz::g_vuWorkerBusyNs.load(std::memory_order_relaxed);
+            const uint64_t vuwSpin = buzz::g_vuWorkerSpinNs.load(std::memory_order_relaxed);
+            const uint64_t vuwJobs = buzz::g_vuWorkerJobs.load(std::memory_order_relaxed);
+            const uint64_t vuwSleeps = buzz::g_vuWorkerSleeps.load(std::memory_order_relaxed);
+            std::fprintf(stderr, "vuw-busy=%.1f%% vuw-spin=%.1f%% vuw-jobs/s=%.0f vuw-sleeps/s=%.0f ",
+                         100.0 * static_cast<double>(vuwBusy - s_lastVuwBusy) * 1e-9 / seconds,
+                         100.0 * static_cast<double>(vuwSpin - s_lastVuwSpin) * 1e-9 / seconds,
+                         static_cast<double>(vuwJobs - s_lastVuwJobs) / seconds, static_cast<double>(vuwSleeps - s_lastVuwSleeps) / seconds);
+            s_lastVuwBusy = vuwBusy; s_lastVuwSpin = vuwSpin; s_lastVuwJobs = vuwJobs; s_lastVuwSleeps = vuwSleeps;
             static uint64_t s_lastCycles = 0, s_lastRuns = 0;
             const uint64_t vuCycles = buzz::g_vu1Cycles.load(std::memory_order_relaxed);
             const uint64_t vuRuns = buzz::g_vu1Runs.load(std::memory_order_relaxed);

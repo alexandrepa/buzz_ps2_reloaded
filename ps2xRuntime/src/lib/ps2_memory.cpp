@@ -1885,7 +1885,9 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
 }
 
 // ---------------------------------------------------------------- buzz-native MTVU
-namespace buzz { extern bool g_gsAsyncAllowed; std::atomic<uint64_t> g_vuWorkerBusyNs{0}; }
+namespace buzz { extern bool g_gsAsyncAllowed; std::atomic<uint64_t> g_vuWorkerBusyNs{0};
+// VuWorker between jobs (PS2X_VSYNC_LOG): spinning, jobs, and jobs that found it asleep
+std::atomic<uint64_t> g_vuWorkerSpinNs{0}, g_vuWorkerJobs{0}, g_vuWorkerSleeps{0}; }
 
 // buzz-native: buffers for the DMA chains the EE gathers (copied out of its memory at the kick), handed back by the
 // worker once processed: grown by insert, a fresh vector was reallocated and copied several times per chain
@@ -1990,9 +1992,16 @@ struct PS2Memory::VuWorker
                 if (jobs.empty() && !stop)
                 {
                     lock.unlock();
-                    for (int i = 0; i < kSpin && queued.load(std::memory_order_acquire) == 0u &&
-                                    !stopping.load(std::memory_order_relaxed); ++i)
+                    const auto spinStart = std::chrono::steady_clock::now();
+                    int i = 0;
+                    for (; i < kSpin && queued.load(std::memory_order_acquire) == 0u &&
+                           !stopping.load(std::memory_order_relaxed); ++i)
                         _mm_pause();
+                    buzz::g_vuWorkerSpinNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                         std::chrono::steady_clock::now() - spinStart).count()),
+                                                     std::memory_order_relaxed);
+                    if (i == kSpin)
+                        buzz::g_vuWorkerSleeps.fetch_add(1u, std::memory_order_relaxed);
                     lock.lock();
                 }
                 cv.wait(lock, [&] { return !jobs.empty() || stop; });
@@ -2005,6 +2014,7 @@ struct PS2Memory::VuWorker
                 idle.store(false, std::memory_order_relaxed);
             }
             idleCv.notify_all();
+            buzz::g_vuWorkerJobs.fetch_add(1u, std::memory_order_relaxed);
             const auto start = std::chrono::steady_clock::now();
             std::vector<PendingTransfer> none;
             if (g_vuCaptureArmed.load(std::memory_order_relaxed))
