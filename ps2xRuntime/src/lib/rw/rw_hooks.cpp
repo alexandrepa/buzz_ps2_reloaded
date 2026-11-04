@@ -3,6 +3,11 @@
 // The registry holds the batches of every mesh drawn so far (rw_mesh.h), found by the hash of their positions
 // (rw_native, VuWorker thread) and by their identifier (GPU backend, GS frontend). It only grows: a batch's
 // identifier stays valid, and a resource entry the game frees and reuses for another mesh just adds new batches.
+// PS2X_RWGPU=3: the bridge callbacks of GenericPER meshes also mark their instance data; when the game starts the VIF1
+// DMA, the call of marked instance data goes as a marker of the mesh (gs_rw_object.h, g_meshBatches): no vertex upload,
+// no VU1 program, rw_native draws the mesh's batches as tokens from the VU constants (PS2X_RWTOKEN_VERIFY=1 keeps the
+// call and only checks). Not in the bridge's own packet: RenderWare builds it in scratchpad halves that may already
+// have left for RAM when the callback returns.
 #include "rw_hooks.h"
 #include "rw_mesh.h"
 #include "rw_trace_format.h"
@@ -27,6 +32,7 @@ namespace
 
     std::shared_mutex g_mutex;
     std::deque<Entry> g_entries;                        // identifier - 1
+    std::deque<std::vector<rwobj::MeshBatch>> g_meshTable; // mesh - 1: its batches
     std::unordered_multimap<uint64_t, uint32_t> g_byXyz; // hash of the positions -> identifier
     uint64_t g_bytes = 0;
     constexpr uint64_t kBudget = 96ull << 20;
@@ -34,9 +40,20 @@ namespace
     // EE thread only
     PS2Runtime *g_rt = nullptr;
     std::unordered_map<uint32_t, PS2Runtime::RecompiledFunction> g_original;
-    std::unordered_map<uint64_t, bool> g_seen; // (resource entry, chain) -> decoded
+    std::unordered_map<uint64_t, uint32_t> g_seen; // (resource entry, chain) -> mesh, 0: not decoded
     std::atomic<uint64_t> g_found{0}, g_missed{0};
     uint32_t g_meshes = 0, g_failed = 0;
+
+    // PS2X_RWGPU=3
+    constexpr uint32_t kMeshBridge = 0x003be358u, kMatfxBridge = 0x003963a8u, kUvaBridge = 0x00396cd0u; // rw_trace_format.h
+    int g_tokenMode = 0; // 1: markers, 2: verify (the call stays)
+    // instance data (DMA chain) -> its mesh when the bridges that call it are GenericPER ones, 0 for good once a Uva
+    // bridge calls it too (its Matfx pass reads the UVs the Uva pass animated in VU memory); under g_mutex
+    std::unordered_map<uint32_t, uint32_t> g_marked;
+    enum TokenReason { TMarked, TBridge, TUva, TUnknown, TCount };
+    const char *kTokenReasonNames[TCount] = {"marked", "bridge", "uva", "unknown-mesh"};
+    uint64_t g_tokenReasons[TCount] = {}; // EE thread
+    std::atomic<uint64_t> g_callsMarked{0}, g_callCodes{0};
 
     uint32_t findMesh(uint64_t hash, uint32_t nVerts)
     {
@@ -60,31 +77,84 @@ namespace
         return g_entries[source - 1u].verts.data(); // stable: entries are never moved nor changed
     }
 
-    void registerEntry(const Mem &m, uint32_t entry)
+    const rwobj::MeshBatch *meshBatches(uint32_t mesh, uint32_t &count)
     {
-        const uint32_t chain = m.r32(entry + buzz::rwmesh::kResEntryHeader + buzz::rwmesh::kHeaderData);
+        std::shared_lock<std::shared_mutex> lock(g_mutex);
+        if (!mesh || mesh > g_meshTable.size())
+            return nullptr;
+        count = static_cast<uint32_t>(g_meshTable[mesh - 1u].size());
+        return g_meshTable[mesh - 1u].data(); // stable as the entries
+    }
+
+    // the mesh of the resource entry (decoded the first time), 0 if not in the Generic layout; chain: its instance data
+    uint32_t registerEntry(const Mem &m, uint32_t entry, uint32_t &chain)
+    {
+        chain = m.r32(entry + buzz::rwmesh::kResEntryHeader + buzz::rwmesh::kHeaderData);
         const uint64_t key = (static_cast<uint64_t>(entry) << 32) | chain;
-        if (!chain || g_seen.count(key))
-            return;
+        if (!chain)
+            return 0;
+        if (const auto it = g_seen.find(key); it != g_seen.end())
+            return it->second;
         static thread_local buzz::rwmesh::Mesh decoded;
         const bool ok = g_bytes < kBudget && buzz::rwmesh::decode([&](uint32_t a, uint32_t n) { return m.at(a, n); }, chain, decoded) &&
                         decoded.layout == buzz::rwmesh::Layout::Generic;
-        g_seen[key] = ok;
         if (!ok)
         {
+            g_seen[key] = 0;
             ++g_failed;
-            return;
+            return 0;
         }
         ++g_meshes;
         std::unique_lock<std::shared_mutex> lock(g_mutex);
+        std::vector<rwobj::MeshBatch> batches;
         for (const buzz::rwmesh::Batch &b : decoded.batches)
         {
             Entry &e = g_entries.emplace_back();
             e.verts.assign(decoded.verts.begin() + b.first, decoded.verts.begin() + b.first + b.count);
             g_bytes += b.count * sizeof(rwobj::RwObjectVertex);
-            g_byXyz.emplace(rwobj::xyzHash(reinterpret_cast<const uint8_t *>(e.verts.data()), b.count, sizeof(rwobj::RwObjectVertex)),
-                            static_cast<uint32_t>(g_entries.size()));
+            const uint32_t id = static_cast<uint32_t>(g_entries.size());
+            g_byXyz.emplace(rwobj::xyzHash(reinterpret_cast<const uint8_t *>(e.verts.data()), b.count, sizeof(rwobj::RwObjectVertex)), id);
+            rwobj::MeshBatch mb{id, b.count, {3.4e38f, 3.4e38f, 3.4e38f}, {-3.4e38f, -3.4e38f, -3.4e38f}};
+            for (const rwobj::RwObjectVertex &v : e.verts)
+                for (int i = 0; i < 3; ++i)
+                    mb.lo[i] = std::min(mb.lo[i], v.pos[i]), mb.hi[i] = std::max(mb.hi[i], v.pos[i]);
+            batches.push_back(mb);
         }
+        g_meshTable.push_back(std::move(batches));
+        const uint32_t mesh = static_cast<uint32_t>(g_meshTable.size());
+        g_seen[key] = mesh;
+        return mesh;
+    }
+
+    // VIF1 DMA (EE thread, ps2_memory.cpp): a CALL of instance data the bridges marked, whose VIF codes only set the
+    // double buffer (BASE, OFFSET) or wait (NOP, FLUSH*), which the VU1 running synchronously does not need, goes as
+    // the mesh's marker instead (codes: ITOP, MSCAL; verify: the call stays)
+    bool callMarker(uint32_t target, const uint8_t *codes, uint32_t out[2], bool &keepCall)
+    {
+        uint32_t mesh = 0;
+        {
+            std::shared_lock<std::shared_mutex> lock(g_mutex);
+            const auto it = g_marked.find(target);
+            if (it == g_marked.end() || !it->second)
+                return false;
+            mesh = it->second;
+        }
+        for (int i = 0; i < 2; ++i)
+        {
+            uint32_t code;
+            std::memcpy(&code, codes + 4 * i, 4);
+            const uint32_t cmd = (code >> 24) & 0x7Fu;
+            if (cmd != 0x00u && cmd != 0x02u && cmd != 0x03u && cmd != 0x10u && cmd != 0x11u && cmd != 0x13u)
+            {
+                g_callCodes.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+        }
+        out[0] = 0x04000000u | (mesh & 0x3FFu);
+        out[1] = 0x14000000u | rwobj::kTokenMscal | (g_tokenMode == 2 ? rwobj::kTokenVerify : 0u) | (mesh >> 10);
+        keepCall = g_tokenMode == 2;
+        g_callsMarked.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
     void report()
@@ -98,6 +168,15 @@ namespace
         std::fprintf(stderr, "[rwhooks] %u meshes (%u not decoded), %zu batches, %.1f MB | batches as tokens %llu, not found %llu (%.1f%%)\n",
                      g_meshes, g_failed, g_entries.size(), g_bytes / 1048576.0, static_cast<unsigned long long>(found),
                      static_cast<unsigned long long>(missed), 100.0 * found / std::max<uint64_t>(1, found + missed));
+        if (g_tokenMode)
+        {
+            char line[256];
+            int n = 0;
+            for (int i = 0; i < TCount; ++i)
+                n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu", kTokenReasonNames[i], static_cast<unsigned long long>(g_tokenReasons[i]));
+            std::fprintf(stderr, "[rwhooks] bridge calls:%s | DMA calls as markers %llu, kept for their VIF codes %llu\n", line,
+                         static_cast<unsigned long long>(g_callsMarked.load()), static_cast<unsigned long long>(g_callCodes.load()));
+        }
     }
 
     // a PS2All bridge callback(RxPS2AllPipeData *): the mesh's resource entry, then the callback
@@ -113,10 +192,27 @@ namespace
         const PS2Runtime::RecompiledFunction original = it->second;
         const Mem m{rdram, g_rt->memory().getScratchpad()};
         const uint32_t pipeData = getRegU32(ctx, 4);
+        uint32_t mesh = 0, chain = 0;
         if (const uint32_t ref = m.r32(pipeData + 0x30))
             if (const uint32_t entry = m.r32(ref))
-                registerEntry(m, entry);
+                mesh = registerEntry(m, entry, chain);
         report();
+        if (!g_tokenMode)
+        {
+            original(rdram, ctx, runtime);
+            return;
+        }
+        const TokenReason why = pc == kUvaBridge ? TUva : pc != kMeshBridge && pc != kMatfxBridge ? TBridge : !mesh ? TUnknown : TMarked;
+        ++g_tokenReasons[why];
+        if (chain && (why == TMarked || why == TUva))
+        {
+            std::unique_lock<std::shared_mutex> lock(g_mutex);
+            const auto [it, added] = g_marked.try_emplace(chain, why == TMarked ? mesh : 0u);
+            if (why == TUva)
+                it->second = 0;
+            else if (it->second)
+                it->second = mesh;
+        }
         original(rdram, ctx, runtime);
     }
 }
@@ -139,6 +235,13 @@ namespace buzz::rwhooks
         }
         rwobj::g_findMesh = &findMesh;
         rwobj::g_mesh = &mesh;
-        std::fprintf(stderr, "[rwhooks] %zu rappels PS2All interposés : maillages invités en jetons\n", g_original.size());
+        if (std::atoi(env) >= 3)
+        {
+            g_tokenMode = std::getenv("PS2X_RWTOKEN_VERIFY") && std::atoi(std::getenv("PS2X_RWTOKEN_VERIFY")) != 0 ? 2 : 1;
+            rwobj::g_meshBatches = &meshBatches;
+            g_callMarker = &callMarker;
+        }
+        std::fprintf(stderr, "[rwhooks] %zu rappels PS2All interposés : maillages invités en jetons%s\n", g_original.size(),
+                     g_tokenMode == 1 ? ", marqueurs au pont (sans VIF ni VU1)" : g_tokenMode == 2 ? ", marqueurs vérifiés" : "");
     }
 }

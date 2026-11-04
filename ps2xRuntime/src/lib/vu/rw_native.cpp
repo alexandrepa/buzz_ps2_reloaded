@@ -14,6 +14,8 @@
 // runs on the VU1. Reference model and microcode
 // walk-through: tools/rwnative/generic_ref.py.
 // On by default; PS2X_RWNATIVE=0 disables it, 2 also runs the VU1 and compares every batch (counts printed every 10 s).
+// PS2X_RWGPU=3: an MSCAL beyond the code memory is the marker of a guest mesh whose instance data was not sent
+// (rw/rw_hooks.cpp, gs_rw_object.h): its batches become tokens, culled ones nothing, the others run from the registry.
 #pragma GCC optimize("fp-contract=off")
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_memory.h"
@@ -27,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <vector>
 
@@ -326,6 +329,31 @@ namespace
     // uvs: the UV transform pass's results for UvaPER (null: the uvs in memory)
     // vd, vtop: where the vertices are read (d, top; for a skinned program, the vertices the skinning pass leaves, with
     // their colours and normals already floats)
+    // the setup (0x0000..0x0130): object -> clip rows (vf28..vf31) and screen offset (vf2) from the constants
+    inline void setupFromMemory(const uint8_t *d, V &m0, V &m1, V &m2, V &m3, V &off)
+    {
+        const V cam = ld(d, 0x3f7);
+        m0 = setLane(ld(d, 0x3f0), 2, 0.0f), m1 = setLane(ld(d, 0x3f1), 2, 0.0f), m2 = setLane(ld(d, 0x3f2), 2, 0.0f);
+        m3 = setLane(ld(d, 0x3f3), 2, 1.0f);
+        const V half = _mm_set1_ps(0.5f);
+        const V h0 = mul(bc(m0, 3), half), h1 = mul(bc(m1, 3), half), h2 = mul(bc(m2, 3), half), h3 = mul(bc(m3, 3), half);
+        m0 = _mm_blend_ps(m0, mul(sub(m0, h0), cam), 0x3);
+        m1 = _mm_blend_ps(m1, mul(sub(m1, h1), cam), 0x3);
+        m2 = _mm_blend_ps(m2, mul(sub(m2, h2), cam), 0x3);
+        m3 = _mm_blend_ps(m3, sub(m3, h3), 0x3);
+        m3 = _mm_blend_ps(m3, mul(m3, cam), 0x7);
+        off = ld(d, 0x3f8);
+        off = _mm_blend_ps(off, add(off, ld(d, 0x3f9)), 0x3);
+        off = setLane(off, 3, 0.0f);
+    }
+
+    // the variant of an MSCAL 0 from the switch word (q3ff.x): 422, 608, 987, or 0 (left to the VU1)
+    inline int switchVariant(const uint8_t *d)
+    {
+        const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(ldi(d, 0x3ff))) & 0xFFFFu;
+        return (sw & 3u) == 0u ? 422 : (sw & 0xEu) == 0xAu ? 608 : (sw & 0xEu) == 0xEu ? 987 : 0;
+    }
+
     Outcome generic(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, uint8_t *packet, SideEffects &fx,
                     Reason &why, const Continuation *cont, std::vector<uint8_t> *clipOut, const V *uvs,
                     const uint8_t *vd, uint32_t vtop, V *colOut = nullptr)
@@ -343,17 +371,7 @@ namespace
             variant = prog.gem ? (raw == 444 ? 422 : raw == 646 ? 608 : 0) : raw - prog.variantBase;
         }
         else
-        {
-            const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(ldi(d, 0x3ff))) & 0xFFFFu;
-            if ((sw & 3u) == 0u)
-                variant = 422;
-            else if ((sw & 0xEu) == 0xAu)
-                variant = 608;
-            else if ((sw & 0xEu) == 0xEu)
-                variant = 987; // same clip test and unclipped loop as 608 (its UV load keeps W, which GIF ST ignores)
-            else
-                variant = 0;
-        }
+            variant = switchVariant(d); // 987: same clip test and unclipped loop as 608 (its UV load keeps W, which GIF ST ignores)
         if (variant != 422 && variant != 608 && (variant != 987 || prog.gem))
         {
             why = RSwitch;
@@ -487,19 +505,7 @@ namespace
         }
         else
         {
-            const V cam = ld(d, 0x3f7);
-            m0 = setLane(ld(d, 0x3f0), 2, 0.0f), m1 = setLane(ld(d, 0x3f1), 2, 0.0f), m2 = setLane(ld(d, 0x3f2), 2, 0.0f);
-            m3 = setLane(ld(d, 0x3f3), 2, 1.0f);
-            const V half = _mm_set1_ps(0.5f);
-            const V h0 = mul(bc(m0, 3), half), h1 = mul(bc(m1, 3), half), h2 = mul(bc(m2, 3), half), h3 = mul(bc(m3, 3), half);
-            m0 = _mm_blend_ps(m0, mul(sub(m0, h0), cam), 0x3);
-            m1 = _mm_blend_ps(m1, mul(sub(m1, h1), cam), 0x3);
-            m2 = _mm_blend_ps(m2, mul(sub(m2, h2), cam), 0x3);
-            m3 = _mm_blend_ps(m3, sub(m3, h3), 0x3);
-            m3 = _mm_blend_ps(m3, mul(m3, cam), 0x7);
-            off = ld(d, 0x3f8);
-            off = _mm_blend_ps(off, add(off, ld(d, 0x3f9)), 0x3);
-            off = setLane(off, 3, 0.0f);
+            setupFromMemory(d, m0, m1, m2, m3, off);
         }
         const V one = _mm_set1_ps(1.0f);
         fx.vf28 = m0;
@@ -1064,8 +1070,9 @@ namespace
 
     // The object of a batch generic() drew (Drawn), from the same inputs: fx holds the setup registers it used.
     // Run with the VU rounding mode set (the per-batch light constants are computed as the VU1 does).
+    // token: the batch of a guest mesh drawn from a marker (PS2X_RWGPU=3): its source, no vertex data (vd unused)
     bool objectPacket(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, const uint8_t *vd, uint32_t vtop,
-                      const V *uvs, const SideEffects &fx, std::vector<uint8_t> &o)
+                      const V *uvs, const SideEffects &fx, std::vector<uint8_t> &o, uint32_t token = 0u)
     {
         rwobj::RwObjectLight lights[24];
         uint32_t nLights = 0;
@@ -1117,9 +1124,11 @@ namespace
         }
         // PS2X_RWGPU=2: a batch of a guest mesh read by rw_hooks (same positions, its own UVs and colours) goes as a
         // token, without its vertices
-        uint32_t mesh = rwobj::g_findMesh && !prog.skin && !uvs ? rwobj::g_findMesh(rwobj::xyzHash(vd + vtop * 16u, itop, 64u), itop) : 0u;
+        uint32_t mesh = token                                       ? token
+                        : rwobj::g_findMesh && !prog.skin && !uvs ? rwobj::g_findMesh(rwobj::xyzHash(vd + vtop * 16u, itop, 64u), itop)
+                                                                  : 0u;
         // same UVs (a previous pass of the batch may have animated them in place) and base colours
-        if (const rwobj::RwObjectVertex *mv = mesh ? rwobj::g_mesh(mesh, itop) : nullptr)
+        if (const rwobj::RwObjectVertex *mv = mesh && !token ? rwobj::g_mesh(mesh, itop) : nullptr)
             for (uint32_t k = 0; k < itop && mesh; ++k)
             {
                 int32_t c[4];
@@ -1174,6 +1183,134 @@ namespace
     }
 }
 
+namespace
+{
+    // PS2X_RWGPU=3: a marker of a guest mesh (gs_rw_object.h, kTokenMscal) in place of its instance data. Each batch,
+    // with the constants the setup and the bridge uploaded: a token if the batch is wholly inside the clip volume
+    // (the 8 corners of its bounds; switch 422 always), nothing if wholly outside one of its planes, else its vertices
+    // written at TOP 0 from the registry and the batch run as an MSCAL 0 (natively or on the VU1: clipping).
+    enum class TokenPlan : uint8_t
+    {
+        Token,
+        Cull,
+        Run,
+    };
+    struct TokenStats
+    {
+        std::atomic<uint64_t> markers{0}, tokens{0}, culled{0}, run{0}, lost{0}, verifyOk{0}, verifyBad{0}, verifyStale{0}, verifyStaleRun{0};
+    };
+    TokenStats g_tokenStats;
+    struct Expected // PS2X_RWTOKEN_VERIFY: what the marker planned for the next batch the instance data runs
+    {
+        TokenPlan plan;
+        std::vector<uint8_t> packet;
+    };
+    thread_local std::deque<Expected> g_expected;
+
+    void tokenReport()
+    {
+        static auto s_last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - s_last < std::chrono::seconds(10))
+            return;
+        s_last = now;
+        const TokenStats &t = g_tokenStats;
+        std::fprintf(stderr, "[rwnative] markers=%llu: batches as tokens %llu, culled %llu, run %llu, lost %llu (verify: same %llu, differing %llu, unchecked %llu and %llu planned to run)\n",
+                     static_cast<unsigned long long>(t.markers.load()), static_cast<unsigned long long>(t.tokens.load()),
+                     static_cast<unsigned long long>(t.culled.load()), static_cast<unsigned long long>(t.run.load()),
+                     static_cast<unsigned long long>(t.lost.load()), static_cast<unsigned long long>(t.verifyOk.load()),
+                     static_cast<unsigned long long>(t.verifyBad.load()), static_cast<unsigned long long>(t.verifyStale.load()),
+                     static_cast<unsigned long long>(t.verifyStaleRun.load()));
+    }
+
+    // with the VU rounding mode set
+    TokenPlan planToken(const Program *prog, const uint8_t *d, const rwobj::MeshBatch &b, SideEffects &fx, std::vector<uint8_t> &o)
+    {
+        const int variant = switchVariant(d);
+        if (prog != &kPrograms[0] || variant == 0 || lane(ld(d, 0x3fc), 3) != 0.0f || b.nVerts == 0u)
+            return TokenPlan::Run;
+        V m0, m1, m2, m3, off;
+        setupFromMemory(d, m0, m1, m2, m3, off);
+        fx.vf28 = m0, fx.vf29 = m1, fx.vf30 = m2, fx.vf31 = m3, fx.vf2 = off;
+        fx.variant = static_cast<uint32_t>(variant);
+        fx.storesTransformed = variant != 422;
+        if (variant != 422)
+        {
+            // generic()'s clip test (variant 608) on the corners: the clip volume is convex
+            const V fd = ld(d, 0x3fd), fe = ld(d, 0x3fe), one = _mm_set1_ps(1.0f);
+            const V cs = _mm_setr_ps(lane(fd, 1), lane(fe, 1), lane(fe, 2), 1.0f);
+            uint32_t andFlags = 63u, orFlags = 0u;
+            for (int c = 0; c < 8; ++c)
+            {
+                const V p = _mm_setr_ps((c & 1) ? b.hi[0] : b.lo[0], (c & 2) ? b.hi[1] : b.lo[1], (c & 4) ? b.hi[2] : b.lo[2], 1.0f);
+                V acc = mul(m3, one);
+                acc = _mm_blend_ps(acc, madd(m0, bc(p, 0), acc), 0xB);
+                acc = _mm_blend_ps(acc, madd(m1, bc(p, 1), acc), 0xB);
+                const V v3 = setLane(madd(m2, bc(p, 2), acc), 2, 0.0f);
+                V k = mul(v3, cs);
+                k = setLane(k, 2, lane(madd(bc(cs, 2), bc(v3, 3), _mm_set1_ps(lane(fd, 2))), 0));
+                const uint32_t f = clipFlags(k);
+                andFlags &= f;
+                orFlags |= f;
+            }
+            if (andFlags != 0u)
+                return TokenPlan::Cull;
+            if (orFlags != 0u)
+                return TokenPlan::Run;
+        }
+        return objectPacket(*prog, d, 0u, b.nVerts, nullptr, 0u, nullptr, fx, o, b.source) ? TokenPlan::Token : TokenPlan::Run;
+    }
+
+    // the batch's input as the instance data's unpacks leave it at TOP (xyz, uv, rgba, normal; w lanes kept)
+    bool writeBatchInput(uint8_t *d, uint32_t top, const rwobj::MeshBatch &b)
+    {
+        const rwobj::RwObjectVertex *v = rwobj::g_mesh ? rwobj::g_mesh(b.source, b.nVerts) : nullptr;
+        if (!v || top + 4u * b.nVerts > 0x3c3u)
+            return false;
+        for (uint32_t k = 0; k < b.nVerts; ++k)
+        {
+            uint8_t *q = d + (top + 4u * k) * 16u;
+            std::memcpy(q, v[k].pos, 12);
+            std::memcpy(q + 16, v[k].uv, 8);
+            const int32_t c[4] = {static_cast<int32_t>(v[k].col[0]), static_cast<int32_t>(v[k].col[1]), static_cast<int32_t>(v[k].col[2]),
+                                  static_cast<int32_t>(v[k].col[3])};
+            std::memcpy(q + 32, c, 16);
+            const int32_t n[3] = {static_cast<int32_t>(std::lround(v[k].nrm[0] * 128.0f)), static_cast<int32_t>(std::lround(v[k].nrm[1] * 128.0f)),
+                                  static_cast<int32_t>(std::lround(v[k].nrm[2] * 128.0f))};
+            std::memcpy(q + 48, n, 12);
+        }
+        return true;
+    }
+
+    // verify: the next expected batch against what the instance data's batch gave
+    void checkExpected(Outcome outcome, bool asObject, const std::vector<uint8_t> &obj)
+    {
+        if (g_expected.empty())
+            return;
+        const Expected e = std::move(g_expected.front());
+        g_expected.pop_front();
+        bool same = e.plan == TokenPlan::Run || (e.plan == TokenPlan::Cull && outcome == Culled);
+        if (e.plan == TokenPlan::Token && outcome == Drawn && asObject)
+        {
+            const auto *a = rwobj::match(e.packet.data(), static_cast<uint32_t>(e.packet.size()));
+            const auto *b = rwobj::match(obj.data(), static_cast<uint32_t>(obj.size()));
+            rwobj::RwObjectHeader ha, hb;
+            if (a && b)
+            {
+                ha = *a, hb = *b;
+                ha.flags &= ~rwobj::FMesh, hb.flags &= ~rwobj::FMesh;
+                ha.source = hb.source = 0;
+                same = std::memcmp(&ha, &hb, sizeof(ha)) == 0 &&
+                       std::memcmp(a + 1, b + 1, a->nLights * sizeof(rwobj::RwObjectLight)) == 0;
+            }
+        }
+        (same ? g_tokenStats.verifyOk : g_tokenStats.verifyBad).fetch_add(1);
+        if (!same && g_tokenStats.verifyBad.load() <= 8)
+            std::fprintf(stderr, "[rwnative] TOKEN MISMATCH planned %d, batch outcome %d (object %d)\n", static_cast<int>(e.plan),
+                         static_cast<int>(outcome), asObject ? 1 : 0);
+    }
+}
+
 #define applySetupState(vu, vuData, fx, drawn, out, other)                                                              \
     do                                                                                                                  \
     {                                                                                                                   \
@@ -1190,9 +1327,111 @@ namespace
         std::memcpy((vuData) + 0x3ff * 16 + 4, &v12, 4);                                                                \
     } while (0)
 
+namespace
+{
+    // the program in VU1 code memory, identified once per code upload (VuWorker thread)
+    const Program *residentProgram(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory)
+    {
+        static uint64_t s_generation = ~0ull;
+        static const Program *s_program = nullptr;
+        const uint64_t generation = memory->getVU1CodeGeneration();
+        if (generation != s_generation)
+        {
+            static CodeRef s_programCode[] = {{kPrograms[0].hash, kPrograms[0].span, ~0u, {}},
+                                              {kPrograms[1].hash, kPrograms[1].span, ~0u, {}},
+                                              {kPrograms[2].hash, kPrograms[2].span, ~0u, {}},
+                                              {kPrograms[3].hash, kPrograms[3].span, ~0u, {}}};
+            static_assert(sizeof(kPrograms) / sizeof(kPrograms[0]) == 4, "one CodeRef per program");
+            s_program = nullptr;
+            for (size_t i = 0; i < 4u && !s_program; ++i)
+                if (s_programCode[i].matches(vuCode, codeSize))
+                    s_program = &kPrograms[i];
+            s_generation = generation;
+        }
+        return s_program;
+    }
+}
+
 bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs,
                                  PS2Memory *memory, uint32_t startPC, uint32_t top, uint32_t itop, uint32_t maxCycles)
 {
+    // a marker of a guest mesh (PS2X_RWGPU=3): never run on the VU1, whatever happens
+    if (startPC >= rwobj::kTokenMscal * 8u && m_unit == Unit::VU1)
+    {
+        const uint32_t imm = startPC / 8u;
+        const uint32_t mesh = ((imm & 0x3FFFu) << 10) | (itop & 0x3FFu);
+        const bool verify = (imm & rwobj::kTokenVerify) != 0u;
+        uint32_t count = 0;
+        const rwobj::MeshBatch *batches = rwobj::g_meshBatches ? rwobj::g_meshBatches(mesh, count) : nullptr;
+        g_tokenStats.markers.fetch_add(1);
+        if (!batches || codeSize != 0x4000u || dataSize != 0x4000u || !memory)
+        {
+            g_tokenStats.lost.fetch_add(1);
+            tokenReport();
+            return true;
+        }
+        for (const Expected &e : g_expected) // batches planned by the previous marker that no batch run checked
+            (e.plan == TokenPlan::Run ? g_tokenStats.verifyStaleRun : g_tokenStats.verifyStale).fetch_add(1);
+        g_expected.clear();
+        const Program *prog = residentProgram(vuCode, codeSize, memory);
+        static thread_local std::vector<uint8_t> token;
+        static thread_local SideEffects tfx;
+        bool setupLeft = false; // the VU registers are those of a token's setup, not of a batch run after it
+        for (uint32_t k = 0; k < count; ++k)
+        {
+            const unsigned previousCsr = _mm_getcsr();
+            _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u); // round to zero, FTZ, DAZ
+            TokenPlan plan = planToken(prog, vuData, batches[k], tfx, token);
+            _mm_setcsr(previousCsr);
+            if (verify)
+            {
+                g_expected.push_back({plan, plan == TokenPlan::Token ? token : std::vector<uint8_t>{}});
+                continue;
+            }
+            if (plan == TokenPlan::Token)
+            {
+                // the previous program's packet first, as for a native batch
+                m_activeVuData = vuData;
+                m_activeVuDataSize = dataSize;
+                m_activeGs = &gs;
+                m_activeMemory = memory;
+                if (m_xgkick.active)
+                    advanceXgkickTo(m_xgkick.progressCycle + (1ull << 20));
+                if (m_xgkick.active)
+                    plan = TokenPlan::Run;
+            }
+            if (plan == TokenPlan::Token)
+            {
+                memory->submitGifPacket(GifPathId::Path1, token.data(), static_cast<uint32_t>(token.size()));
+                g_tokenStats.tokens.fetch_add(1);
+                setupLeft = true;
+            }
+            else if (plan == TokenPlan::Cull)
+            {
+                g_tokenStats.culled.fetch_add(1);
+                setupLeft = true;
+            }
+            else if (writeBatchInput(vuData, 0u, batches[k]))
+            {
+                execute(vuCode, codeSize, vuData, dataSize, gs, memory, 0u, 0u, batches[k].nVerts, maxCycles);
+                g_tokenStats.run.fetch_add(1);
+                setupLeft = false;
+            }
+            else
+                g_tokenStats.lost.fetch_add(1);
+        }
+        if (setupLeft)
+        {
+            // as after a culled batch: the setup's registers for a continuation, the program at its end
+            applySetupState(*this, vuData, tfx, false, prog->out, prog->other);
+            m_state.pc = prog->resumePc;
+            m_state.ebit = false;
+            m_state.haltAfterDelaySlot = false;
+            m_state.branchPending = false;
+        }
+        tokenReport();
+        return true;
+    }
     const int m = mode();
     if (m == 0 || m_unit != Unit::VU1 || codeSize != 0x4000u || dataSize != 0x4000u || !memory || m_reference)
         return false;
@@ -1378,23 +1617,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     static const bool s_loose = !(std::getenv("PS2X_VU1_STRICT") && std::atoi(std::getenv("PS2X_VU1_STRICT")) != 0);
     if (!s_loose)
         return false;
-    // identify the program once per code upload
-    static uint64_t s_generation = ~0ull;
-    static const Program *s_program = nullptr;
-    const uint64_t generation = memory->getVU1CodeGeneration();
-    if (generation != s_generation)
-    {
-        static CodeRef s_programCode[] = {{kPrograms[0].hash, kPrograms[0].span, ~0u, {}},
-                                          {kPrograms[1].hash, kPrograms[1].span, ~0u, {}},
-                                          {kPrograms[2].hash, kPrograms[2].span, ~0u, {}},
-                                          {kPrograms[3].hash, kPrograms[3].span, ~0u, {}}};
-        static_assert(sizeof(kPrograms) / sizeof(kPrograms[0]) == 4, "one CodeRef per program");
-        s_program = nullptr;
-        for (size_t i = 0; i < 4u && !s_program; ++i)
-            if (s_programCode[i].matches(vuCode, codeSize))
-                s_program = &kPrograms[i];
-        s_generation = generation;
-    }
+    const Program *s_program = residentProgram(vuCode, codeSize, memory);
     if (!s_program)
         return false;
     const Program &prog = *s_program;
@@ -1478,6 +1701,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     const bool asObject = outcome == Drawn && m != 2 && objectsWanted() &&
                           objectPacket(prog, vuData, top & 0x3FFu, itop & 0x3FFu, prog.skin ? skinned : vuData,
                                        prog.skin ? 0u : (top & 0x3FFu), prog.uvTransform ? uvs : nullptr, fx, objPacket);
+    checkExpected(outcome, asObject, objPacket); // PS2X_RWTOKEN_VERIFY: the batch a marker planned
     const auto skinStoresMatch = [&]()
     {
         for (uint32_t q = 0; prog.skin && q < 4u * (itop & 0x3FFu); ++q)

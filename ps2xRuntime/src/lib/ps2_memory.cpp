@@ -16,6 +16,7 @@ void noteChainSize(size_t size);
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_vu1.h"
 #include "ps2_log.h"
+#include "rw/rw_hooks.h"
 #include <atomic>
 #include "runtime/ps2_simd.h"
 #include <cstring>
@@ -1671,6 +1672,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         uint32_t dataAddr = 0;
                         bool hasPayload = (tagQwc > 0);
                         bool endChain = false;
+                        bool marked = false;
+                        uint32_t markerCodes[2];
 
                         switch (id)
                         {
@@ -1694,6 +1697,21 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                         case 5:
                             dataAddr = tagAddr + 16;
+                            // buzz-native: the call of a RenderWare mesh's instance data replaced by its marker
+                            // (rw/rw_hooks.h, PS2X_RWGPU=3): the tag's data, then the next tag, as a CNT
+                            if (channelBase == 0x10009000u && buzz::rwhooks::g_callMarker && transferTagData)
+                            {
+                                bool keepCall = false;
+                                if (buzz::rwhooks::g_callMarker(addr, tp + 8, markerCodes, keepCall))
+                                {
+                                    marked = true;
+                                    if (!keepCall)
+                                    {
+                                        tagAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
+                                        break;
+                                    }
+                                }
+                            }
                             {
                                 const uint32_t retAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
                                 if (asp == 0u)
@@ -1736,7 +1754,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                         }
 
-                        if (transferTagData)
+                        if (marked)
+                            appendChainBytes(chainBuf, reinterpret_cast<const uint8_t *>(markerCodes), 8u);
+                        else if (transferTagData)
                             appendVifTagData(currentTagAddr);
 
                         if (hasPayload)

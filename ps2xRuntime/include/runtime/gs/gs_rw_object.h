@@ -70,6 +70,18 @@ namespace rwobj
     // (any thread); and the vertices of a mesh (nullptr if unknown)
     inline uint32_t (*g_findMesh)(uint64_t xyzHash, uint32_t nVerts) = nullptr;
     inline const RwObjectVertex *(*g_mesh)(uint32_t source, uint32_t nVerts) = nullptr;
+
+    // PS2X_RWGPU=3: in place of the DMA call of a mesh's instance data (rw/rw_hooks.cpp), the VIF gets only two codes:
+    // ITOP (mesh & 0x3FF) and MSCAL (kTokenMscal | mesh >> 10, kTokenVerify: verify); no VU1 code lives there, so
+    // rw_native takes it as the mesh's batches, drawn from the VU constants the setup and the bridge uploaded. A mesh's batches, in the order of its instance data: their token source, vertex count and
+    // the bounds of their positions (nullptr if the mesh is unknown)
+    struct MeshBatch
+    {
+        uint32_t source, nVerts;
+        float lo[3], hi[3];
+    };
+    constexpr uint32_t kTokenMscal = 0x8000u, kTokenVerify = 0x4000u;
+    inline const MeshBatch *(*g_meshBatches)(uint32_t mesh, uint32_t &count) = nullptr; // vertices: g_mesh
     // hash of the positions (x, y, z) of n vertices at stride bytes, a word at a time
     inline uint64_t xyzHash(const uint8_t *pos, uint32_t n, uint32_t stride)
     {
