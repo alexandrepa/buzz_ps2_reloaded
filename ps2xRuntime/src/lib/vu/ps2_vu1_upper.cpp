@@ -3,7 +3,7 @@
 #include "ps2_vu1_jit.h"
 
 #include <cmath>
-#include <immintrin.h>
+#include "runtime/ps2_simd.h"
 #include <cstring>
 #include <limits>
 

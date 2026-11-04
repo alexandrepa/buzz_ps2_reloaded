@@ -1080,9 +1080,11 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         {
             GSPrimitiveBatch batch = buildDrawBatch(3);
             updatePreferredDisplaySourceForDraw(batch);
+#ifndef PS2X_NO_GS_GPU
             if (auto *gpu = dynamic_cast<GSGpuBackend *>(m_backend.get()))
                 gpu->SubmitTriangles(batch.state, list.data(), static_cast<uint32_t>(list.size()));
             else
+#endif
                 for (size_t i = 0; i < list.size(); i += 3)
                 {
                     std::copy(list.begin() + i, list.begin() + i + 3, batch.vertices.begin());
@@ -1221,9 +1223,11 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             {
                 GSPrimitiveBatch batch = buildDrawBatch(3);
                 updatePreferredDisplaySourceForDraw(batch);
+#ifndef PS2X_NO_GS_GPU
                 if (auto *gpu = dynamic_cast<GSGpuBackend *>(m_backend.get()))
                     gpu->SubmitTriangles(batch.state, list.data(), static_cast<uint32_t>(list.size()));
                 else
+#endif
                     for (size_t i = 0; i < list.size(); i += 3)
                     {
                         std::copy(list.begin() + i, list.begin() + i + 3, batch.vertices.begin());

@@ -20,7 +20,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_rw_object.h"
 
-#include <immintrin.h>
+#include "runtime/ps2_simd.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>

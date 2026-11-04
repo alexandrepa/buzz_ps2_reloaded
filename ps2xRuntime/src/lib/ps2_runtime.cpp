@@ -1,6 +1,7 @@
 #include <sys/un.h>
 #include <sys/socket.h>
 #include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/ps2_platform.h"
 #include <pthread.h>
 #include <sched.h>
 #include "ps2_runtime.h"
@@ -581,6 +582,10 @@ extern "C" void *glfwGetProcAddress(const char *procname);
 // directly once the GS worker's fence is passed (server-side wait). 0 when the frame came as CPU pixels.
 static uint32_t TakeGpuFrame(PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
+#ifdef PS2X_NO_GS_GPU
+    (void)rt; (void)outWidth; (void)outHeight;
+    return 0;
+#else
     using WaitSyncFn = void (*)(void *, unsigned, uint64_t);
     using DeleteSyncFn = void (*)(void *);
     static const auto waitSync = reinterpret_cast<WaitSyncFn>(glfwGetProcAddress("glWaitSync"));
@@ -597,6 +602,7 @@ static uint32_t TakeGpuFrame(PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHe
     outWidth = width;
     outHeight = height;
     return texture;
+#endif
 }
 
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight, uint32_t &outGpuTexture)
@@ -990,8 +996,10 @@ bool PS2Runtime::initialize(const char *title)
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
         SetTargetFPS(60);
+#ifndef PS2X_NO_GS_GPU
         if (GSGpuBackend::Requested())
             GSGpuBackend::PrepareContext(); // buzz-native: OpenGL context shared with the GS worker
+#endif
         if (const char *control = std::getenv("PS2X_CONTROL"))
             std::thread(buzzControlServer, this, std::string(control)).detach();
         if (m_debugUiInitCallback)
@@ -2844,7 +2852,7 @@ void buzzTraceStub(const char *name, uint32_t address, uint32_t ra)
 #include <atomic>
 #include <csignal>
 #include <dlfcn.h>
-#include <execinfo.h>
+#include "runtime/ps2_platform.h"
 #include <filesystem>
 #include <time.h>
 #include <fstream>
@@ -2872,13 +2880,23 @@ namespace
         const size_t i = g_profileCount.fetch_add(1, std::memory_order_relaxed);
         if (i < kProfileSamples)
         {
+#if defined(__aarch64__)
+            const auto &mc = static_cast<ucontext_t *>(context)->uc_mcontext;
+            g_profilePcs[i] = static_cast<uintptr_t>(mc.pc);
+            // the link register first: a leaf function's return address is not on the stack
+            const uintptr_t *sp = reinterpret_cast<const uintptr_t *>(mc.sp);
+#else
             const auto &regs = static_cast<ucontext_t *>(context)->uc_mcontext.gregs;
             g_profilePcs[i] = static_cast<uintptr_t>(regs[REG_RIP]);
-            g_profileTids[i] = static_cast<int>(syscall(SYS_gettid));
             // stack words near RSP: for leaf library functions one of them is the return address into the runtime
             const uintptr_t *sp = reinterpret_cast<const uintptr_t *>(regs[REG_RSP]);
+#endif
+            g_profileTids[i] = static_cast<int>(syscall(SYS_gettid));
             for (int k = 0; k < 3; ++k)
                 g_profileCallers[i][k] = sp[k];
+#if defined(__aarch64__)
+            g_profileCallers[i][0] = static_cast<uintptr_t>(mc.regs[30]);
+#endif
             if (g_profileWantStacks && i < kProfileStackSamples)
                 g_profileStackDepth[i] = backtrace(g_profileStacks[i], 8);
         }

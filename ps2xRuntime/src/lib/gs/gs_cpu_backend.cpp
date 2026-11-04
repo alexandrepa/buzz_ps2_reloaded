@@ -22,8 +22,8 @@
 #include <thread>
 #include <pthread.h>
 #include <chrono>
-#include <immintrin.h>
-#include <xmmintrin.h>
+#include "runtime/ps2_simd.h"
+#include "runtime/ps2_platform.h"
 #include <tuple>
 
 namespace buzz { const std::atomic<uint64_t> *g_gsVsyncTick = nullptr; std::atomic<uint64_t> g_gsDrainNs{0}; std::atomic<uint64_t> g_gsBusyNs{0}; extern std::atomic<uint64_t> g_gsFinishCount; }
@@ -157,7 +157,7 @@ namespace
             m_cv.notify_all();
             job(0);
             while (m_remaining.load(std::memory_order_acquire) != 0)
-                __builtin_ia32_pause();
+                _mm_pause();
         }
 
     private:
@@ -196,7 +196,7 @@ namespace
                 static const int s_spinLimit = std::getenv("PS2X_GS_SPIN") ? std::atoi(std::getenv("PS2X_GS_SPIN")) : 20000;
                 uint32_t current = seen;
                 for (int spin = 0; spin < s_spinLimit && (current = m_generation.load(std::memory_order_acquire)) == seen; ++spin)
-                    __builtin_ia32_pause();
+                    _mm_pause();
                 if (current == seen)
                 {
                     std::unique_lock<std::mutex> lock(m_mutex);

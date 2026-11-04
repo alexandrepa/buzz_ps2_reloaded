@@ -16,7 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
+#include "runtime/ps2_simd.h"
 #include <limits>
 
 class GS;

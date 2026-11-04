@@ -1,4 +1,4 @@
-#include <execinfo.h>
+#include "runtime/ps2_platform.h"
 #include <cstdlib>
 #include <cstdio>
 #include "runtime/ps2_memory.h"
@@ -14,7 +14,7 @@ std::vector<uint8_t> takeChainBuffer(); // buzz-native: a recycled DMA chain buf
 #include "runtime/ps2_vu1.h"
 #include "ps2_log.h"
 #include <atomic>
-#include <immintrin.h>
+#include "runtime/ps2_simd.h"
 #include <cstring>
 #include <limits>
 #include <stdexcept>
