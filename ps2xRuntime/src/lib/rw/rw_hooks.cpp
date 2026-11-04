@@ -28,6 +28,7 @@ namespace
     struct Entry
     {
         std::vector<rwobj::RwObjectVertex> verts;
+        std::vector<float> skin; // Skin layout (PS2X_RWSKIN=1): the weights field, 4 words per vertex
     };
 
     std::shared_mutex g_mutex;
@@ -43,6 +44,7 @@ namespace
     std::unordered_map<uint64_t, uint32_t> g_seen; // (resource entry, chain) -> mesh, 0: not decoded
     std::atomic<uint64_t> g_found{0}, g_missed{0};
     uint32_t g_meshes = 0, g_failed = 0;
+    bool g_skin = false; // PS2X_RWSKIN=1: Skin layout meshes too (skinned tokens), never marked
 
     // PS2X_RWGPU=3
     constexpr uint32_t kMeshBridge = 0x003be358u, kMatfxBridge = 0x003963a8u, kUvaBridge = 0x00396cd0u; // rw_trace_format.h
@@ -77,6 +79,14 @@ namespace
         return g_entries[source - 1u].verts.data(); // stable: entries are never moved nor changed
     }
 
+    const float *meshSkin(uint32_t source, uint32_t nVerts)
+    {
+        std::shared_lock<std::shared_mutex> lock(g_mutex);
+        if (!source || source > g_entries.size() || g_entries[source - 1u].skin.size() != 4u * nVerts || !nVerts)
+            return nullptr;
+        return g_entries[source - 1u].skin.data();
+    }
+
     const rwobj::MeshBatch *meshBatches(uint32_t mesh, uint32_t &count)
     {
         std::shared_lock<std::shared_mutex> lock(g_mutex);
@@ -86,24 +96,31 @@ namespace
         return g_meshTable[mesh - 1u].data(); // stable as the entries
     }
 
-    // the mesh of the resource entry (decoded the first time), 0 if not in the Generic layout; chain: its instance data
-    uint32_t registerEntry(const Mem &m, uint32_t entry, uint32_t &chain)
+    // the mesh of the resource entry (decoded the first time), 0 if not in the Generic layout (or Skin, PS2X_RWSKIN=1);
+    // chain: its instance data; skinned: in the Skin layout
+    std::unordered_map<uint32_t, bool> g_skinned; // mesh -> Skin layout (EE thread)
+    uint32_t registerEntry(const Mem &m, uint32_t entry, uint32_t &chain, bool &skinned)
     {
+        skinned = false;
         chain = m.r32(entry + buzz::rwmesh::kResEntryHeader + buzz::rwmesh::kHeaderData);
         const uint64_t key = (static_cast<uint64_t>(entry) << 32) | chain;
         if (!chain)
             return 0;
         if (const auto it = g_seen.find(key); it != g_seen.end())
+        {
+            skinned = it->second && g_skinned.count(it->second);
             return it->second;
+        }
         static thread_local buzz::rwmesh::Mesh decoded;
         const bool ok = g_bytes < kBudget && buzz::rwmesh::decode([&](uint32_t a, uint32_t n) { return m.at(a, n); }, chain, decoded) &&
-                        decoded.layout == buzz::rwmesh::Layout::Generic;
+                        (decoded.layout == buzz::rwmesh::Layout::Generic || (g_skin && decoded.layout == buzz::rwmesh::Layout::Skin));
         if (!ok)
         {
             g_seen[key] = 0;
             ++g_failed;
             return 0;
         }
+        skinned = decoded.layout == buzz::rwmesh::Layout::Skin;
         ++g_meshes;
         std::unique_lock<std::shared_mutex> lock(g_mutex);
         std::vector<rwobj::MeshBatch> batches;
@@ -112,6 +129,11 @@ namespace
             Entry &e = g_entries.emplace_back();
             e.verts.assign(decoded.verts.begin() + b.first, decoded.verts.begin() + b.first + b.count);
             g_bytes += b.count * sizeof(rwobj::RwObjectVertex);
+            if (skinned)
+            {
+                e.skin.assign(decoded.extra.begin() + 4u * b.first, decoded.extra.begin() + 4u * (b.first + b.count));
+                g_bytes += 16u * b.count;
+            }
             const uint32_t id = static_cast<uint32_t>(g_entries.size());
             g_byXyz.emplace(rwobj::xyzHash(reinterpret_cast<const uint8_t *>(e.verts.data()), b.count, sizeof(rwobj::RwObjectVertex)), id);
             rwobj::MeshBatch mb{id, b.count, {3.4e38f, 3.4e38f, 3.4e38f}, {-3.4e38f, -3.4e38f, -3.4e38f}};
@@ -123,6 +145,8 @@ namespace
         g_meshTable.push_back(std::move(batches));
         const uint32_t mesh = static_cast<uint32_t>(g_meshTable.size());
         g_seen[key] = mesh;
+        if (skinned)
+            g_skinned[mesh] = true;
         return mesh;
     }
 
@@ -193,16 +217,20 @@ namespace
         const Mem m{rdram, g_rt->memory().getScratchpad()};
         const uint32_t pipeData = getRegU32(ctx, 4);
         uint32_t mesh = 0, chain = 0;
+        bool skinned = false;
         if (const uint32_t ref = m.r32(pipeData + 0x30))
             if (const uint32_t entry = m.r32(ref))
-                mesh = registerEntry(m, entry, chain);
+                mesh = registerEntry(m, entry, chain, skinned);
         report();
         if (!g_tokenMode)
         {
             original(rdram, ctx, runtime);
             return;
         }
-        const TokenReason why = pc == kUvaBridge ? TUva : pc != kMeshBridge && pc != kMatfxBridge ? TBridge : !mesh ? TUnknown : TMarked;
+        const TokenReason why = pc == kUvaBridge                            ? TUva
+                                : (pc != kMeshBridge && pc != kMatfxBridge) || skinned ? TBridge
+                                : !mesh                                          ? TUnknown
+                                                                                 : TMarked;
         ++g_tokenReasons[why];
         if (chain && (why == TMarked || why == TUva))
         {
@@ -235,13 +263,17 @@ namespace buzz::rwhooks
         }
         rwobj::g_findMesh = &findMesh;
         rwobj::g_mesh = &mesh;
+        g_skin = std::getenv("PS2X_RWSKIN") && std::atoi(std::getenv("PS2X_RWSKIN")) != 0;
+        if (g_skin)
+            rwobj::g_meshSkin = &meshSkin;
         if (std::atoi(env) >= 3)
         {
             g_tokenMode = std::getenv("PS2X_RWTOKEN_VERIFY") && std::atoi(std::getenv("PS2X_RWTOKEN_VERIFY")) != 0 ? 2 : 1;
             rwobj::g_meshBatches = &meshBatches;
             g_callMarker = &callMarker;
         }
-        std::fprintf(stderr, "[rwhooks] %zu rappels PS2All interposés : maillages invités en jetons%s\n", g_original.size(),
-                     g_tokenMode == 1 ? ", marqueurs au pont (sans VIF ni VU1)" : g_tokenMode == 2 ? ", marqueurs vérifiés" : "");
+        std::fprintf(stderr, "[rwhooks] %zu rappels PS2All interposés : maillages invités en jetons%s%s\n", g_original.size(),
+                     g_tokenMode == 1 ? ", marqueurs au pont (sans VIF ni VU1)" : g_tokenMode == 2 ? ", marqueurs vérifiés" : "",
+                     g_skin ? ", maillages skinnés (palette dans le jeton)" : "");
     }
 }

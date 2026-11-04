@@ -53,6 +53,8 @@ namespace buzz::rwrender
         // GS primitive coordinates of the target's origin (x, y) and 2 / its size (z, w); zScale: 1 / zmax. Returns
         // the vertices to draw with the object's primitive (0: nothing prepared)
         uint32_t bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale);
+        // the extent prepare() gives for a skinned token (FSkin): its mesh's through the bones (nullptr if not one)
+        const MeshBounds *skinnedBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h);
         const Stats &stats() const;
         void resetStats();
 

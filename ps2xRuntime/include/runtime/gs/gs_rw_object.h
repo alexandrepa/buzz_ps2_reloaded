@@ -14,7 +14,9 @@
 // unchanged: one PACKED tag with EOP whose single register is NOP (the GS ignores its data), followed by:
 //   RwObjectHeader, nLights * RwObjectLight, nVerts * RwObjectVertex
 // or, for a token (FMesh, PS2X_RWGPU=2), no vertices: those of a mesh read from the guest's PS2All instance data
-// (rw/rw_hooks.cpp, found by g_findMesh), named by source and fetched by g_mesh where they are needed.
+// (rw/rw_hooks.cpp, found by g_findMesh), named by source and fetched by g_mesh where they are needed. A skinned token
+// (FSkin, PS2X_RWSKIN=1) adds bones * RwObjectBone after the lights: its mesh's positions and normals are those before
+// the skinning, blended here (or in rw/rw_render.cpp's shader) by the weights of g_meshSkin.
 // The frontend recognises it by the tag and the magic, and draws the batch as the packet would (gs_frontend.cpp): the
 // vertex stage below (on the CPU) or g_vertexStage (the GPU one of rw/rw_render.cpp, tools/rwcap/rwrender).
 namespace rwobj
@@ -26,6 +28,7 @@ namespace rwobj
         FLit = 1u,  // colours are lit by the lights (base colour * nothing; scaled after the lights)
         FFog = 2u,  // XYZF2 fog from w (variant 608), else 0
         FMesh = 4u, // token: the vertices are those of mesh source (unlit colours not yet scaled)
+        FSkin = 8u, // with FMesh: positions and normals skinned by the bone palette (G3_SkinUvaPER, see skin())
     };
     enum LightType : uint32_t
     {
@@ -43,7 +46,7 @@ namespace rwobj
         float off[4];           // vf2: screen offset (x, y, z)
         float scale[4];         // q3fb: colour scale applied after the lights
         float fog[2];           // q3f6.z (multiplier), q3f6.w (start): fog = clamp((w - start) * mul, 0, 255)
-        uint32_t source, pad;   // FMesh: the mesh (rw_hooks' identifier, never 0)
+        uint32_t source, bones; // FMesh: the mesh (rw_hooks' identifier, never 0); FSkin: RwObjectBone count
     };
     struct alignas(16) RwObjectLight
     {
@@ -58,11 +61,18 @@ namespace rwobj
         float col[4];           // lit: base colour before the lights (unscaled); unlit: final colour
         float nrm[4];           // object space normal (lit only)
     };
+    // a bone of the palette, its 4 rows as in VU memory (G3_SkinUvaPER: 696 + index): x, y, z axes and translation
+    struct alignas(16) RwObjectBone
+    {
+        float row[4][4];
+    };
+    constexpr uint32_t kMaxBones = 70u; // rows 696 to 975, below the lights (976)
     static_assert(sizeof(RwObjectHeader) == 144u && sizeof(RwObjectLight) == 48u && sizeof(RwObjectVertex) == 64u, "layout");
 
-    inline uint32_t packetBytes(uint32_t nVerts, uint32_t nLights, uint16_t flags = 0)
+    inline uint32_t packetBytes(uint32_t nVerts, uint32_t nLights, uint16_t flags = 0, uint32_t bones = 0)
     {
         return 16u + static_cast<uint32_t>(sizeof(RwObjectHeader)) + nLights * static_cast<uint32_t>(sizeof(RwObjectLight)) +
+               ((flags & FSkin) ? bones * static_cast<uint32_t>(sizeof(RwObjectBone)) : 0u) +
                ((flags & FMesh) ? 0u : nVerts * static_cast<uint32_t>(sizeof(RwObjectVertex)));
     }
 
@@ -70,6 +80,9 @@ namespace rwobj
     // (any thread); and the vertices of a mesh (nullptr if unknown)
     inline uint32_t (*g_findMesh)(uint64_t xyzHash, uint32_t nVerts) = nullptr;
     inline const RwObjectVertex *(*g_mesh)(uint32_t source, uint32_t nVerts) = nullptr;
+    // PS2X_RWSKIN=1: the skin field of a skinned mesh (4 words per vertex: the weights as the VU1 reads them, the bone's
+    // row offset in the low 16 bits of each), nullptr if the mesh is not skinned; set: skinned tokens are wanted
+    inline const float *(*g_meshSkin)(uint32_t source, uint32_t nVerts) = nullptr;
 
     // PS2X_RWGPU=3: in place of the DMA call of a mesh's instance data (rw/rw_hooks.cpp), the VIF gets only two codes:
     // ITOP (mesh & 0x3FF) and MSCAL (kTokenMscal | mesh >> 10, kTokenVerify: verify); no VU1 code lives there, so
@@ -114,7 +127,7 @@ namespace rwobj
         if ((lo & ~0x7FFFull) != ((1ull << 15) | (1ull << 60)) || hi != 0xFull || (lo & 0x7FFFull) * 16u + 16u != bytes)
             return nullptr;
         const auto *h = reinterpret_cast<const RwObjectHeader *>(packet + 16);
-        if (h->magic != kMagic || h->version != kVersion || packetBytes(h->nVerts, h->nLights, h->flags) != bytes)
+        if (h->magic != kMagic || h->version != kVersion || packetBytes(h->nVerts, h->nLights, h->flags, h->bones) != bytes)
             return nullptr;
         return h;
     }
@@ -127,6 +140,38 @@ namespace rwobj
             return g_mesh ? reinterpret_cast<const uint8_t *>(g_mesh(h.source, h.nVerts)) : nullptr;
         return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight);
     }
+    inline const RwObjectBone *bones(const uint8_t *packet, const RwObjectHeader &h)
+    {
+        return reinterpret_cast<const RwObjectBone *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight));
+    }
+    // G3_SkinUvaPER's skinning of a vertex (rw_native's skinGeneric, same order of operations): the rows of its 4 bones
+    // blended by its weights from x to w, then position = row 3 + x * row 0 + y * row 1 + z * row 2 (normal: no row 3)
+    inline void skin(const RwObjectBone *palette, const float w[4], RwObjectVertex &v, bool normal)
+    {
+        float rows[4][3];
+        for (int r = 0; r < 4; ++r)
+            for (int i = 0; i < 3; ++i)
+            {
+                float acc = 0.0f;
+                for (int b = 0; b < 4; ++b)
+                {
+                    uint32_t raw;
+                    std::memcpy(&raw, &w[b], 4);
+                    const float x = palette[(raw & 0xFFFFu) >> 2].row[r][i] * w[b];
+                    acc = b ? acc + x : x;
+                }
+                rows[r][i] = acc;
+            }
+        float p[3], n[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            p[i] = rows[3][i] + rows[0][i] * v.pos[0] + rows[1][i] * v.pos[1] + rows[2][i] * v.pos[2];
+            n[i] = rows[0][i] * v.nrm[0] + rows[1][i] * v.nrm[1] + rows[2][i] * v.nrm[2];
+        }
+        std::memcpy(v.pos, p, sizeof(p));
+        if (normal)
+            std::memcpy(v.nrm, n, sizeof(n));
+    }
 
     inline void vertices(const uint8_t *packet, const RwObjectHeader &h, std::vector<GSVertex> &verts, uint32_t first = 0)
     {
@@ -136,6 +181,9 @@ namespace rwobj
         if (h.nLights)
             std::memcpy(lights.data(), at, h.nLights * sizeof(RwObjectLight));
         at = vertexData(packet, h);
+        const float *skinW = (h.flags & FSkin) && g_meshSkin ? g_meshSkin(h.source, h.nVerts) : nullptr;
+        if ((h.flags & FSkin) && !skinW)
+            at = nullptr;
         verts.resize(at && h.nVerts > first ? h.nVerts - first : 0u);
         if (!at)
             return;
@@ -149,6 +197,8 @@ namespace rwobj
         {
             RwObjectVertex in;
             std::memcpy(&in, at + k * sizeof(in), sizeof(in));
+            if (skinW)
+                skin(bones(packet, h), skinW + 4u * k, in, lit);
             float c[4] = {in.col[0], in.col[1], in.col[2], in.col[3]};
             if (lit)
             {
@@ -205,11 +255,12 @@ namespace rwobj
     inline bool expand(const uint8_t *packet, const RwObjectHeader &h, std::vector<uint8_t> &out)
     {
         const auto *v = (h.flags & FMesh) ? reinterpret_cast<const RwObjectVertex *>(vertexData(packet, h)) : nullptr;
-        if (!v)
+        const float *skinW = (h.flags & FSkin) && g_meshSkin ? g_meshSkin(h.source, h.nVerts) : nullptr;
+        if (!v || ((h.flags & FSkin) && !skinW))
             return false;
         RwObjectHeader e = h;
-        e.flags = static_cast<uint16_t>(h.flags & ~FMesh);
-        e.source = 0;
+        e.flags = static_cast<uint16_t>(h.flags & ~(FMesh | FSkin));
+        e.source = e.bones = 0;
         const uint32_t bytes = packetBytes(h.nVerts, h.nLights);
         out.resize(bytes);
         writeCarrierTag(out.data(), bytes);
@@ -220,6 +271,8 @@ namespace rwobj
         for (uint32_t k = 0; k < h.nVerts; ++k)
         {
             o[k] = v[k];
+            if (skinW)
+                skin(bones(packet, h), skinW + 4u * k, o[k], lit);
             if (!lit)
                 for (int i = 0; i < 4; ++i)
                     o[k].col[i] *= h.scale[i];

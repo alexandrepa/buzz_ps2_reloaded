@@ -29,6 +29,8 @@ namespace buzz::rwrender
         constexpr GLenum kQueryResult = 0x8866;
         constexpr uint32_t kOutFloats = 11u;    // vScreen 3, vColor 4, vTex 3, vFog 1
         constexpr uint64_t kMeshBudget = 64ull << 20;
+        constexpr GLuint kPaletteBinding = 7u;  // uniform buffer binding of the bone palette (RwPalette)
+        constexpr uint32_t kFloats = 12u, kSkinFloats = 20u; // per vertex: + 4 weights, 4 bone numbers (skinned meshes)
 
         void *glProc(const char *name)
         {
@@ -66,6 +68,7 @@ namespace buzz::rwrender
     X(void, DeleteBuffers, (GLsizei, const GLuint *))                                                             \
     X(void, BindBuffer, (GLenum, GLuint))                                                                         \
     X(void, BufferData, (GLenum, GLsizeiptr, const void *, GLenum))                                               \
+    X(void, BufferSubData, (GLenum, GLintptr, GLsizeiptr, const void *))                                          \
     X(void, BindBufferBase, (GLenum, GLuint, GLuint))                                                             \
     X(void *, MapBufferRange, (GLenum, GLintptr, GLsizeiptr, GLbitfield))                                         \
     X(GLboolean, UnmapBuffer, (GLenum))                                                                           \
@@ -82,7 +85,10 @@ namespace buzz::rwrender
     X(void, GenQueries, (GLsizei, GLuint *))                                                                      \
     X(void, DeleteQueries, (GLsizei, const GLuint *))                                                             \
     X(void, BeginQuery, (GLenum, GLuint))                                                                         \
-    X(void, EndQuery, (GLenum))
+    X(void, EndQuery, (GLenum))                                                                                   \
+    X(void, VertexAttribIPointer, (GLuint, GLint, GLenum, GLsizei, const void *))                                 \
+    X(GLuint, GetUniformBlockIndex, (GLuint, const GLchar *))                                                     \
+    X(void, UniformBlockBinding, (GLuint, GLuint, GLuint))
         struct GlApi
         {
 #define RW_GL_DECLARE(ret, name, args) ret(*name) args = nullptr;
@@ -109,10 +115,17 @@ namespace buzz::rwrender
         };
 
         const char *kVertexBody = R"(#define RW_MAX_LIGHTS 24
-layout(location = 0) in vec3 aPos;  // object space
+#define RW_MAX_BONES 70
+layout(location = 0) in vec3 aPos;  // object space (skinned meshes: before the skinning)
 layout(location = 1) in vec2 aUv;
 layout(location = 2) in vec4 aCol;  // lit: base colour before the lights; unlit: final colour
 layout(location = 3) in vec3 aNrm;  // object space (lit only)
+layout(location = 4) in vec4 aWeights; // skinned meshes: the 4 weights as the VU1 reads them
+layout(location = 5) in uvec4 aBones;  // and their bones
+// the bone palette of a skinned token (gs_rw_object.h, FSkin): per bone, the x, y, z lanes of its rows (axis x, y, z,
+// translation); a uniform block, so that 70 bones do not take 210 of the default uniform vectors (GLES: 256 at least)
+layout(std140) uniform RwPalette { vec4 uBone[3 * RW_MAX_BONES]; };
+uniform int uSkin;
 uniform vec4 uMat[4];               // vf28..vf31: object -> clip rows (z lane of row 3: the z scale)
 uniform vec4 uOff;                  // vf2: screen offset
 uniform vec4 uScale;                // q3fb: colour scale after the lights
@@ -133,9 +146,26 @@ out vec3 vScreen;
 #endif
 // the GIF packet's conversions: truncation, then wrap to the field's width
 float fixedWrap(float v, float scale, float range) { return mod(trunc(v * scale), range); }
+// G3_SkinUvaPER's skinning (gs_rw_object.h, rwobj::skin): one lane of the blended rows
+vec4 blend(int lane)
+{
+    vec4 r = uBone[3 * int(aBones.x) + lane] * aWeights.x;
+    r += uBone[3 * int(aBones.y) + lane] * aWeights.y;
+    r += uBone[3 * int(aBones.z) + lane] * aWeights.z;
+    return r + uBone[3 * int(aBones.w) + lane] * aWeights.w;
+}
 void main()
 {
     vec4 c = aCol;
+    vec3 pos = aPos, nrm = aNrm;
+    if (uSkin != 0)
+    {
+        vec4 bx = blend(0), by = blend(1), bz = blend(2);
+        pos = vec3(bx.w + bx.x * aPos.x + bx.y * aPos.y + bx.z * aPos.z, by.w + by.x * aPos.x + by.y * aPos.y + by.z * aPos.z,
+                   bz.w + bz.x * aPos.x + bz.y * aPos.y + bz.z * aPos.z);
+        nrm = vec3(bx.x * aNrm.x + bx.y * aNrm.y + bx.z * aNrm.z, by.x * aNrm.x + by.y * aNrm.y + by.z * aNrm.z,
+                   bz.x * aNrm.x + bz.y * aNrm.y + bz.z * aNrm.z);
+    }
     if (uLit != 0)
     {
         for (int i = 0; i < uLights; ++i)
@@ -145,20 +175,20 @@ void main()
             if (uLightType[i] == 2)
                 c.rgb += colour;
             else if (uLightType[i] == 1)
-                c.rgb += colour * max(dot(aNrm, p.xyz), 0.0);
+                c.rgb += colour * max(dot(nrm, p.xyz), 0.0);
             else if (uLightType[i] == 128)
             {
-                vec3 L = p.xyz - aPos;
+                vec3 L = p.xyz - pos;
                 float d2 = dot(L, L);
                 float att = (d2 > 0.0 ? 1.0 / sqrt(d2) : 3.4e38) + p.w;
-                c.rgb = max(c.rgb + colour * max(dot(L, aNrm), 0.0) * att, c.rgb);
+                c.rgb = max(c.rgb + colour * max(dot(L, nrm), 0.0) * att, c.rgb);
             }
         }
         c = min(c, 255.0) * uScale;
     }
     else if (uScaleUnlit != 0)
         c *= uScale;
-    vec4 v = uMat[3] + uMat[0] * aPos.x + uMat[1] * aPos.y + uMat[2] * aPos.z;
+    vec4 v = uMat[3] + uMat[0] * pos.x + uMat[1] * pos.y + uMat[2] * pos.z;
     float q = v.w != 0.0 ? 1.0 / v.w : 3.4e38;
     vec2 xy = vec2(fixedWrap(v.x * q + uOff.x, 16.0, 65536.0), fixedWrap(v.y * q + uOff.y, 16.0, 65536.0)) / 16.0;
     float z = mod(floor(trunc((uMat[3].z * q + uOff.z) * 16.0) / 16.0), 16777216.0);
@@ -221,7 +251,7 @@ void main() { oColor = vec4(0.0); }
         size_t feedbackBytes = 0;
         struct Locations
         {
-            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale, scaleUnlit;
+            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale, scaleUnlit, skin;
         };
         Locations loc{}, drawLoc{}; // transform feedback program, draw program
         GLuint drawProgram = 0;
@@ -229,6 +259,8 @@ void main() { oColor = vec4(0.0); }
         std::unordered_map<uint64_t, Mesh> meshes;
         uint64_t meshBytes = 0;
         std::vector<float> staging;
+        GLuint palette = 0; // uniform buffer of the bone palette (kPaletteBinding)
+        float paletteData[3u * rwobj::kMaxBones][4] = {};
         Stats stats;
 
         GLuint compile(GLenum type, const std::string &text)
@@ -264,6 +296,17 @@ void main() { oColor = vec4(0.0); }
             l.target = gl.GetUniformLocation(p, "uTarget");
             l.zScale = gl.GetUniformLocation(p, "uZScale");
             l.scaleUnlit = gl.GetUniformLocation(p, "uScaleUnlit");
+            l.skin = gl.GetUniformLocation(p, "uSkin");
+            const GLuint block = gl.GetUniformBlockIndex(p, "RwPalette");
+            if (block != GL_INVALID_INDEX)
+                gl.UniformBlockBinding(p, block, kPaletteBinding);
+            if (!palette)
+            {
+                gl.GenBuffers(1, &palette);
+                gl.BindBuffer(GL_UNIFORM_BUFFER, palette);
+                gl.BufferData(GL_UNIFORM_BUFFER, sizeof(paletteData), paletteData, GL_STREAM_DRAW);
+                gl.BindBuffer(GL_UNIFORM_BUFFER, 0);
+            }
             return l;
         }
 
@@ -343,15 +386,21 @@ void main() { oColor = vec4(0.0); }
             return ready;
         }
 
-        // the vertex layout of the bound VBO in the bound vertex array: position 3, UV 2, colour 4, normal 3
-        void attributes()
+        // the vertex layout of the bound VBO in the bound vertex array: position 3, UV 2, colour 4, normal 3; skinned:
+        // weights 4 and bone numbers 4 (integers)
+        void attributes(bool skin)
         {
-            const GLsizei stride = 12 * sizeof(float);
-            const int sizes[4] = {3, 2, 4, 3}, offsets[4] = {0, 3, 5, 9};
-            for (GLuint a = 0; a < 4; ++a)
+            const GLsizei stride = static_cast<GLsizei>((skin ? kSkinFloats : kFloats) * sizeof(float));
+            const int sizes[5] = {3, 2, 4, 3, 4}, offsets[6] = {0, 3, 5, 9, 12, 16};
+            for (GLuint a = 0; a < (skin ? 5u : 4u); ++a)
             {
                 gl.VertexAttribPointer(a, sizes[a], GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(static_cast<uintptr_t>(offsets[a] * sizeof(float))));
                 gl.EnableVertexAttribArray(a);
+            }
+            if (skin)
+            {
+                gl.VertexAttribIPointer(5, 4, GL_UNSIGNED_INT, stride, reinterpret_cast<const void *>(static_cast<uintptr_t>(offsets[5] * sizeof(float))));
+                gl.EnableVertexAttribArray(5);
             }
         }
 
@@ -368,13 +417,16 @@ void main() { oColor = vec4(0.0); }
 
         Mesh stream; // the vertices of objects without a lasting mesh, sent at each draw
 
-        // persistent: kept in a VBO of its own under its key, else streamed through one shared VBO
-        const Mesh &mesh(const uint8_t *verts, uint32_t nVerts, uint64_t source, bool persistent = true)
+        // persistent: kept in a VBO of its own under its key, else streamed through one shared VBO; skin: the
+        // weights of a skinned token's mesh (gs_rw_object.h, g_meshSkin), always persistent
+        const Mesh &mesh(const uint8_t *verts, uint32_t nVerts, uint64_t source, bool persistent = true, const float *skin = nullptr)
         {
             uint64_t key = 0;
+            const uint32_t floats = skin ? kSkinFloats : kFloats;
             if (persistent)
             {
-                key = (source ? source : hashBytes(verts, nVerts * sizeof(rwobj::RwObjectVertex))) ^ (static_cast<uint64_t>(nVerts) << 48);
+                key = (source ? source : hashBytes(verts, nVerts * sizeof(rwobj::RwObjectVertex))) ^ (static_cast<uint64_t>(nVerts) << 48) ^
+                      (skin ? 1ull << 41 : 0ull);
                 if (auto it = meshes.find(key); it != meshes.end())
                 {
                     ++stats.meshHits;
@@ -384,20 +436,31 @@ void main() { oColor = vec4(0.0); }
                 if (meshBytes > kMeshBudget)
                     evict();
             }
-            // per vertex: position 3, UV 2, colour 4, normal 3
-            staging.resize(nVerts * 12u);
+            // per vertex: position 3, UV 2, colour 4, normal 3 (skinned: weights 4, bone numbers 4)
+            staging.resize(nVerts * floats);
             for (uint32_t k = 0; k < nVerts; ++k)
             {
                 rwobj::RwObjectVertex in;
                 std::memcpy(&in, verts + k * sizeof(in), sizeof(in));
-                float *o = staging.data() + k * 12u;
+                float *o = staging.data() + k * floats;
                 std::memcpy(o, in.pos, 12), std::memcpy(o + 3, in.uv, 8), std::memcpy(o + 5, in.col, 16), std::memcpy(o + 9, in.nrm, 12);
+                if (skin)
+                {
+                    std::memcpy(o + 12, skin + 4u * k, 16);
+                    for (int b = 0; b < 4; ++b)
+                    {
+                        uint32_t raw;
+                        std::memcpy(&raw, skin + 4u * k + b, 4);
+                        raw = (raw & 0xFFFFu) >> 2;
+                        std::memcpy(o + 16 + b, &raw, 4);
+                    }
+                }
             }
             Mesh m;
             m.bounds = MeshBounds{};
             for (uint32_t k = 0; k < nVerts; ++k)
             {
-                const float *o = staging.data() + k * 12u;
+                const float *o = staging.data() + k * floats;
                 for (int i = 0; i < 3; ++i)
                     m.bounds.lo[i] = std::min(m.bounds.lo[i], o[i]), m.bounds.hi[i] = std::max(m.bounds.hi[i], o[i]);
                 for (int i = 0; i < 2; ++i)
@@ -419,7 +482,7 @@ void main() { oColor = vec4(0.0); }
                 gl.BindBuffer(GL_ARRAY_BUFFER, stream.vbo);
                 gl.BufferData(GL_ARRAY_BUFFER, bytes, staging.data(), GL_STREAM_DRAW);
                 if (fresh)
-                    attributes();
+                    attributes(false);
                 gl.BindVertexArray(0);
                 ++stats.streamed;
                 return stream;
@@ -429,7 +492,7 @@ void main() { oColor = vec4(0.0); }
             gl.GenBuffers(1, &m.vbo);
             gl.BindBuffer(GL_ARRAY_BUFFER, m.vbo);
             gl.BufferData(GL_ARRAY_BUFFER, bytes, staging.data(), GL_STATIC_DRAW);
-            attributes();
+            attributes(skin != nullptr);
             gl.BindVertexArray(0);
             stats.uploadBytes += static_cast<uint64_t>(bytes);
             meshBytes += static_cast<uint64_t>(bytes);
@@ -446,6 +509,22 @@ void main() { oColor = vec4(0.0); }
             gl.Uniform1i(loc.lit, (h.flags & rwobj::FLit) != 0u);
             gl.Uniform1i(loc.fogOn, (h.flags & rwobj::FFog) != 0u);
             gl.Uniform1i(loc.scaleUnlit, (h.flags & (rwobj::FMesh | rwobj::FLit)) == rwobj::FMesh);
+            const bool skin = (h.flags & rwobj::FSkin) != 0u;
+            gl.Uniform1i(loc.skin, skin);
+            gl.BindBufferBase(GL_UNIFORM_BUFFER, kPaletteBinding, palette);
+            if (skin)
+            {
+                // per bone, the x, y, z lanes of its 4 rows (the shader's uBone)
+                const rwobj::RwObjectBone *bones = rwobj::bones(packet, h);
+                for (uint32_t b = 0; b < h.bones; ++b)
+                    for (int i = 0; i < 3; ++i)
+                        for (int r = 0; r < 4; ++r)
+                            paletteData[3u * b + i][r] = bones[b].row[r][i];
+                gl.BindBuffer(GL_UNIFORM_BUFFER, palette);
+                gl.BufferData(GL_UNIFORM_BUFFER, sizeof(paletteData), nullptr, GL_STREAM_DRAW);
+                gl.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(h.bones * 3u * 16u), paletteData);
+                gl.BindBuffer(GL_UNIFORM_BUFFER, 0);
+            }
             gl.Uniform1i(loc.lights, static_cast<GLint>(h.nLights));
             if (!h.nLights)
                 return;
@@ -469,9 +548,10 @@ void main() { oColor = vec4(0.0); }
             if (!ready || h.nLights > kMaxLights || !h.nVerts)
                 return false;
             const uint8_t *verts = rwobj::vertexData(packet, h);
-            if (!verts)
+            const float *skin = skinOf(h);
+            if (!verts || ((h.flags & rwobj::FSkin) && !skin))
                 return false;
-            const Mesh &m = mesh(verts, h.nVerts, (h.flags & rwobj::FMesh) ? h.source | (1ull << 40) : source);
+            const Mesh &m = mesh(verts, h.nVerts, (h.flags & rwobj::FMesh) ? h.source | (1ull << 40) : source, true, skin);
             gl.UseProgram(program);
             uniforms(packet, h, loc);
             const size_t bytes = static_cast<size_t>(h.nVerts) * kOutFloats * sizeof(float);
@@ -521,6 +601,40 @@ void main() { oColor = vec4(0.0); }
         }
 
         const Mesh *current = nullptr; // prepare()'s mesh, bound by bindDraw()
+        MeshBounds skinned;            // prepare()'s bounds of a skinned token
+
+        // the weights of a skinned token's mesh (nullptr: not skinned, or unknown)
+        static const float *skinOf(const rwobj::RwObjectHeader &h)
+        {
+            return (h.flags & rwobj::FSkin) && rwobj::g_meshSkin && h.bones && h.bones <= rwobj::kMaxBones ? rwobj::g_meshSkin(h.source, h.nVerts)
+                                                                                                         : nullptr;
+        }
+
+        // the extent of a skinned token: the mesh's (before the skinning) through every bone of the palette. A
+        // vertex is a blend of its bones' transforms of its position, inside their hull when its weights sum to 1:
+        // the extent is widened by a margin for the rounding of the weights (their low bits hold the bones).
+        void skinBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h, const MeshBounds &mesh)
+        {
+            skinned = mesh;
+            for (int i = 0; i < 3; ++i)
+                skinned.lo[i] = 3.4e38f, skinned.hi[i] = -3.4e38f;
+            const rwobj::RwObjectBone *bones = rwobj::bones(packet, h);
+            for (uint32_t b = 0; b < h.bones; ++b)
+                for (uint32_t c = 0; c < 8u; ++c)
+                {
+                    const float p[3] = {(c & 1u) ? mesh.hi[0] : mesh.lo[0], (c & 2u) ? mesh.hi[1] : mesh.lo[1], (c & 4u) ? mesh.hi[2] : mesh.lo[2]};
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        const float v = bones[b].row[3][i] + bones[b].row[0][i] * p[0] + bones[b].row[1][i] * p[1] + bones[b].row[2][i] * p[2];
+                        skinned.lo[i] = std::min(skinned.lo[i], v), skinned.hi[i] = std::max(skinned.hi[i], v);
+                    }
+                }
+            for (int i = 0; i < 3; ++i)
+            {
+                const float margin = 0.01f * (skinned.hi[i] - skinned.lo[i]) + 1e-3f;
+                skinned.lo[i] -= margin, skinned.hi[i] += margin;
+            }
+        }
 
         const MeshBounds *prepare(const uint8_t *packet, const rwobj::RwObjectHeader &h, uint64_t source)
         {
@@ -528,12 +642,16 @@ void main() { oColor = vec4(0.0); }
             if (!drawProgram || h.nLights > kMaxLights || !h.nVerts)
                 return nullptr;
             const uint8_t *verts = rwobj::vertexData(packet, h);
-            if (!verts)
+            const float *skin = skinOf(h);
+            if (!verts || ((h.flags & rwobj::FSkin) && !skin))
                 return nullptr;
             // with the guest meshes (PS2X_RWGPU=2) only tokens keep a mesh: the others are mostly skinned, new each image
             const bool token = (h.flags & rwobj::FMesh) != 0u;
-            current = &mesh(verts, h.nVerts, token ? h.source | (1ull << 40) : source, token || !rwobj::g_findMesh);
-            return &current->bounds;
+            current = &mesh(verts, h.nVerts, token ? h.source | (1ull << 40) : source, token || !rwobj::g_findMesh, skin);
+            if (!skin)
+                return &current->bounds;
+            skinBounds(packet, h, current->bounds);
+            return &skinned;
         }
 
         uint32_t bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale)
@@ -558,12 +676,16 @@ void main() { oColor = vec4(0.0); }
         {
             m->evict();
             m->gl.DeleteBuffers(1, &m->feedback);
+            if (m->palette)
+                m->gl.DeleteBuffers(1, &m->palette), m->palette = 0;
             m->gl.DeleteProgram(m->program);
         }
         if (m->drawProgram)
         {
             m->evict();
             m->gl.DeleteProgram(m->drawProgram);
+            if (m->palette)
+                m->gl.DeleteBuffers(1, &m->palette), m->palette = 0;
             if (m->query)
                 m->gl.DeleteQueries(1, &m->query);
         }
@@ -581,6 +703,18 @@ void main() { oColor = vec4(0.0); }
     uint32_t ObjectRenderer::bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale)
     {
         return m->bindDraw(packet, h, target, zScale);
+    }
+    const MeshBounds *ObjectRenderer::skinnedBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h)
+    {
+        const auto *v = reinterpret_cast<const rwobj::RwObjectVertex *>(rwobj::vertexData(packet, h));
+        if (!v || !Impl::skinOf(h))
+            return nullptr;
+        MeshBounds mesh;
+        for (uint32_t k = 0; k < h.nVerts; ++k)
+            for (int i = 0; i < 3; ++i)
+                mesh.lo[i] = std::min(mesh.lo[i], v[k].pos[i]), mesh.hi[i] = std::max(mesh.hi[i], v[k].pos[i]);
+        m->skinBounds(packet, h, mesh);
+        return &m->skinned;
     }
     const ObjectRenderer::Stats &ObjectRenderer::stats() const { return m->stats; }
     void ObjectRenderer::resetStats()

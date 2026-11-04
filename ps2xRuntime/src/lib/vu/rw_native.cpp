@@ -239,6 +239,25 @@ namespace
     ProgStats g_progStats[5];
     const char *kProgStatNames[5] = {"G3_GenericPER", "G3_UvaPER", "G3_SkinUvaPER", "G3_GemGenericPER", "G3xd_skin"};
 
+    struct SkinStats
+    {
+        std::atomic<uint64_t> tokens{0}, unknown{0}, differ{0}, palette{0}, unaligned{0}, verified{0}, verifyBad{0};
+        double verifyMax = 0; // largest vertex error seen in verify mode (pixels, colour and fog units), VuWorker only
+        void print() const
+        {
+            std::fprintf(stderr, "[rwnative] skinned tokens=%llu, not tokens: unknown mesh %llu, fields differ %llu, more than 70 bones %llu, bone offset not a multiple of 4 %llu | verify: %llu ok, %llu differ, max error %g\n",
+                         static_cast<unsigned long long>(tokens.load()), static_cast<unsigned long long>(unknown.load()),
+                         static_cast<unsigned long long>(differ.load()), static_cast<unsigned long long>(palette.load()),
+                         static_cast<unsigned long long>(unaligned.load()),
+                         static_cast<unsigned long long>(verified.load()), static_cast<unsigned long long>(verifyBad.load()), verifyMax);
+        }
+        ~SkinStats()
+        {
+            if (tokens.load() || unknown.load())
+                print();
+        }
+    } g_skinStats;
+
     void report()
     {
         // PS2X_RWNATIVE_REPORT=seconds between the count lines (default 10, 0: after every batch)
@@ -264,6 +283,8 @@ namespace
         std::fprintf(stderr, "[rwnative] skinning passes=%llu (verify: differing %llu), whole xd batches (A4DSkinGenericPER, A4DSkinGemPER)=%llu (verify: differing %llu)\n",
                      static_cast<unsigned long long>(g_stats.skinned.load()), static_cast<unsigned long long>(g_stats.skinMismatched.load()),
                      static_cast<unsigned long long>(g_stats.xdPass2.load()), static_cast<unsigned long long>(g_stats.xdMismatched.load()));
+        if (g_skinStats.tokens.load() || g_skinStats.unknown.load())
+            g_skinStats.print();
         std::fprintf(stderr, "[rwnative] GemGenericPER drawn=%llu culled=%llu fallback=%llu verified=%llu mismatched=%llu\n",
                      static_cast<unsigned long long>(g_stats.gemDrawn.load()), static_cast<unsigned long long>(g_stats.gemCulled.load()),
                      static_cast<unsigned long long>(g_stats.gemFallback.load()), static_cast<unsigned long long>(g_stats.gemVerified.load()),
@@ -1068,6 +1089,59 @@ namespace
         return s_on;
     }
 
+    // G3_SkinUvaPER's bone palette: 4 rows per bone from 696 (x, y, z axes, translation); a weight's low 16 bits are
+    // the row offset of its bone
+    constexpr uint32_t kSkinPalette = 696u;
+
+    // a skinned batch at top (5 qwords per vertex: xyz, uv, rgba, normal, weights) as a token of mesh: the bone count of
+    // its palette (0: not a token, mesh left 0): same positions, UVs, colours, normals and weights as the mesh's batch,
+    // bone offsets multiples of 4 within the palette. PS2X_RWSKIN_VERIFY=1 also compares the token's vertices (CPU
+    // stage) with the object's, skinned by skinGeneric (in report()).
+    uint32_t skinToken(const uint8_t *d, uint32_t top, uint32_t itop, bool lit, uint32_t &mesh)
+    {
+        mesh = 0;
+        if (top + 5u * itop > 0x2b8u)
+            return 0;
+        const auto qw = [&](uint32_t v, uint32_t q) { return d + (top + 5u * v + q) * 16u; };
+        const uint32_t id = rwobj::g_findMesh(rwobj::xyzHash(qw(0, 0), itop, 80u), itop);
+        const rwobj::RwObjectVertex *mv = id ? rwobj::g_mesh(id, itop) : nullptr;
+        const float *mw = id ? rwobj::g_meshSkin(id, itop) : nullptr;
+        if (!mv || !mw)
+        {
+            g_skinStats.unknown.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        uint32_t maxRow = 0, low = 0;
+        for (uint32_t k = 0; k < itop; ++k)
+        {
+            int32_t c[4], n[4];
+            std::memcpy(c, qw(k, 2), 16);
+            std::memcpy(n, qw(k, 3), 16);
+            bool same = !std::memcmp(qw(k, 1), mv[k].uv, 8) && !std::memcmp(qw(k, 4), mw + 4u * k, 16);
+            for (int i = 0; i < 4; ++i)
+                same = same && static_cast<float>(c[i]) == mv[k].col[i];
+            for (int i = 0; i < 3 && lit; ++i)
+                same = same && static_cast<float>(n[i]) * 0.0078125f == mv[k].nrm[i];
+            if (!same)
+            {
+                g_skinStats.differ.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+            uint32_t raw[4];
+            std::memcpy(raw, qw(k, 4), 16);
+            for (int b = 0; b < 4; ++b)
+                maxRow = std::max(maxRow, raw[b] & 0xFFFFu), low |= raw[b] & 3u;
+        }
+        if (low || maxRow / 4u >= rwobj::kMaxBones)
+        {
+            (low ? g_skinStats.unaligned : g_skinStats.palette).fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        g_skinStats.tokens.fetch_add(1, std::memory_order_relaxed);
+        mesh = id;
+        return maxRow / 4u + 1u;
+    }
+
     // The object of a batch generic() drew (Drawn), from the same inputs: fx holds the setup registers it used.
     // Run with the VU rounding mode set (the per-batch light constants are computed as the VU1 does).
     // token: the batch of a guest mesh drawn from a marker (PS2X_RWGPU=3): its source, no vertex data (vd unused)
@@ -1127,8 +1201,14 @@ namespace
         uint32_t mesh = token                                       ? token
                         : rwobj::g_findMesh && !prog.skin && !uvs ? rwobj::g_findMesh(rwobj::xyzHash(vd + vtop * 16u, itop, 64u), itop)
                                                                   : 0u;
+        // PS2X_RWSKIN=1: a skinned batch (G3_SkinUvaPER) of a guest mesh, by the positions before the skinning (d, 5
+        // qwords per vertex), as a token with its bone palette (rows 696 + index of the 4 weights' low 16 bits)
+        uint32_t bones = 0;
+        static thread_local bool s_verifying = false;
+        if (prog.skin && !token && rwobj::g_meshSkin && rwobj::g_findMesh && !uvs && !s_verifying)
+            bones = skinToken(d, top, itop, lit, mesh);
         // same UVs (a previous pass of the batch may have animated them in place) and base colours
-        if (const rwobj::RwObjectVertex *mv = mesh && !token ? rwobj::g_mesh(mesh, itop) : nullptr)
+        if (const rwobj::RwObjectVertex *mv = mesh && !token && !bones ? rwobj::g_mesh(mesh, itop) : nullptr)
             for (uint32_t k = 0; k < itop && mesh; ++k)
             {
                 int32_t c[4];
@@ -1137,12 +1217,13 @@ namespace
                     static_cast<float>(c[1]) != mv[k].col[1] || static_cast<float>(c[2]) != mv[k].col[2] || static_cast<float>(c[3]) != mv[k].col[3])
                     mesh = 0u;
             }
-        const uint16_t meshFlag = mesh ? rwobj::FMesh : 0u;
-        const uint32_t bytes = rwobj::packetBytes(itop, nLights, meshFlag);
+        const uint16_t meshFlag = mesh ? (bones ? rwobj::FMesh | rwobj::FSkin : rwobj::FMesh) : 0u;
+        const uint32_t bytes = rwobj::packetBytes(itop, nLights, meshFlag, bones);
         o.resize(bytes);
         rwobj::writeCarrierTag(o.data(), bytes);
         rwobj::RwObjectHeader h{};
         h.source = mesh;
+        h.bones = bones;
         h.magic = rwobj::kMagic;
         h.version = rwobj::kVersion;
         h.nVerts = itop;
@@ -1165,6 +1246,31 @@ namespace
         at += sizeof(h);
         std::memcpy(at, lights, nLights * sizeof(rwobj::RwObjectLight));
         at += nLights * sizeof(rwobj::RwObjectLight);
+        if (bones)
+            std::memcpy(at, d + kSkinPalette * 16u, bones * sizeof(rwobj::RwObjectBone));
+        static const bool s_skinVerify = std::getenv("PS2X_RWSKIN_VERIFY") && std::atoi(std::getenv("PS2X_RWSKIN_VERIFY")) != 0;
+        if (bones && s_skinVerify)
+        {
+            // the token's vertices against those of the object of the skinned vertices, both by the CPU stage
+            static thread_local std::vector<uint8_t> ref;
+            static thread_local std::vector<GSVertex> a, b;
+            s_verifying = true;
+            const bool built = objectPacket(prog, d, top, itop, vd, vtop, uvs, fx, ref);
+            s_verifying = false;
+            rwobj::vertices(o.data(), h, a);
+            if (built)
+                rwobj::vertices(ref.data(), *reinterpret_cast<const rwobj::RwObjectHeader *>(ref.data() + 16u), b);
+            double err = built && a.size() == b.size() ? 0.0 : 1e9;
+            for (size_t k = 0; k < a.size() && k < b.size(); ++k)
+                err = std::max({err, static_cast<double>(std::fabs(a[k].x - b[k].x)), static_cast<double>(std::fabs(a[k].y - b[k].y)),
+                                std::fabs(static_cast<double>(a[k].z) - static_cast<double>(b[k].z)) / 16.0,
+                                static_cast<double>(std::abs(a[k].r - b[k].r) + std::abs(a[k].g - b[k].g) + std::abs(a[k].b - b[k].b) +
+                                                    std::abs(a[k].a - b[k].a) + std::abs(a[k].fog - b[k].fog))});
+            g_skinStats.verifyMax = std::max(g_skinStats.verifyMax, err);
+            (err > 1e-3 ? g_skinStats.verifyBad : g_skinStats.verified).fetch_add(1, std::memory_order_relaxed);
+            if (err > 1e-3 && g_skinStats.verifyBad.load() <= 8)
+                std::fprintf(stderr, "[rwnative] SKIN TOKEN MISMATCH itop=%u bones=%u err=%g\n", itop, bones, err);
+        }
         if (mesh)
             return true;
         const V inv128 = _mm_set1_ps(0.0078125f);
