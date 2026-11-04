@@ -9,6 +9,7 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "game_overrides.h"
+#include "rw/rw_trace.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
@@ -391,6 +392,8 @@ namespace
 //   trace               log the next 3000 dispatches ([pc], [pc-stack]) -> ok
 //   gscap <path> [n]    GS frame capture of n VBlanks from now (tools/rwcap/gsreplay) -> ok; `gscap` alone: none|busy|done
 //   vucap <prefix> [n]  VU + GS capture (prefix.vu, prefix.gs; tools/rwcap/vureplay)  -> ok; `vucap` alone: none|busy|done
+//   rwcap <prefix> [n]  RenderWare calls + RDRAM of n images, VU + GS of the same interval (PS2X_RWTRACE=1;
+//                       tools/rwcap/rwtrace) -> ok|off; `rwcap` alone: none|busy|done|off
 namespace buzz { extern std::atomic<uint32_t> g_controlButtons; extern std::atomic<uint32_t> g_pcTraceArm;
                  void armGsCapture(const std::string &path, uint32_t frames, uint64_t tick); int gsCaptureStatus(); }
 namespace
@@ -532,6 +535,19 @@ namespace
                             rt->memory().armVuCapture(target, frames, rt->eeScheduler().currentVSyncTick() + 1u);
                             reply = "ok";
                         }
+                    }
+                    else if (cmd == "rwcap")
+                    {
+                        std::string target;
+                        uint32_t frames = 2u;
+                        line >> target >> frames;
+                        int status = buzz::rwtrace::captureStatus();
+                        if (status == 2 && (rt->memory().vuCaptureStatus() != 2 || buzz::gsCaptureStatus() != 2))
+                            status = 1; // the VU and GS files close at the next VU job and GS marker
+                        if (target.empty())
+                            reply = status < 0 ? "off" : status == 2 ? "done" : status == 1 ? "busy" : "none";
+                        else
+                            reply = buzz::rwtrace::armCapture(target, frames) ? "ok" : "off";
                     }
                     else if (cmd == "gscap")
                     {
@@ -3101,6 +3117,7 @@ namespace
         buzz::g_pinnedHeapBase = 0x00080000u;
         buzz::g_pinnedHeapLimit = 0x00100000u;
         runtime.configureGuestHeap(0x00080000u, 0x00100000u);
+        buzz::rwtrace::install(runtime); // PS2X_RWTRACE (chantier 1, voie V3)
         std::fprintf(stderr, "[buzz] game overrides applied (video ring%s)\n", !ntsc || std::atoi(ntsc) != 0 ? ", NTSC 60 Hz" : "");
     }
 }

@@ -1977,8 +1977,19 @@ namespace
         uint32_t frames = 2u, seen = 0u;
         FILE *file = nullptr;
         bool done = false;
+        bool stop = false; // buzz-native: rw_trace ends the capture at an image boundary, not after a VBlank count
     };
     VuCaptureControl g_vuCapture;
+}
+
+namespace buzz
+{
+    // the next VU worker job ends the capture (rw_trace.cpp, after syncVuWorker: everything before is recorded)
+    void vuCaptureStopAtNextJob()
+    {
+        std::lock_guard<std::mutex> lock(g_vuCapture.mutex);
+        g_vuCapture.stop = true;
+    }
 }
 
 struct PS2Memory::VuWorker
@@ -2322,6 +2333,7 @@ void PS2Memory::armVuCapture(const std::string &prefix, uint32_t frames, uint64_
     g_vuCapture.startTick = tick;
     g_vuCapture.seen = 0u;
     g_vuCapture.done = false;
+    g_vuCapture.stop = false;
     buzz::armGsCaptureByMarker(prefix + ".gs");
     g_vuCaptureArmed.store(true, std::memory_order_relaxed);
 }
@@ -2427,6 +2439,19 @@ void PS2Memory::vuCaptureJob(const std::vector<PendingTransfer> &gif, const std:
         std::fwrite(payload.data(), 1, n, c.file);
     };
     std::vector<uint8_t> payload;
+    if (c.stop)
+    {
+        if (c.file)
+        {
+            event(0xFFu, {});
+            std::fclose(c.file);
+            c.file = nullptr;
+            marker(2u);
+            std::fprintf(stderr, "[vu-capture] %u VBlanks written to %s.vu (stopped)\n", c.seen, c.prefix.c_str());
+        }
+        c.done = true;
+        return;
+    }
     if (!c.file)
     {
         if (tick < c.startTick || !(c.file = std::fopen((c.prefix + ".vu").c_str(), "wb")))
