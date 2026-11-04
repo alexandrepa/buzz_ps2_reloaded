@@ -9,7 +9,10 @@
 #include <deque>
 #include "runtime/ps2_address.h"
 
-std::vector<uint8_t> takeChainBuffer(); // buzz-native: a recycled DMA chain buffer (see the MTVU section)
+// buzz-native: recycled DMA chain buffers (see the MTVU section)
+std::vector<uint8_t> takeChainBuffer(size_t wanted = 0u);
+void appendChainBytes(std::vector<uint8_t> &buffer, const uint8_t *data, size_t size);
+void noteChainSize(size_t size);
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_vu1.h"
 #include "ps2_log.h"
@@ -1584,7 +1587,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
-                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            appendChainBytes(chainBuf, base2 + src, chunk);
                             bytes -= chunk;
                             src += chunk;
                         }
@@ -1603,7 +1606,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
                         // the tag payload. VIF chains use those bytes for two VIFcodes.
-                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
+                        appendChainBytes(chainBuf, localBase + tagPhys + 8u, 8u);
                     };
 
                     const bool isVifChannel =
@@ -1751,6 +1754,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     m_ioRegisters[channelBase + 0x00] = chcr;
 
+                    noteChainSize(chainBuf.size());
                     if (!chainBuf.empty())
                     {
                         PendingTransfer pt;
@@ -1890,22 +1894,68 @@ namespace buzz { extern bool g_gsAsyncAllowed; std::atomic<uint64_t> g_vuWorkerB
 std::atomic<uint64_t> g_vuWorkerSpinNs{0}, g_vuWorkerJobs{0}, g_vuWorkerSleeps{0}; }
 
 // buzz-native: buffers for the DMA chains the EE gathers (copied out of its memory at the kick), handed back by the
-// worker once processed: grown by insert, a fresh vector was reallocated and copied several times per chain
+// worker once processed: grown by insert, a fresh vector was reallocated and copied several times per chain.
+// In a round, chains average 0.4 to 0.5 MiB and reach 3 MiB: a fifth were above the former 1 MiB limit, never
+// recycled, and the others were often smaller than the chain that took them (4.4 reallocations per chain, about 9 % of
+// the game thread in moving what had been gathered). Buffers up to 4 MiB are now kept, within a total budget; a chain
+// takes the largest one, reserved beforehand to the size of the recent chains, a single transfer the smallest that
+// fits; the transfers the EE runs itself give theirs back too. PS2X_DMA_POOL_OLD=1: the former pool.
 namespace
 {
     std::mutex g_chainPoolMutex;
     std::vector<std::vector<uint8_t>> g_chainPool;
+    size_t g_chainPoolBytes = 0u; // capacity held by g_chainPool
+    const bool g_chainPoolOld = std::getenv("PS2X_DMA_POOL_OLD") != nullptr;
+    constexpr size_t kChainPoolMaxBuffer = 4u << 20, kChainPoolBudget = 48u << 20, kChainMinGrowth = 1u << 20;
+    std::atomic<size_t> g_chainSizeHint{0u}; // the largest recent chain, slowly decaying
 }
 
-std::vector<uint8_t> takeChainBuffer()
+void noteChainSize(size_t size)
 {
-    std::lock_guard<std::mutex> lock(g_chainPoolMutex);
-    if (g_chainPool.empty())
-        return {};
-    std::vector<uint8_t> buffer = std::move(g_chainPool.back());
-    g_chainPool.pop_back();
-    buffer.clear();
+    const size_t hint = g_chainSizeHint.load(std::memory_order_relaxed);
+    g_chainSizeHint.store(std::min(kChainPoolMaxBuffer, std::max(size, hint - hint / 256u)), std::memory_order_relaxed);
+}
+
+// wanted: the size when known (the smallest buffer that holds it), 0 for a chain (the largest buffer)
+std::vector<uint8_t> takeChainBuffer(size_t wanted)
+{
+    std::vector<uint8_t> buffer;
+    {
+        std::lock_guard<std::mutex> lock(g_chainPoolMutex);
+        if (!g_chainPool.empty())
+        {
+            if (!g_chainPoolOld)
+            {
+                size_t largest = 0u, fit = SIZE_MAX;
+                for (size_t i = 0u; i < g_chainPool.size(); ++i)
+                {
+                    const size_t capacity = g_chainPool[i].capacity();
+                    if (capacity > g_chainPool[largest].capacity())
+                        largest = i;
+                    if (wanted != 0u && capacity >= wanted && (fit == SIZE_MAX || capacity < g_chainPool[fit].capacity()))
+                        fit = i;
+                }
+                std::swap(g_chainPool[fit != SIZE_MAX ? fit : largest], g_chainPool.back());
+            }
+            buffer = std::move(g_chainPool.back());
+            g_chainPool.pop_back();
+            g_chainPoolBytes -= std::min(g_chainPoolBytes, buffer.capacity());
+            buffer.clear();
+        }
+    }
+    // a chain's size is unknown until its tags are walked: reserving the recent maximum while the buffer is empty
+    // avoids growing it, and copying what was gathered, in the middle of the chain
+    if (wanted == 0u && !g_chainPoolOld)
+        buffer.reserve(g_chainSizeHint.load(std::memory_order_relaxed));
     return buffer;
+}
+
+void appendChainBytes(std::vector<uint8_t> &buffer, const uint8_t *data, size_t size)
+{
+    const size_t needed = buffer.size() + size;
+    if (!g_chainPoolOld && needed > buffer.capacity()) // geometric, but not past what the pool keeps
+        buffer.reserve(std::max(needed, std::min(std::max(buffer.capacity() * 2u, kChainMinGrowth), kChainPoolMaxBuffer)));
+    buffer.insert(buffer.end(), data, data + size);
 }
 
 namespace buzz
@@ -1936,9 +1986,17 @@ struct PS2Memory::VuWorker
     static void giveBackChainBuffers(std::vector<PendingTransfer> &list)
     {
         std::lock_guard<std::mutex> lock(g_chainPoolMutex);
+        const size_t maxBuffer = g_chainPoolOld ? (1u << 20) : kChainPoolMaxBuffer;
+        const size_t budget = g_chainPoolOld ? SIZE_MAX : kChainPoolBudget;
         for (PendingTransfer &transfer : list)
-            if (transfer.chainData.capacity() != 0u && transfer.chainData.capacity() <= (1u << 20) && g_chainPool.size() < 64u)
+        {
+            const size_t capacity = transfer.chainData.capacity();
+            if (capacity != 0u && capacity <= maxBuffer && g_chainPool.size() < 64u && g_chainPoolBytes + capacity <= budget)
+            {
+                g_chainPoolBytes += capacity;
                 g_chainPool.push_back(std::move(transfer.chainData));
+            }
+        }
     }
 
     struct Job
@@ -2221,6 +2279,8 @@ void PS2Memory::materializeTransfers(std::vector<PendingTransfer> &list)
         const uint8_t *base = p.fromScratchpad ? m_scratchpad : m_rdram;
         const uint32_t limit = p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
         uint32_t bytesLeft = static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(p.qwc) * 16ull, 0xFFFFFFF0ull));
+        if (!g_chainPoolOld)
+            p.chainData = takeChainBuffer(bytesLeft); // buzz-native: a pooled buffer, handed back by the worker like a chain
         p.chainData.reserve(bytesLeft);
         while (bytesLeft > 0)
         {
@@ -2663,6 +2723,12 @@ void PS2Memory::processPendingTransfers()
     {
         syncVuWorker();
         executeTransfers(gif, vif0, vif1);
+        if (!g_chainPoolOld) // buzz-native: these buffers were dropped
+        {
+            VuWorker::giveBackChainBuffers(gif);
+            VuWorker::giveBackChainBuffers(vif0);
+            VuWorker::giveBackChainBuffers(vif1);
+        }
     }
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
