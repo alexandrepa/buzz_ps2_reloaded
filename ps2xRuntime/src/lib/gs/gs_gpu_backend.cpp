@@ -11,7 +11,21 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 
+#if defined(__ANDROID__)
+// Android: GLES 3 through EGL (raylib's context is EGL); the entry points come from eglGetProcAddress
+#define BUZZ_GS_EGL 1
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <dlfcn.h>
+#define GL_SRC1_ALPHA GL_SRC1_ALPHA_EXT
+#define GL_ONE_MINUS_SRC1_ALPHA GL_ONE_MINUS_SRC1_ALPHA_EXT
+#define GL_LAST_VERTEX_CONVENTION 0x8E4E
+typedef void(GL_APIENTRYP PFNGLPROVOKINGVERTEXPROC)(GLenum mode);
+#else
+#define BUZZ_GS_EGL 0
 #include <GL/glcorearb.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -54,9 +68,23 @@ namespace
 {
     constexpr int kGlfwVisible = 0x00020004, kGlfwFocused = 0x00020001, kGlfwFocusOnShow = 0x0002000C;
     constexpr int kGlfwContextMajor = 0x00022002, kGlfwContextMinor = 0x00022003, kGlfwForwardCompat = 0x00022006;
-    constexpr int kGlfwProfile = 0x00022008;
+    constexpr int kGlfwProfile = 0x00022008, kGlfwClientApi = 0x00022001, kGlfwCreationApi = 0x0002200B;
+    constexpr int kGlfwOpenGlEsApi = 0x00030002, kGlfwEglContextApi = 0x00036002;
 
-    // ---- OpenGL entry points (loaded through GLFW, named without the gl prefix) ----
+    void *glProc(const char *name)
+    {
+#if BUZZ_GS_EGL
+        if (void *p = reinterpret_cast<void *>(eglGetProcAddress(name)))
+            return p;
+        static void *lib = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
+        return lib ? dlsym(lib, name) : nullptr;
+#else
+        return glfwGetProcAddress(name);
+#endif
+    }
+
+    // ---- OpenGL entry points (loaded through GLFW, or EGL on Android, named without the gl prefix); the subset
+    // common to OpenGL 3.3 core and OpenGL ES 3.0, plus the optional ones (null when missing) ----
     struct GlApi
     {
 #define BUZZ_GL_FUNCS(X)                                                                                          \
@@ -101,7 +129,6 @@ namespace
     X(PFNGLUNIFORM2IPROC, Uniform2i)                                                                              \
     X(PFNGLUNIFORM3FPROC, Uniform3f)                                                                              \
     X(PFNGLUNIFORM4IPROC, Uniform4i)                                                                              \
-    X(PFNGLBINDFRAGDATALOCATIONINDEXEDPROC, BindFragDataLocationIndexed)                                          \
     X(PFNGLBINDATTRIBLOCATIONPROC, BindAttribLocation)                                                            \
     X(PFNGLVIEWPORTPROC, Viewport)                                                                                \
     X(PFNGLSCISSORPROC, Scissor)                                                                                  \
@@ -115,23 +142,25 @@ namespace
     X(PFNGLDRAWARRAYSPROC, DrawArrays)                                                                            \
     X(PFNGLREADPIXELSPROC, ReadPixels)                                                                            \
     X(PFNGLREADBUFFERPROC, ReadBuffer)                                                                            \
-    X(PFNGLDRAWBUFFERPROC, DrawBuffer)                                                                            \
     X(PFNGLFINISHPROC, Finish)                                                                                    \
     X(PFNGLFLUSHPROC, Flush)                                                                                      \
-    X(PFNGLPROVOKINGVERTEXPROC, ProvokingVertex)                                                                  \
+    X(PFNGLGETSTRINGPROC, GetString)                                                                              \
+    X(PFNGLBLENDCOLORPROC, BlendColor)                                                                            \
     X(PFNGLCLEARCOLORPROC, ClearColor)                                                                            \
     X(PFNGLCLEARPROC, Clear)                                                                                      \
     X(PFNGLFENCESYNCPROC, FenceSync)                                                                              \
     X(PFNGLCLIENTWAITSYNCPROC, ClientWaitSync)                                                                    \
     X(PFNGLDELETESYNCPROC, DeleteSync)
+#define BUZZ_GL_OPTIONAL_FUNCS(X) X(PFNGLPROVOKINGVERTEXPROC, ProvokingVertex) // desktop only (GLES: always the last vertex)
 #define BUZZ_GL_DECLARE(type, name) type name = nullptr;
         BUZZ_GL_FUNCS(BUZZ_GL_DECLARE)
+        BUZZ_GL_OPTIONAL_FUNCS(BUZZ_GL_DECLARE)
 #undef BUZZ_GL_DECLARE
         bool load()
         {
             bool ok = true;
 #define BUZZ_GL_LOAD(type, name)                                                                                  \
-    name = reinterpret_cast<type>(glfwGetProcAddress("gl" #name));                                                \
+    name = reinterpret_cast<type>(glProc("gl" #name));                                                            \
     if (!name)                                                                                                    \
     {                                                                                                             \
         std::fprintf(stderr, "[gs-gpu] missing gl" #name "\n");                                                   \
@@ -139,6 +168,9 @@ namespace
     }
             BUZZ_GL_FUNCS(BUZZ_GL_LOAD)
 #undef BUZZ_GL_LOAD
+#define BUZZ_GL_LOAD_OPTIONAL(type, name) name = reinterpret_cast<type>(glProc("gl" #name));
+            BUZZ_GL_OPTIONAL_FUNCS(BUZZ_GL_LOAD_OPTIONAL)
+#undef BUZZ_GL_LOAD_OPTIONAL
             return ok;
         }
     } gl;
@@ -146,17 +178,48 @@ namespace
     // the context shared with the window, created by PrepareContext on the main thread
     std::mutex g_contextMutex;
     std::condition_variable g_contextCv;
+    // PS2X_GL_ES=1 on the PC: the worker gets a GLES 3 context of its own (Mesa, through EGL), not shared with the
+    // desktop GL window, so frames are presented through the CPU path
+    bool g_unshared = false;
+#if BUZZ_GS_EGL
+    EGLDisplay g_eglDisplay = EGL_NO_DISPLAY;
+    EGLContext g_eglContext = EGL_NO_CONTEXT;
+    EGLSurface g_eglSurface = EGL_NO_SURFACE;
+    bool contextReady() { return g_eglContext != EGL_NO_CONTEXT; }
+    bool makeWorkerCurrent() { return eglMakeCurrent(g_eglDisplay, g_eglSurface, g_eglSurface, g_eglContext) == EGL_TRUE; }
+#else
     GLFWwindow *g_shareWindow = nullptr;
+    bool contextReady() { return g_shareWindow != nullptr; }
+    bool makeWorkerCurrent()
+    {
+        glfwMakeContextCurrent(g_shareWindow);
+        return true;
+    }
+#endif
 
-    const char *kVertexShader = R"(#version 330 core
-layout(location = 0) in vec3 aPos;   // x, y in render target pixels, z in [0, 1]
+    // shader sources are written for GLSL 3.30; GLSL ES 3.00 gets precisions, no noperspective (every vertex has
+    // w = 1, so perspective-correct interpolation is the same) and dual-source outputs from EXT_blend_func_extended
+    // (BUZZ_DUAL 0 without it: one output, the blend factor in its alpha, see setBlend)
+    std::string shaderSource(const char *body, bool es, bool dual)
+    {
+        std::string header = es ? "#version 300 es\n" : "#version 330 core\n";
+        if (es && dual)
+            header += "#extension GL_EXT_blend_func_extended : require\n";
+        if (es)
+            header += "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n";
+        header += es ? "#define NOPERSPECTIVE\n" : "#define NOPERSPECTIVE noperspective\n";
+        header += dual ? "#define BUZZ_DUAL 1\n" : "#define BUZZ_DUAL 0\n";
+        return header + body;
+    }
+
+    const char *kVertexShader = R"(layout(location = 0) in vec3 aPos;   // x, y in render target pixels, z in [0, 1]
 layout(location = 1) in vec4 aColor; // RGBA bytes, normalized
 layout(location = 2) in vec3 aTex;   // S, T, Q (or texel U, V, 1)
 layout(location = 3) in float aFog;  // fog byte, normalized
 uniform vec2 uViewport;
-noperspective out vec3 vTex;
-noperspective out vec4 vColor;
-noperspective out float vFog;
+NOPERSPECTIVE out vec3 vTex;
+NOPERSPECTIVE out vec4 vColor;
+NOPERSPECTIVE out float vFog;
 flat out vec4 vFlat;
 invariant gl_Position;
 void main()
@@ -169,10 +232,9 @@ void main()
 }
 )";
 
-    const char *kFragmentShader = R"(#version 330 core
-noperspective in vec3 vTex;
-noperspective in vec4 vColor;
-noperspective in float vFog;
+    const char *kFragmentShader = R"(NOPERSPECTIVE in vec3 vTex;
+NOPERSPECTIVE in vec4 vColor;
+NOPERSPECTIVE in float vFog;
 flat in vec4 vFlat;
 uniform sampler2D uTex;
 uniform sampler2D uDest;
@@ -186,8 +248,13 @@ uniform ivec4 uRegion;   // MINU, MAXU, MINV, MAXV
 uniform ivec4 uTexa;     // render target sampled in place as RGB24 (1) or RGBA16 (2): mode, TA0, TA1, AEM
 uniform float uFix;      // FIX / 128 when the blend uses FIX, -1 for As
 uniform vec3 uFogColor;
+#if BUZZ_DUAL
 layout(location = 0, index = 0) out vec4 oColor;
 layout(location = 0, index = 1) out vec4 oFactor;
+#else
+out vec4 oColor;
+uniform int uFactorInAlpha; // no dual source: the blend factor As / 128 replaces the stored alpha
+#endif
 
 int wrapc(int c, int size, int mode, int mn, int mx)
 {
@@ -300,21 +367,32 @@ void main()
     float factor = uFix >= 0.0 ? uFix : o.a / 128.0;
     if (uPabe != 0 && o.a < 128.0)
         factor = 1.0;
+#if BUZZ_DUAL
     oFactor = vec4(0.0, 0.0, 0.0, factor);
+#else
+    if (uFactorInAlpha != 0)
+        oColor.a = factor;
+#endif
 }
 )";
 
     // deinterlacing of interlaced FRAME mode fields (presentOnGpu): output line L (of the 2 x field height) comes from
     // field line L / 2 of the top field (even L) and of the bottom field (odd L) for weave, from both averaged for blend
-    const char *kPresentVertexShader = R"(#version 330 core
-void main()
+    const char *kPresentVertexShader = R"(void main()
 {
     vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
     gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }
 )";
-    const char *kPresentFragmentShader = R"(#version 330 core
-uniform sampler2D uTop, uBottom;
+    const char *kDepthPackFragmentShader = R"(uniform sampler2D uDepth;
+out vec4 oColor;
+void main()
+{
+    uint bits = floatBitsToUint(texelFetch(uDepth, ivec2(gl_FragCoord.xy), 0).r);
+    oColor = vec4(uvec4(bits, bits >> 8, bits >> 16, bits >> 24) & 255u) / 255.0;
+}
+)";
+    const char *kPresentFragmentShader = R"(uniform sampler2D uTop, uBottom;
 uniform ivec2 uTopOrigin, uBottomOrigin;
 uniform int uScale, uMode;
 out vec4 oColor;
@@ -458,8 +536,11 @@ struct GSGpuBackend::Impl
 
     // ---- worker state ----
     bool glReady = false;
-    GLFWwindow *context = nullptr;
+    bool es = false, dual = true; // GLES context; dual-source blending available
     GLuint program = 0, vao = 0, vbo = 0;
+    GLuint depthPackProgram = 0, depthPackTex = 0, depthPackFbo = 0; // GLES: depth read back through an RGBA8 copy
+    GLint depthPackSource = -1;
+    uint32_t depthPackW = 0, depthPackH = 0;
     GLuint presentProgram = 0, presentVao = 0;
     // values last given to the main program's uniforms (they belong to the program object, which only the draws
     // update): a draw sets only those that change, about two thirds of the calls otherwise
@@ -522,7 +603,7 @@ struct GSGpuBackend::Impl
     struct Uniforms
     {
         GLint viewport, tex, tme, fst, tfx, tcc, iip, linear, fge, fba, pabe, atst, aref, atPass, texSize, texLimit, texScale, wrap,
-            region, texa, fix, fogColor, dest, date, datm;
+            region, texa, fix, fogColor, dest, date, datm, factorInAlpha;
     } u{};
 
     struct RenderTarget
@@ -890,18 +971,34 @@ struct GSGpuBackend::Impl
     {
         {
             std::unique_lock<std::mutex> lock(g_contextMutex);
-            if (!g_shareWindow)
-                g_contextCv.wait_for(lock, std::chrono::milliseconds(50), [] { return g_shareWindow != nullptr; });
-            if (!g_shareWindow)
+            if (!contextReady())
+                g_contextCv.wait_for(lock, std::chrono::milliseconds(50), [] { return contextReady(); });
+            if (!contextReady())
                 return false;
-            context = g_shareWindow;
         }
-        glfwMakeContextCurrent(context);
+        if (!makeWorkerCurrent())
+        {
+            std::fprintf(stderr, "[gs-gpu] cannot make the GS context current\n");
+            return false;
+        }
         if (!gl.load())
             return false;
-        const auto compile = [](GLenum type, const char *source) -> GLuint
+        const char *version = reinterpret_cast<const char *>(gl.GetString(GL_VERSION));
+        es = version && std::strncmp(version, "OpenGL ES", 9) == 0;
+        if (es)
+        {
+            const char *extensions = reinterpret_cast<const char *>(gl.GetString(GL_EXTENSIONS));
+            dual = extensions && std::strstr(extensions, "GL_EXT_blend_func_extended") != nullptr;
+            if (const char *env = std::getenv("PS2X_GL_ES_DUAL"); env && std::atoi(env) == 0)
+                dual = false; // test of the fallback
+            std::fprintf(stderr, "[gs-gpu] %s, %s\n", version,
+                         dual ? "EXT_blend_func_extended" : "no dual-source blending: blend factor As / 128 stored as alpha");
+        }
+        const auto compile = [this](GLenum type, const char *body) -> GLuint
         {
             const GLuint shader = gl.CreateShader(type);
+            const std::string text = shaderSource(body, es, dual);
+            const char *source = text.c_str();
             gl.ShaderSource(shader, 1, &source, nullptr);
             gl.CompileShader(shader);
             GLint ok = 0;
@@ -959,6 +1056,7 @@ struct GSGpuBackend::Impl
         BUZZ_UNIFORM(texLimit, "uTexLimit") BUZZ_UNIFORM(texScale, "uTexScale") BUZZ_UNIFORM(wrap, "uWrap") BUZZ_UNIFORM(region, "uRegion") BUZZ_UNIFORM(texa, "uTexa") BUZZ_UNIFORM(fix, "uFix")
         BUZZ_UNIFORM(fogColor, "uFogColor")
         BUZZ_UNIFORM(dest, "uDest") BUZZ_UNIFORM(date, "uDate") BUZZ_UNIFORM(datm, "uDatm")
+        BUZZ_UNIFORM(factorInAlpha, "uFactorInAlpha")
 #undef BUZZ_UNIFORM
         gl.Uniform1i(u.tex, 0);
         gl.Uniform1i(u.dest, 1);
@@ -972,7 +1070,24 @@ struct GSGpuBackend::Impl
         gl.VertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void *>(offsetof(Vertex, fog)));
         for (GLuint i = 0; i < 4; ++i)
             gl.EnableVertexAttribArray(i);
-        gl.ProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+        if (gl.ProvokingVertex)
+            gl.ProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+        if (es)
+        {
+            depthPackProgram = gl.CreateProgram();
+            gl.AttachShader(depthPackProgram, compile(GL_VERTEX_SHADER, kPresentVertexShader));
+            gl.AttachShader(depthPackProgram, compile(GL_FRAGMENT_SHADER, kDepthPackFragmentShader));
+            gl.LinkProgram(depthPackProgram);
+            gl.GetProgramiv(depthPackProgram, GL_LINK_STATUS, &linked);
+            if (!linked)
+            {
+                std::fprintf(stderr, "[gs-gpu] depth pack link failed\n");
+                depthPackProgram = 0;
+            }
+            else
+                depthPackSource = gl.GetUniformLocation(depthPackProgram, "uDepth");
+            gl.UseProgram(program);
+        }
         gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
         gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
         glReady = true;
@@ -1862,6 +1977,8 @@ struct GSGpuBackend::Impl
     {
         if (!k.abe)
         {
+            if (!dual)
+                setI(u.factorInAlpha, 0);
             gl.Disable(GL_BLEND);
             return true;
         }
@@ -1870,7 +1987,18 @@ struct GSGpuBackend::Impl
             unsupported(6);
         // 0 = Cs, 1 = Cd, 2 = 0
         GLenum src = GL_ONE, dst = GL_ZERO, eq = GL_FUNC_ADD;
-        const GLenum X = GL_SRC1_ALPHA, IX = GL_ONE_MINUS_SRC1_ALPHA;
+        // without dual-source blending: FIX through the constant colour (exact), As through the source alpha, which
+        // then stores As / 128 instead of As (wrong only where the frame's alpha is read again)
+        const bool fix = C == 2u;
+        GLenum X = GL_SRC1_ALPHA, IX = GL_ONE_MINUS_SRC1_ALPHA;
+        if (!dual)
+        {
+            X = fix ? GL_CONSTANT_ALPHA : GL_SRC_ALPHA;
+            IX = fix ? GL_ONE_MINUS_CONSTANT_ALPHA : GL_ONE_MINUS_SRC_ALPHA;
+            if (fix)
+                gl.BlendColor(0.0f, 0.0f, 0.0f, std::min(1.0f, static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f));
+            setI(u.factorInAlpha, fix ? 0 : 1);
+        }
         bool ok = true;
         if (A == B)
         {
@@ -2111,6 +2239,48 @@ struct GSGpuBackend::Impl
     }
 
     // ---------------------------------------------------------------- presentation and readbacks
+    // GLES 3.0 cannot read a depth buffer: the depth texture is drawn into an RGBA8 target, each float's bits as bytes
+    void readDepthEs(GLuint depthTex, uint32_t w, uint32_t h, float *out)
+    {
+        if (!depthPackProgram)
+        {
+            std::fill(out, out + static_cast<size_t>(w) * h, 0.0f);
+            return;
+        }
+        if (!depthPackTex)
+        {
+            gl.GenTextures(1, &depthPackTex);
+            gl.GenFramebuffers(1, &depthPackFbo);
+        }
+        gl.BindTexture(GL_TEXTURE_2D, depthPackTex);
+        if (depthPackW != w || depthPackH != h)
+        {
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            depthPackW = w;
+            depthPackH = h;
+        }
+        gl.BindFramebuffer(GL_FRAMEBUFFER, depthPackFbo);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, depthPackTex, 0);
+        gl.Viewport(0, 0, static_cast<GLint>(w), static_cast<GLint>(h));
+        gl.Disable(GL_BLEND);
+        gl.Disable(GL_DEPTH_TEST);
+        gl.Disable(GL_SCISSOR_TEST);
+        gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        gl.UseProgram(depthPackProgram);
+        gl.BindTexture(GL_TEXTURE_2D, depthTex);
+        currentTexture = 0;
+        gl.Uniform1i(depthPackSource, 0);
+        gl.BindVertexArray(presentVao);
+        gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        gl.BindVertexArray(vao);
+        std::vector<uint32_t> bits(static_cast<size_t>(w) * h);
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+        gl.ReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, bits.data());
+        std::memcpy(out, bits.data(), bits.size() * sizeof(float)); // little-endian: R holds the low byte
+    }
+
     void writeBackAll()
     {
         wbTag = "all";
@@ -2123,8 +2293,13 @@ struct GSGpuBackend::Impl
                 continue;
             d.used = 1024u;
             std::vector<float> depth(static_cast<size_t>(d.width) * d.used * scale * scaleY);
-            bindFramebuffer(target(d.zbp, d.fbw, GS_PSM_CT32).tex, d.tex); // any colour attachment will do
-            gl.ReadPixels(0, 0, d.width * scale, d.used * scaleY, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
+            if (es)
+                readDepthEs(d.tex, d.width * scale, d.used * scaleY, depth.data());
+            else
+            {
+                bindFramebuffer(target(d.zbp, d.fbw, GS_PSM_CT32).tex, d.tex); // any colour attachment will do
+                gl.ReadPixels(0, 0, d.width * scale, d.used * scaleY, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
+            }
             std::vector<uint32_t> raw(static_cast<size_t>(d.width) * d.used);
             const double zmax = static_cast<double>(zMax(d.psm));
             for (uint32_t y = 0; y < d.used; ++y) // one sample (the block's centre) per native pixel
@@ -2212,7 +2387,7 @@ struct GSGpuBackend::Impl
     bool presentOnGpu(const GSPresentationRequest &request, PresentationFrame &frame)
     {
         static const bool disabled = std::getenv("PS2X_GS_GPU_PRESENT") && std::atoi(std::getenv("PS2X_GS_GPU_PRESENT")) == 0;
-        if (disabled || request.cpuPixels || request.hasPreferredSource)
+        if (disabled || g_unshared || request.cpuPixels || request.hasPreferredSource)
             return false;
         const auto hasSetup = [](uint64_t display, uint64_t dispfb)
         {
@@ -2399,27 +2574,75 @@ bool GSGpuBackend::Requested()
 void GSGpuBackend::PrepareContext()
 {
     std::lock_guard<std::mutex> lock(g_contextMutex);
-    if (g_shareWindow)
+    if (contextReady())
         return;
+#if BUZZ_GS_EGL
+    // a GLES 3 context sharing raylib's (EGL, possibly created as GLES 2), on a small pbuffer: the worker only draws
+    // into framebuffer objects
+    const EGLDisplay display = eglGetCurrentDisplay();
+    const EGLContext main = eglGetCurrentContext();
+    if (display == EGL_NO_DISPLAY || main == EGL_NO_CONTEXT)
+    {
+        std::fprintf(stderr, "[gs-gpu] no current EGL context to share\n");
+        return;
+    }
+    const EGLint configAttribs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                                    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+    EGLConfig config = nullptr;
+    EGLint configs = 0;
+    if (!eglChooseConfig(display, configAttribs, &config, 1, &configs) || configs < 1)
+    {
+        std::fprintf(stderr, "[gs-gpu] no GLES 3 pbuffer EGL config\n");
+        return;
+    }
+    const EGLint contextAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    const EGLContext context = eglCreateContext(display, config, main, contextAttribs);
+    const EGLint surfaceAttribs[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+    const EGLSurface surface = context != EGL_NO_CONTEXT ? eglCreatePbufferSurface(display, config, surfaceAttribs) : EGL_NO_SURFACE;
+    if (context == EGL_NO_CONTEXT || surface == EGL_NO_SURFACE)
+    {
+        std::fprintf(stderr, "[gs-gpu] cannot create the shared EGL context (0x%x)\n", eglGetError());
+        if (context != EGL_NO_CONTEXT)
+            eglDestroyContext(display, context);
+        return;
+    }
+    g_eglDisplay = display;
+    g_eglSurface = surface;
+    g_eglContext = context;
+#else
     GLFWwindow *main = glfwGetCurrentContext();
     if (!main)
     {
         std::fprintf(stderr, "[gs-gpu] no current OpenGL context to share\n");
         return;
     }
+    const char *es = std::getenv("PS2X_GL_ES");
+    g_unshared = es && std::atoi(es) != 0;
     glfwDefaultWindowHints();
     glfwWindowHint(kGlfwVisible, 0);
     glfwWindowHint(kGlfwFocused, 0);
     glfwWindowHint(kGlfwFocusOnShow, 0);
-    glfwWindowHint(kGlfwContextMajor, glfwGetWindowAttrib(main, kGlfwContextMajor));
-    glfwWindowHint(kGlfwContextMinor, glfwGetWindowAttrib(main, kGlfwContextMinor));
-    glfwWindowHint(kGlfwProfile, glfwGetWindowAttrib(main, kGlfwProfile));
-    glfwWindowHint(kGlfwForwardCompat, glfwGetWindowAttrib(main, kGlfwForwardCompat));
-    g_shareWindow = glfwCreateWindow(16, 16, "gs", nullptr, main);
+    if (g_unshared)
+    {
+        glfwWindowHint(kGlfwClientApi, kGlfwOpenGlEsApi);
+        glfwWindowHint(kGlfwCreationApi, kGlfwEglContextApi);
+        glfwWindowHint(kGlfwContextMajor, 3);
+        glfwWindowHint(kGlfwContextMinor, 0);
+    }
+    else
+    {
+        glfwWindowHint(kGlfwContextMajor, glfwGetWindowAttrib(main, kGlfwContextMajor));
+        glfwWindowHint(kGlfwContextMinor, glfwGetWindowAttrib(main, kGlfwContextMinor));
+        glfwWindowHint(kGlfwProfile, glfwGetWindowAttrib(main, kGlfwProfile));
+        glfwWindowHint(kGlfwForwardCompat, glfwGetWindowAttrib(main, kGlfwForwardCompat));
+    }
+    g_shareWindow = glfwCreateWindow(16, 16, "gs", nullptr, g_unshared ? nullptr : main);
     glfwDefaultWindowHints();
     glfwMakeContextCurrent(main); // creating a window may change the current context
     if (!g_shareWindow)
-        std::fprintf(stderr, "[gs-gpu] cannot create the shared OpenGL context\n");
+        std::fprintf(stderr, g_unshared ? "[gs-gpu] cannot create the GLES 3 context (PS2X_GL_ES)\n"
+                                         : "[gs-gpu] cannot create the shared OpenGL context\n");
+#endif
     g_contextCv.notify_all();
 }
 

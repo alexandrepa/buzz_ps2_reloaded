@@ -576,7 +576,13 @@ namespace
     }
 }
 
+#if defined(__ANDROID__)
+extern "C" void (*eglGetProcAddress(const char *procname))(void);
+[[maybe_unused]] static void *glProc(const char *name) { return reinterpret_cast<void *>(eglGetProcAddress(name)); }
+#else
 extern "C" void *glfwGetProcAddress(const char *procname);
+[[maybe_unused]] static void *glProc(const char *name) { return glfwGetProcAddress(name); }
+#endif
 
 // buzz-native: GPU presentation (GSGpuBackend): the latched frame is a texture of the window's share group, drawn
 // directly once the GS worker's fence is passed (server-side wait). 0 when the frame came as CPU pixels.
@@ -588,8 +594,8 @@ static uint32_t TakeGpuFrame(PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHe
 #else
     using WaitSyncFn = void (*)(void *, unsigned, uint64_t);
     using DeleteSyncFn = void (*)(void *);
-    static const auto waitSync = reinterpret_cast<WaitSyncFn>(glfwGetProcAddress("glWaitSync"));
-    static const auto deleteSync = reinterpret_cast<DeleteSyncFn>(glfwGetProcAddress("glDeleteSync"));
+    static const auto waitSync = reinterpret_cast<WaitSyncFn>(glProc("glWaitSync"));
+    static const auto deleteSync = reinterpret_cast<DeleteSyncFn>(glProc("glDeleteSync"));
     uint32_t texture = 0, width = 0, height = 0;
     void *fence = nullptr;
     if (!rt->gs().takeLatchedGpuFrame(texture, fence, width, height))
