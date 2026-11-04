@@ -567,8 +567,19 @@ struct GSGpuBackend::Impl
         uint32_t pageFirst = 0, pageEnd = 0;
         std::vector<uint32_t> gens;
         uint64_t lastUse = 0;
+        uint32_t bytes = 0;
     };
     std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> textures;
+    // decoded textures are content-addressed, so stale contents stay until evicted: least recently used first, past
+    // 4096 entries or PS2X_GS_TEX_BUDGET_MB of texels (128 by default, for the memory of mobile GPUs)
+    uint64_t textureBytes = 0;
+    const uint64_t textureBudget = []
+    {
+        const char *env = std::getenv("PS2X_GS_TEX_BUDGET_MB");
+        const long mb = env ? std::atol(env) : 128;
+        return static_cast<uint64_t>(mb > 0 ? mb : 128) << 20;
+    }();
+    uint64_t evictedTextures = 0;
     std::array<uint32_t, 512> pageGen{};
     std::array<uint64_t, 512> pageHash{};
     std::array<uint8_t, 512> pageDirty{};
@@ -836,10 +847,11 @@ struct GSGpuBackend::Impl
                 const double sec = std::chrono::duration<double>(now - s_last).count();
                 if (sec >= 2.0)
                 {
-                    std::fprintf(stderr, "[gs-gpu] per s: prims=%.0f draws=%.0f decodes=%.0f decodedTexels=%.0f writebacks=%.0f rtUploads=%.0f feedback=%.0f textures=%zu gpuPresents=%.0f busy=%.0f%%\n",
+                    std::fprintf(stderr, "[gs-gpu] per s: prims=%.0f draws=%.0f decodes=%.0f decodedTexels=%.0f writebacks=%.0f rtUploads=%.0f feedback=%.0f textures=%zu texMB=%.1f evicted=%llu gpuPresents=%.0f busy=%.0f%%\n",
                                  prims.exchange(0) / sec, drawCalls.exchange(0) / sec, decodes.exchange(0) / sec,
                                  decodedTexels.exchange(0) / sec, writeBacks.exchange(0) / sec, rtUploads.exchange(0) / sec,
-                                 feedbackCopies.exchange(0) / sec, textures.size(), static_cast<double>(gpuPresents) / sec,
+                                 feedbackCopies.exchange(0) / sec, textures.size(), textureBytes / 1048576.0,
+                                 static_cast<unsigned long long>(evictedTextures), static_cast<double>(gpuPresents) / sec,
                                  100.0 * s_busy / 1e9 / sec);
                     gpuPresents = 0;
                     std::string causes = " weaves=" + std::to_string(weaves);
@@ -1496,6 +1508,8 @@ struct GSGpuBackend::Impl
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, limitW, limitH, 0, GL_RGBA, GL_UNSIGNED_BYTE, decodeBuffer.data());
+            entry.bytes = limitW * limitH * 4u;
+            textureBytes += entry.bytes;
         }
         else
         {
@@ -1503,7 +1517,7 @@ struct GSGpuBackend::Impl
             gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, limitW, limitH, GL_RGBA, GL_UNSIGNED_BYTE, decodeBuffer.data());
         }
         currentTexture = 0;
-        if (textures.size() > 4096u)
+        if (textures.size() > 4096u || textureBytes > textureBudget)
             evictTextures();
         return entry.tex;
     }
@@ -1514,12 +1528,15 @@ struct GSGpuBackend::Impl
         for (const auto &[k, e] : textures)
             byAge.emplace_back(e.lastUse, k);
         std::sort(byAge.begin(), byAge.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-        for (size_t i = 0; i < byAge.size() / 2u; ++i)
+        // down to half the entries and three quarters of the budget; the newest (the texture just returned) stays
+        for (size_t i = 0; i + 1u < byAge.size() && (textures.size() > 2048u || textureBytes > textureBudget / 4u * 3u); ++i)
         {
             auto found = textures.find(byAge[i].second);
             if (found->second.tex)
                 gl.DeleteTextures(1, &found->second.tex);
+            textureBytes -= found->second.bytes;
             textures.erase(found);
+            ++evictedTextures;
         }
     }
 
