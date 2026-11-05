@@ -15,7 +15,8 @@ namespace buzz::rwrender
     // outputs are those of gs_gpu_backend's vertex shader (vTex, vColor, vFog, vFlat, in GS units), so that it can
     // be linked with its fragment shader (V5). feedback adds vScreen (x, y in 1/16 snapped GS pixels, integer z),
     // captured with the other outputs by transform feedback.
-    std::string vertexShader(bool es, bool feedback);
+    // clipDistance: gl_ClipDistance for the w planes of FNear objects (GLES: EXT_clip_cull_distance)
+    std::string vertexShader(bool es, bool feedback, int clipDistance = 0);
 
     // object-space extent of a mesh and the range of its UVs (rows a draw can touch and sample, without its vertices)
     struct MeshBounds
@@ -53,6 +54,8 @@ namespace buzz::rwrender
         // GS primitive coordinates of the target's origin (x, y) and 2 / its size (z, w); zScale: 1 / zmax. Returns
         // the vertices to draw with the object's primitive (0: nothing prepared)
         uint32_t bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale);
+        // after the draws of a bound object: the GL state bindDraw changed for it back (FNear's clip distances)
+        void endDraw();
         // the extent prepare() gives for a skinned token (FSkin): its mesh's through the bones (nullptr if not one)
         const MeshBounds *skinnedBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h);
         const Stats &stats() const;

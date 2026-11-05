@@ -1012,7 +1012,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 #endif
         if (!rwobj::g_vertexStage || !rwobj::g_vertexStage(data, h, verts))
             rwobj::vertices(data, h, verts);
-        rwobj::triangles(h, verts, list);
+        rwobj::triangles(h, verts, list, data);
         if (!verts.empty())
         {
             // the GS registers the packet would leave (its last vertex)

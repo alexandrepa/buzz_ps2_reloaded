@@ -52,6 +52,11 @@ namespace
     // instance data (DMA chain) -> its mesh when the bridges that call it are GenericPER ones, 0 for good once a Uva
     // bridge calls it too (its Matfx pass reads the UVs the Uva pass animated in VU memory); under g_mutex
     std::unordered_map<uint32_t, uint32_t> g_marked;
+    // PS2X_RWUVA=1: a chain the Uva bridge calls is marked too (its batches: tokens with the UV transform; rw_native
+    // applies the last one to the passes of other bridges that follow, which read the animated UVs). Bits: 1 Uva, 2
+    // another bridge; under g_mutex
+    bool g_uvaTokens = false;
+    std::unordered_map<uint32_t, uint8_t> g_chainBridges;
     enum TokenReason { TMarked, TBridge, TUva, TUnknown, TCount };
     const char *kTokenReasonNames[TCount] = {"marked", "bridge", "uva", "unknown-mesh"};
     uint64_t g_tokenReasons[TCount] = {}; // EE thread
@@ -200,6 +205,14 @@ namespace
                 n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu", kTokenReasonNames[i], static_cast<unsigned long long>(g_tokenReasons[i]));
             std::fprintf(stderr, "[rwhooks] bridge calls:%s | DMA calls as markers %llu, kept for their VIF codes %llu\n", line,
                          static_cast<unsigned long long>(g_callsMarked.load()), static_cast<unsigned long long>(g_callCodes.load()));
+            if (g_uvaTokens)
+            {
+                size_t uvaOnly = 0, shared = 0;
+                for (const auto &[chain, bridges] : g_chainBridges)
+                    uvaOnly += bridges == 1u, shared += bridges == 3u;
+                std::fprintf(stderr, "[rwhooks] PS2X_RWUVA: instance data called by the Uva bridge only %zu, by it and another bridge %zu\n",
+                             uvaOnly, shared);
+            }
         }
     }
 
@@ -235,8 +248,11 @@ namespace
         if (chain && (why == TMarked || why == TUva))
         {
             std::unique_lock<std::shared_mutex> lock(g_mutex);
-            const auto [it, added] = g_marked.try_emplace(chain, why == TMarked ? mesh : 0u);
-            if (why == TUva)
+            const bool uvaMarked = why == TUva && g_uvaTokens && mesh && !skinned;
+            uint8_t &bridges = g_chainBridges[chain];
+            bridges |= why == TUva ? 1u : 2u;
+            const auto [it, added] = g_marked.try_emplace(chain, why == TMarked || uvaMarked ? mesh : 0u);
+            if (why == TUva && !uvaMarked)
                 it->second = 0;
             else if (it->second)
                 it->second = mesh;
@@ -270,6 +286,7 @@ namespace buzz::rwhooks
         {
             g_tokenMode = std::getenv("PS2X_RWTOKEN_VERIFY") && std::atoi(std::getenv("PS2X_RWTOKEN_VERIFY")) != 0 ? 2 : 1;
             rwobj::g_meshBatches = &meshBatches;
+            g_uvaTokens = std::getenv("PS2X_RWUVA") && std::atoi(std::getenv("PS2X_RWUVA")) != 0;
             g_callMarker = &callMarker;
         }
         std::fprintf(stderr, "[rwhooks] %zu rappels PS2All interposés : maillages invités en jetons%s%s\n", g_original.size(),

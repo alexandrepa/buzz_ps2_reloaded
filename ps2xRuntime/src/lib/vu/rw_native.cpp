@@ -31,6 +31,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -1102,6 +1103,18 @@ namespace
         return s_on;
     }
 
+    // PS2X_RWUVA=1: G3_UvaPER's batches of a guest mesh as tokens with the UV transform (FUva, rows q956..q958); with
+    // PS2X_RWGPU=3, rw_hooks marks the instance data only the Uva bridge calls
+    bool uvaObjectsWanted()
+    {
+        static const bool s_on = std::getenv("PS2X_RWUVA") && std::atoi(std::getenv("PS2X_RWUVA")) != 0;
+        return s_on;
+    }
+
+    // PS2X_RWUVA=1 at a marker: the UV transform of the mesh's last Uva pass, for the passes of other programs that
+    // follow (they read the UVs it animated in VU memory); nullptr when none (VuWorker thread)
+    thread_local const rwobj::RwObjectUva *g_markerUva = nullptr;
+
     // G3_SkinUvaPER's bone palette: 4 rows per bone from 696 (x, y, z axes, translation); a weight's low 10 bits are
     // the row offset of its bone (of its low 16, which the VU1 adds to 696 in a 10-bit address)
     constexpr uint32_t kSkinPalette = 696u;
@@ -1226,9 +1239,10 @@ namespace
         }
         // PS2X_RWGPU=2: a batch of a guest mesh read by rw_hooks (same positions, its own UVs and colours) goes as a
         // token, without its vertices
-        uint32_t mesh = token                                       ? token
-                        : rwobj::g_findMesh && !prog.skin && !uvs ? rwobj::g_findMesh(rwobj::xyzHash(vd + vtop * 16u, itop, 64u), itop)
-                                                                  : 0u;
+        const bool uvaToken = (prog.uvTransform && uvaObjectsWanted()) || (token && g_markerUva);
+        uint32_t mesh = token                                                     ? token
+                        : rwobj::g_findMesh && !prog.skin && (!uvs || uvaToken) ? rwobj::g_findMesh(rwobj::xyzHash(vd + vtop * 16u, itop, 64u), itop)
+                                                                                : 0u;
         // PS2X_RWSKIN=1: a skinned batch (G3_SkinUvaPER) of a guest mesh, by the positions before the skinning (d, 5
         // qwords per vertex), as a token with its bone palette (rows 696 + index of the 4 weights' low 16 bits)
         uint32_t bones = 0;
@@ -1245,8 +1259,8 @@ namespace
                     static_cast<float>(c[1]) != mv[k].col[1] || static_cast<float>(c[2]) != mv[k].col[2] || static_cast<float>(c[3]) != mv[k].col[3])
                     mesh = 0u;
             }
-        const uint16_t meshFlag = mesh ? (bones ? rwobj::FMesh | rwobj::FSkin : rwobj::FMesh) : 0u;
-        const uint32_t bytes = rwobj::packetBytes(itop, nLights, meshFlag, bones);
+        const uint16_t meshFlag = mesh ? static_cast<uint16_t>((bones ? rwobj::FMesh | rwobj::FSkin : rwobj::FMesh) | (uvaToken ? rwobj::FUva : 0u)) : 0u;
+        const uint32_t bytes = rwobj::packetBytes(itop, nLights, static_cast<uint16_t>(meshFlag | (extraFlags & rwobj::FNear)), bones);
         o.resize(bytes);
         rwobj::writeCarrierTag(o.data(), bytes);
         rwobj::RwObjectHeader h{};
@@ -1276,6 +1290,22 @@ namespace
         at += nLights * sizeof(rwobj::RwObjectLight);
         if (bones)
             std::memcpy(at, d + kSkinPalette * 16u, bones * sizeof(rwobj::RwObjectBone));
+        if (h.flags & rwobj::FUva)
+        {
+            // the UV pass's rows, applied to the mesh's UVs (the instance data's)
+            rwobj::RwObjectUva ua;
+            for (uint32_t r = 0; r < 3u; ++r)
+                _mm_storeu_ps(ua.row[r], ld(d, 956u + r));
+            if (!prog.uvTransform && g_markerUva)
+                ua = *g_markerUva;
+            std::memcpy(const_cast<rwobj::RwObjectUva *>(rwobj::uva(o.data(), h)), &ua, sizeof(ua));
+        }
+        if (h.flags & rwobj::FNear)
+        {
+            // the w-plane test of generic()'s clip pass: |q3fe.z * w + q3fd.z| <= w
+            const rwobj::RwObjectPlanes wp{lane(ld(d, 0x3fe), 2), lane(ld(d, 0x3fd), 2), {0.0f, 0.0f}};
+            std::memcpy(const_cast<rwobj::RwObjectPlanes *>(rwobj::planes(o.data(), h)), &wp, sizeof(wp));
+        }
         static const bool s_skinVerify = std::getenv("PS2X_RWSKIN_VERIFY") && std::atoi(std::getenv("PS2X_RWSKIN_VERIFY")) != 0;
         if (bones && s_skinVerify)
         {
@@ -1302,6 +1332,7 @@ namespace
         if (mesh)
             return true;
         const V inv128 = _mm_set1_ps(0.0078125f);
+        at = const_cast<uint8_t *>(rwobj::vertexData(o.data(), h));
         for (uint32_t k = 0; k < itop; ++k, at += sizeof(rwobj::RwObjectVertex))
         {
             rwobj::RwObjectVertex v{};
@@ -1313,6 +1344,62 @@ namespace
                 _mm_storeu_ps(v.nrm, prog.skin ? ld(vd, vtop + 4u * k + 3u) : mul(itof0(ldi(d, top + 4u * k + 3u)), inv128));
             std::memcpy(at, &v, sizeof(v));
         }
+        return true;
+    }
+}
+
+namespace
+{
+    // PS2X_RWGEM=1: G3_GemGenericPER's batches as objects (and tokens at a marker): its base pass is GenericPER's
+    // object; the environment map pass is the same object with FEnv, its GIF tag (q962) and rows q963..q966, drawn
+    // after it. Lit batches only (the pass reads the normals); 646's two parts are one strip.
+    bool gemObjectsWanted()
+    {
+        static const bool s_on = std::getenv("PS2X_RWGEM") && std::atoi(std::getenv("PS2X_RWGEM")) != 0;
+        return s_on;
+    }
+    // PS2X_RWNEAR=1 (with PS2X_RWCLIP=1): a batch that crosses a w plane (near, far) as an object the GPU cuts in w
+    // (FNear), when the GPU's vertex stage writes gl_ClipDistance: minW, the least w of its vertices (level 1, GLES:
+    // every w >= kNearScreenMinW)
+    bool nearObjectsWanted(float minW)
+    {
+        static const bool s_on = std::getenv("PS2X_RWNEAR") && std::atoi(std::getenv("PS2X_RWNEAR")) != 0;
+        const int level = s_on ? rwobj::g_gpuNear.load(std::memory_order_relaxed) : 0;
+        return level == 2 || (level == 1 && minW >= rwobj::kNearScreenMinW);
+    }
+
+    bool envObject(const uint8_t *d, const std::vector<uint8_t> &base, std::vector<uint8_t> &o)
+    {
+        const rwobj::RwObjectHeader *b = rwobj::match(base.data(), static_cast<uint32_t>(base.size()));
+        const uint32_t type = b ? static_cast<uint32_t>(b->tagLo >> 47) & 7u : 0u;
+        if (!b || !(b->flags & rwobj::FLit) || (b->flags & rwobj::FSkin) || (type != GS_PRIM_TRISTRIP && b->nVerts > 28u))
+            return false;
+        rwobj::RwObjectHeader h = *b;
+        h.flags = static_cast<uint16_t>(h.flags | rwobj::FEnv);
+        const __m128i tag = _mm_insert_epi32(ldi(d, 962u), static_cast<int>(0x8000u | h.nVerts), 0);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(&h.tagLo), tag);
+        const uint32_t bytes = rwobj::packetBytes(h.nVerts, h.nLights, h.flags, h.bones);
+        const uint32_t head = 16u + static_cast<uint32_t>(sizeof(h)) + h.nLights * static_cast<uint32_t>(sizeof(rwobj::RwObjectLight));
+        o.resize(bytes);
+        rwobj::writeCarrierTag(o.data(), bytes);
+        std::memcpy(o.data() + 16u, &h, sizeof(h));
+        std::memcpy(o.data() + 16u + sizeof(h), base.data() + 16u + sizeof(h), head - 16u - sizeof(h));
+        for (uint32_t r = 0; r < 4u; ++r)
+            _mm_storeu_ps(reinterpret_cast<float *>(o.data() + head + 16u * r), ld(d, 963u + r));
+        std::memcpy(o.data() + head + sizeof(rwobj::RwObjectEnv), base.data() + head, base.size() - head);
+        return true;
+    }
+    // the passes in the order of the VU1's kicks: the fixed packet at 959, the base pass, the one at 956, the
+    // environment pass (false, nothing sent, when a fixed packet is not whole)
+    bool submitGem(PS2Memory *memory, const uint8_t *d, const std::vector<uint8_t> &base, const std::vector<uint8_t> &env)
+    {
+        const uint32_t fixed959 = gifPacketQwords(d, 959u), fixed956 = gifPacketQwords(d, 956u);
+        if (!fixed959 || !fixed956)
+            return false;
+        memory->submitGifPacket(GifPathId::Path1, d + 959u * 16u, 16u * fixed959);
+        memory->submitGifPacket(GifPathId::Path1, base.data(), static_cast<uint32_t>(base.size()));
+        memory->submitGifPacket(GifPathId::Path1, d + 956u * 16u, 16u * fixed956);
+        memory->submitGifPacket(GifPathId::Path1, env.data(), static_cast<uint32_t>(env.size()));
         return true;
     }
 }
@@ -1335,7 +1422,7 @@ namespace
     struct TokenStats
     {
         std::atomic<uint64_t> markers{0}, tokens{0}, culled{0}, run{0}, lost{0}, verifyOk{0}, verifyBad{0}, verifyStale{0}, verifyStaleRun{0};
-        std::atomic<uint64_t> tokenVerts{0}, culledVerts{0}, runBy[kRunCauses]{}, runVertsBy[kRunCauses]{}, runNs{0}, planNs{0}, clipTokens{0};
+        std::atomic<uint64_t> tokenVerts{0}, culledVerts{0}, runBy[kRunCauses]{}, runVertsBy[kRunCauses]{}, runNs{0}, planNs{0}, clipTokens{0}, gemTokens{0}, nearTokens{0}, nearLowW{0};
         std::atomic<uint64_t> wPlane[4]{}; // RunNear: clip flags of lane z (1: above, 2: below, 3: both)
         std::atomic<uint64_t> programVerts[6]{}; // RunProgram: vertices by resident program (kPrograms index, 4: none, 5: empty batch)
     };
@@ -1366,31 +1453,37 @@ namespace
         for (int i = 0; i < kRunCauses; ++i)
             n += std::snprintf(causes + n, sizeof(causes) - n, " %s=%llu/%llu", kRunCauseNames[i], static_cast<unsigned long long>(t.runBy[i].load()),
                                static_cast<unsigned long long>(t.runVertsBy[i].load()));
-        std::fprintf(stderr, "[rwnative] marker run, w planes crossed: +%llu -%llu both %llu\n", static_cast<unsigned long long>(t.wPlane[1].load()),
-                     static_cast<unsigned long long>(t.wPlane[2].load()), static_cast<unsigned long long>(t.wPlane[3].load()));
+        std::fprintf(stderr, "[rwnative] marker w planes crossed: +%llu -%llu both %llu; as tokens (PS2X_RWNEAR) %llu, run for a w < 1 (GLES) %llu\n",
+                     static_cast<unsigned long long>(t.wPlane[1].load()), static_cast<unsigned long long>(t.wPlane[2].load()),
+                     static_cast<unsigned long long>(t.wPlane[3].load()), static_cast<unsigned long long>(t.nearTokens.load()),
+                     static_cast<unsigned long long>(t.nearLowW.load()));
         std::fprintf(stderr, "[rwnative] marker run by program (vertices): GenericPER %llu UvaPER %llu SkinUvaPER %llu Gem %llu none %llu empty %llu\n",
                      static_cast<unsigned long long>(t.programVerts[0].load()), static_cast<unsigned long long>(t.programVerts[1].load()),
                      static_cast<unsigned long long>(t.programVerts[2].load()), static_cast<unsigned long long>(t.programVerts[3].load()),
                      static_cast<unsigned long long>(t.programVerts[4].load()), static_cast<unsigned long long>(t.programVerts[5].load()));
-        std::fprintf(stderr, "[rwnative] marker vertices: tokens %llu (straddling, clipped by the GPU: %llu batches), culled %llu; run by cause (batches/vertices):%s; us plan %llu, run %llu\n",
+        std::fprintf(stderr, "[rwnative] marker vertices: tokens %llu (straddling, clipped by the GPU: %llu batches; Gem: %llu), culled %llu; run by cause (batches/vertices):%s; us plan %llu, run %llu\n",
                      static_cast<unsigned long long>(t.tokenVerts.load()), static_cast<unsigned long long>(t.clipTokens.load()),
+                     static_cast<unsigned long long>(t.gemTokens.load()),
                      static_cast<unsigned long long>(t.culledVerts.load()), causes,
                      static_cast<unsigned long long>(t.planNs.load() / 1000ull), static_cast<unsigned long long>(t.runNs.load() / 1000ull));
     }
 
     // with the VU rounding mode set
     TokenPlan planToken(const Program *prog, const uint8_t *d, const rwobj::MeshBatch &b, SideEffects &fx, std::vector<uint8_t> &o,
-                        RunCause &cause, uint16_t &clipFlag)
+                        std::vector<uint8_t> &env, RunCause &cause, uint16_t &clipFlag)
     {
         clipFlag = 0u;
+        const bool gem = prog == &kPrograms[3] && gemObjectsWanted();
+        const bool uva = prog == &kPrograms[1] && uvaObjectsWanted();
+        const bool handled = prog == &kPrograms[0] || gem || uva;
         const int variant = switchVariant(d);
-        cause = prog != &kPrograms[0] || b.nVerts == 0u ? RunProgram : variant == 0 ? RunVariant : RunFogW;
-        if (prog != &kPrograms[0] || variant == 0 || lane(ld(d, 0x3fc), 3) != 0.0f || b.nVerts == 0u)
+        cause = !handled || b.nVerts == 0u ? RunProgram : variant == 0 || (gem && variant == 987) ? RunVariant : RunFogW;
+        if (!handled || variant == 0 || (gem && variant == 987) || lane(ld(d, 0x3fc), 3) != 0.0f || b.nVerts == 0u)
             return TokenPlan::Run;
         V m0, m1, m2, m3, off;
         setupFromMemory(d, m0, m1, m2, m3, off);
         fx.vf28 = m0, fx.vf29 = m1, fx.vf30 = m2, fx.vf31 = m3, fx.vf2 = off;
-        fx.variant = static_cast<uint32_t>(variant);
+        fx.variant = static_cast<uint32_t>(gem ? (variant == 422 ? 444 : 646) : variant + prog->variantBase);
         fx.storesTransformed = variant != 422;
         if (variant != 422)
         {
@@ -1433,18 +1526,32 @@ namespace
                     uint32_t vertexFlags = v ? 0u : 0x30u;
                     for (uint32_t k = 0; v && k < b.nVerts && !(vertexFlags & 0x30u); ++k)
                         vertexFlags |= flagsOf(v[k].pos);
+                    // the least w (FNear on GLES)
+                    float minW = 3.4e38f;
+                    for (uint32_t k = 0; v && (vertexFlags & 0x30u) && k < b.nVerts; ++k)
+                        minW = std::min(minW, lane(madd(m2, _mm_set1_ps(v[k].pos[2]), madd(m1, _mm_set1_ps(v[k].pos[1]),
+                                                                                             madd(m0, _mm_set1_ps(v[k].pos[0]), m3))), 3));
                     cause = RunNear;
                     if (vertexFlags & 0x30u)
                     {
                         g_tokenStats.wPlane[(vertexFlags >> 4) & 3u].fetch_add(1);
-                        return TokenPlan::Run;
+                        // PS2X_RWNEAR=1: cut in w by the GPU (FNear) when its vertex stage can
+                        if (!v || !nearObjectsWanted(minW))
+                        {
+                            if (v && nearObjectsWanted(3.4e38f))
+                                g_tokenStats.nearLowW.fetch_add(1);
+                            return TokenPlan::Run;
+                        }
+                        clipFlag = rwobj::FNear;
                     }
                 }
-                clipFlag = rwobj::FClip;
+                clipFlag = static_cast<uint16_t>(clipFlag | rwobj::FClip);
             }
         }
         cause = RunObject;
-        return objectPacket(*prog, d, 0u, b.nVerts, nullptr, 0u, nullptr, fx, o, b.source, clipFlag) ? TokenPlan::Token : TokenPlan::Run;
+        if (!objectPacket(*prog, d, 0u, b.nVerts, nullptr, 0u, nullptr, fx, o, b.source, clipFlag))
+            return TokenPlan::Run;
+        return !gem || envObject(d, o, env) ? TokenPlan::Token : TokenPlan::Run;
     }
 
     // PS2X_RWSKIN=2: a skinned batch (G3_SkinUvaPER) that can be a skinned token, judged without its skinning pass:
@@ -1536,8 +1643,9 @@ namespace
                    : TokenPlan::Run;
     }
 
-    // the batch's input as the instance data's unpacks leave it at TOP (xyz, uv, rgba, normal; w lanes kept)
-    bool writeBatchInput(uint8_t *d, uint32_t top, const rwobj::MeshBatch &b)
+    // the batch's input as the instance data's unpacks leave it at TOP (xyz, uv, rgba, normal; w lanes kept); uva: the
+    // UVs as the mesh's last Uva pass left them (G3_UvaPER's UV pass, VU rounding)
+    bool writeBatchInput(uint8_t *d, uint32_t top, const rwobj::MeshBatch &b, const rwobj::RwObjectUva *uva = nullptr)
     {
         const rwobj::RwObjectVertex *v = rwobj::g_mesh ? rwobj::g_mesh(b.source, b.nVerts) : nullptr;
         if (!v || top + 4u * b.nVerts > 0x3c3u)
@@ -1547,6 +1655,19 @@ namespace
             uint8_t *q = d + (top + 4u * k) * 16u;
             std::memcpy(q, v[k].pos, 12);
             std::memcpy(q + 16, v[k].uv, 8);
+            if (uva)
+            {
+                const unsigned previousCsr = _mm_getcsr();
+                _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u);
+                const V uv = _mm_setr_ps(v[k].uv[0], v[k].uv[1], 0.0f, 0.0f);
+                V acc = mul(_mm_loadu_ps(uva->row[2]), _mm_set1_ps(1.0f));
+                acc = madd(_mm_loadu_ps(uva->row[0]), bc(uv, 0), acc);
+                acc = madd(_mm_loadu_ps(uva->row[1]), bc(uv, 1), acc);
+                _mm_setcsr(previousCsr);
+                float t[4];
+                _mm_storeu_ps(t, acc);
+                std::memcpy(q + 16, t, 8);
+            }
             const int32_t c[4] = {static_cast<int32_t>(v[k].col[0]), static_cast<int32_t>(v[k].col[1]), static_cast<int32_t>(v[k].col[2]),
                                   static_cast<int32_t>(v[k].col[3])};
             std::memcpy(q + 32, c, 16);
@@ -1649,8 +1770,23 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             (e.plan == TokenPlan::Run ? g_tokenStats.verifyStaleRun : g_tokenStats.verifyStale).fetch_add(1);
         g_expected.clear();
         const Program *prog = residentProgram(vuCode, codeSize, memory);
-        static thread_local std::vector<uint8_t> token;
+        static thread_local std::vector<uint8_t> token, envToken;
         static thread_local SideEffects tfx;
+        const bool gem = prog == &kPrograms[3];
+        // PS2X_RWUVA=1: a Uva pass records its transform for the mesh; another program's pass applies the last one
+        static thread_local std::unordered_map<uint32_t, rwobj::RwObjectUva> s_lastUva;
+        g_markerUva = nullptr;
+        if (uvaObjectsWanted() && prog == &kPrograms[1])
+        {
+            rwobj::RwObjectUva &ua = s_lastUva[mesh];
+            for (uint32_t r = 0; r < 3u; ++r)
+                _mm_storeu_ps(ua.row[r], ld(vuData, 956u + r));
+        }
+        else if (uvaObjectsWanted())
+        {
+            const auto it = s_lastUva.find(mesh);
+            g_markerUva = it != s_lastUva.end() ? &it->second : nullptr;
+        }
         bool setupLeft = false; // the VU registers are those of a token's setup, not of a batch run after it
         for (uint32_t k = 0; k < count; ++k)
         {
@@ -1659,7 +1795,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             const auto planStart = std::chrono::steady_clock::now();
             RunCause cause = RunProgram;
             uint16_t clipFlag = 0u;
-            TokenPlan plan = planToken(prog, vuData, batches[k], tfx, token, cause, clipFlag);
+            TokenPlan plan = planToken(prog, vuData, batches[k], tfx, token, envToken, cause, clipFlag);
             _mm_setcsr(previousCsr);
             const auto planEnd = std::chrono::steady_clock::now();
             g_tokenStats.planNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(planEnd - planStart).count()));
@@ -1680,13 +1816,20 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 if (m_xgkick.active)
                     plan = TokenPlan::Run, cause = RunKick;
             }
+            if (plan == TokenPlan::Token && gem && !submitGem(memory, vuData, token, envToken))
+                plan = TokenPlan::Run, cause = RunObject;
             if (plan == TokenPlan::Token)
             {
-                memory->submitGifPacket(GifPathId::Path1, token.data(), static_cast<uint32_t>(token.size()));
+                if (!gem)
+                    memory->submitGifPacket(GifPathId::Path1, token.data(), static_cast<uint32_t>(token.size()));
                 g_tokenStats.tokens.fetch_add(1);
                 g_tokenStats.tokenVerts.fetch_add(batches[k].nVerts);
                 if (clipFlag)
                     g_tokenStats.clipTokens.fetch_add(1);
+                if (gem)
+                    g_tokenStats.gemTokens.fetch_add(1);
+                if (clipFlag & rwobj::FNear)
+                    g_tokenStats.nearTokens.fetch_add(1);
                 setupLeft = true;
             }
             else if (plan == TokenPlan::Cull)
@@ -1695,7 +1838,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 g_tokenStats.culledVerts.fetch_add(batches[k].nVerts);
                 setupLeft = true;
             }
-            else if (writeBatchInput(vuData, 0u, batches[k]))
+            else if (writeBatchInput(vuData, 0u, batches[k], g_markerUva))
             {
                 execute(vuCode, codeSize, vuData, dataSize, gs, memory, 0u, 0u, batches[k].nVerts, maxCycles);
                 g_tokenStats.run.fetch_add(1);
@@ -1710,10 +1853,18 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             else
                 g_tokenStats.lost.fetch_add(1);
         }
+        g_markerUva = nullptr;
         if (setupLeft)
         {
             // as after a culled batch: the setup's registers for a continuation, the program at its end
             applySetupState(*this, vuData, tfx, false, prog->out, prog->other);
+            if (gem) // runGemNative's three buffers as after a setup, and its continuation mark
+            {
+                m_state.vi[12] = 448;
+                m_state.vi[13] = tfx.variant == 646u ? 563 : 617;
+                m_state.vi[14] = tfx.variant == 646u ? 678 : 786;
+                m_state.vi[15] = 40;
+            }
             m_state.pc = prog->resumePc;
             m_state.ebit = false;
             m_state.haltAfterDelaySlot = false;
@@ -2037,11 +2188,15 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         why = RMorph;
     // PS2X_RWCLIP=1: a clipped batch whose vertices are all inside the w planes goes as an object the GPU clips (FClip)
     static const bool s_gpuClip = std::getenv("PS2X_RWCLIP") && std::atoi(std::getenv("PS2X_RWCLIP")) != 0;
-    const bool clipObject = outcome == Clipped && s_gpuClip && !(fx.orFlags & 0x30u);
+    float minW = 3.4e38f;
+    for (uint32_t k = 0; outcome == Clipped && (fx.orFlags & 0x30u) && k < (itop & 0x3FFu); ++k)
+        minW = std::min(minW, lane(fx.transformed[k], 3));
+    const bool nearObject = outcome == Clipped && s_gpuClip && (fx.orFlags & 0x30u) && nearObjectsWanted(minW);
+    const bool clipObject = outcome == Clipped && s_gpuClip && (!(fx.orFlags & 0x30u) || nearObject);
     const bool asObject = (outcome == Drawn || clipObject) && m != 2 && objectsWanted() &&
                           objectPacket(prog, vuData, top & 0x3FFu, itop & 0x3FFu, prog.skin ? skinned : vuData,
                                        prog.skin ? 0u : (top & 0x3FFu), prog.uvTransform ? uvs : nullptr, fx, objPacket, 0u,
-                                       clipObject ? rwobj::FClip : 0u);
+                                       clipObject ? (nearObject ? rwobj::FClip | rwobj::FNear : rwobj::FClip) : 0u);
     checkExpected(outcome, asObject, objPacket); // PS2X_RWTOKEN_VERIFY: the batch a marker planned
     const auto skinStoresMatch = [&]()
     {
@@ -2478,6 +2633,13 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
         if (m_xgkick.active)
             return false;
     }
+    // PS2X_RWGEM=1 (with PS2X_RWOBJ): the two passes as objects, from the input (before the transformed positions)
+    static thread_local std::vector<uint8_t> baseObject, envObj;
+    const unsigned objectCsr = _mm_getcsr();
+    _mm_setcsr((objectCsr & ~0x6000u) | 0x6000u | 0x8040u);
+    const bool asObjects = partCount && gemObjectsWanted() && objectsWanted() && gifPacketQwords(vuData, 959u) && gifPacketQwords(vuData, 956u) &&
+                           objectPacket(prog, vuData, t, n, vuData, t, nullptr, fx, baseObject) && envObject(vuData, baseObject, envObj);
+    _mm_setcsr(objectCsr);
     m_cycle += 120u + 96u * n;
     m_state.cycles = m_cycle;
     if (fx.judgements != 0u)
@@ -2488,7 +2650,9 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
         for (uint32_t k = 0; k < n; ++k)
             _mm_storeu_ps(reinterpret_cast<float *>(vuData + ((t + 4u * k) & 0x3FFu) * 16u), fx.transformed[k]);
     }
-    for (int p = 0; p < partCount; ++p)
+    if (asObjects)
+        submitGem(memory, vuData, baseObject, envObj);
+    for (int p = 0; p < partCount && !asObjects; ++p)
     {
         std::memcpy(vuData + parts[p].base * 16u, basePackets[p], 16u * (1u + 3u * parts[p].count));
         std::memcpy(vuData + parts[p].env * 16u, envPackets[p], 16u * (1u + 3u * parts[p].count));

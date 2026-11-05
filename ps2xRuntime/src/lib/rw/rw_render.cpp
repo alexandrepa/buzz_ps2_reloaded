@@ -88,7 +88,9 @@ namespace buzz::rwrender
     X(void, EndQuery, (GLenum))                                                                                   \
     X(void, VertexAttribIPointer, (GLuint, GLint, GLenum, GLsizei, const void *))                                 \
     X(GLuint, GetUniformBlockIndex, (GLuint, const GLchar *))                                                     \
-    X(void, UniformBlockBinding, (GLuint, GLuint, GLuint))
+    X(void, UniformBlockBinding, (GLuint, GLuint, GLuint))                                                        \
+    X(void, GetIntegerv, (GLenum, GLint *))                                                                       \
+    X(const GLubyte *, GetStringi, (GLenum, GLuint))
         struct GlApi
         {
 #define RW_GL_DECLARE(ret, name, args) ret(*name) args = nullptr;
@@ -133,6 +135,12 @@ uniform vec2 uFog;                  // multiplier, start
 uniform int uLit, uFogOn, uLights;
 uniform int uScaleUnlit;            // token meshes: unlit colours not yet scaled
 uniform int uClip;                  // FClip: screen positions not wrapped (the batch straddles the x / y clip planes)
+uniform int uEnv;                   // FEnv: Gem's environment map pass (rows q963..q966, gs_rw_object.h)
+uniform vec4 uEnvRow[4];
+uniform int uUva;                   // FUva: G3_UvaPER's UV transform (rows q956..q958)
+uniform vec4 uUvaRow[3];
+uniform int uNear;                  // FNear: homogeneous position, the GPU cuts the w planes |a * w + b| <= w
+uniform vec2 uWPlanes;              // a, b
 uniform int uLightType[RW_MAX_LIGHTS];   // 2 ambient, 1 directional, 128 point
 uniform vec4 uLightColour[RW_MAX_LIGHTS];
 uniform vec4 uLightVec[RW_MAX_LIGHTS];   // directional: direction (negated); point: position, w = -1 / radius
@@ -189,14 +197,24 @@ void main()
     }
     else if (uScaleUnlit != 0)
         c *= uScale;
+    vec2 uv = aUv;
+    if (uUva != 0)
+        uv = (uUvaRow[2].xy + uUvaRow[0].xy * aUv.x) + uUvaRow[1].xy * aUv.y;
+    if (uEnv != 0)
+    {
+        vec2 acc = (uEnvRow[0].xy * nrm.x + uEnvRow[1].xy * nrm.y) + uEnvRow[2].xy * nrm.z;
+        uv = (acc - uEnvRow[3].xy) * -uEnvRow[3].zw;
+        c.rgb = min(c.rgb * uEnvRow[2].w, 255.0);
+    }
     vec4 v = uMat[3] + uMat[0] * pos.x + uMat[1] * pos.y + uMat[2] * pos.z;
-    float q = v.w != 0.0 ? 1.0 / v.w : 3.4e38;
+    float w = uNear != 0 && abs(v.w) < 1e-6 ? (v.w < 0.0 ? -1e-6 : 1e-6) : v.w; // FNear: q stays finite out of the planes
+    float q = w != 0.0 ? 1.0 / w : 3.4e38;
     vec2 xy = uClip != 0 ? trunc((v.xy * q + uOff.xy) * 16.0) / 16.0
                          : vec2(fixedWrap(v.x * q + uOff.x, 16.0, 65536.0), fixedWrap(v.y * q + uOff.y, 16.0, 65536.0)) / 16.0;
     float z = mod(floor(trunc((uMat[3].z * q + uOff.z) * 16.0) / 16.0), 16777216.0);
     float f = uFogOn != 0 ? floor(clamp((v.w - uFog.y) * uFog.x, 0.0, 255.0)) : 0.0;
     vec4 col = vec4(fixedWrap(c.r, 1.0, 256.0), fixedWrap(c.g, 1.0, 256.0), fixedWrap(c.b, 1.0, 256.0), fixedWrap(c.a, 1.0, 256.0));
-    vTex = vec3(aUv * q, q != 0.0 ? q : 1.0);
+    vTex = vec3(uv * q, q != 0.0 ? q : 1.0);
     vColor = col;
     vFlat = col;
     vFog = f;
@@ -204,7 +222,25 @@ void main()
     vScreen = vec3(xy, z);
     gl_PointSize = 1.0;
 #endif
-    gl_Position = vec4((xy - uTarget.xy) * uTarget.zw - 1.0, clamp(z * uZScale, 0.0, 1.0) * 2.0 - 1.0, 1.0);
+    vec4 p = vec4((xy - uTarget.xy) * uTarget.zw - 1.0, clamp(z * uZScale, 0.0, 1.0) * 2.0 - 1.0, 1.0);
+#if RW_CLIPDIST == 1
+    // FNear, GLSL ES (no noperspective, w stays 1): every vertex has w >= 1, the test divided by w is linear on the
+    // screen (in q); outside the planes, z without its clamp and wrap
+    float kq = uWPlanes.x + uWPlanes.y * q;
+    gl_ClipDistance[0] = uNear != 0 ? 1.0 - kq : 1.0;
+    gl_ClipDistance[1] = uNear != 0 ? 1.0 + kq : 1.0;
+    if (uNear != 0 && !(abs(kq) <= 1.0))
+        p.z = (uMat[3].z * q + uOff.z) * uZScale * 2.0 - 1.0;
+#elif RW_CLIPDIST == 2
+    float k = uWPlanes.x * v.w + uWPlanes.y;
+    gl_ClipDistance[0] = uNear != 0 ? v.w - k : 1.0;
+    gl_ClipDistance[1] = uNear != 0 ? v.w + k : 1.0;
+    // FNear: inside the planes, the packet's position times w; outside, the projection (linear in clip space)
+    if (uNear != 0)
+        p = abs(k) <= v.w ? p * v.w
+                          : vec4((v.xy + (uOff.xy - uTarget.xy) * v.w) * uTarget.zw - v.w, (uMat[3].z + uOff.z * v.w) * uZScale * 2.0 - v.w, v.w);
+#endif
+    gl_Position = p;
 }
 )";
         // transform feedback only: nothing is rasterised
@@ -212,11 +248,16 @@ void main()
 void main() { oColor = vec4(0.0); }
 )";
 
-        std::string prefix(bool es, bool feedback)
+        // clipDistance: gl_ClipDistance written (FNear; rwobj::g_gpuNear's levels); GLES needs EXT_clip_cull_distance
+        std::string prefix(bool es, bool feedback, int clipDistance = 0)
         {
-            std::string header = es ? "#version 300 es\nprecision highp float;\nprecision highp int;\n" : "#version 330 core\n";
+            std::string header = es ? "#version 300 es\n" : "#version 330 core\n";
+            if (es && clipDistance)
+                header += "#extension GL_EXT_clip_cull_distance : require\n";
+            header += es ? "precision highp float;\nprecision highp int;\n" : "";
             header += es ? "#define NOPERSPECTIVE\n" : "#define NOPERSPECTIVE noperspective\n";
             header += feedback ? "#define RW_FEEDBACK 1\n" : "#define RW_FEEDBACK 0\n";
+            header += "#define RW_CLIPDIST " + std::to_string(clipDistance) + "\n";
             return header;
         }
 
@@ -237,7 +278,7 @@ void main() { oColor = vec4(0.0); }
         }
     }
 
-    std::string vertexShader(bool es, bool feedback) { return prefix(es, feedback) + kVertexBody; }
+    std::string vertexShader(bool es, bool feedback, int clipDistance) { return prefix(es, feedback, clipDistance) + kVertexBody; }
 
     struct ObjectRenderer::Impl
     {
@@ -253,7 +294,7 @@ void main() { oColor = vec4(0.0); }
         size_t feedbackBytes = 0;
         struct Locations
         {
-            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale, scaleUnlit, skin, clip;
+            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale, scaleUnlit, skin, clip, env, envRow, near, wPlanes, uva, uvaRow;
         };
         Locations loc{}, drawLoc{}; // transform feedback program, draw program
         GLuint drawProgram = 0;
@@ -300,6 +341,12 @@ void main() { oColor = vec4(0.0); }
             l.scaleUnlit = gl.GetUniformLocation(p, "uScaleUnlit");
             l.clip = gl.GetUniformLocation(p, "uClip");
             l.skin = gl.GetUniformLocation(p, "uSkin");
+            l.env = gl.GetUniformLocation(p, "uEnv");
+            l.envRow = gl.GetUniformLocation(p, "uEnvRow");
+            l.near = gl.GetUniformLocation(p, "uNear");
+            l.uva = gl.GetUniformLocation(p, "uUva");
+            l.uvaRow = gl.GetUniformLocation(p, "uUvaRow");
+            l.wPlanes = gl.GetUniformLocation(p, "uWPlanes");
             const GLuint block = gl.GetUniformBlockIndex(p, "RwPalette");
             if (block != GL_INVALID_INDEX)
                 gl.UniformBlockBinding(p, block, kPaletteBinding);
@@ -346,9 +393,19 @@ void main() { oColor = vec4(0.0); }
         {
             if (!load())
                 return 0;
-            drawProgram = link(compile(GL_VERTEX_SHADER, vertexShader(es, false)), compile(GL_FRAGMENT_SHADER, fragment));
+            // FNear: gl_ClipDistance (GL 3.0; GLES with EXT_clip_cull_distance, else those objects go to the CPU)
+            clipDistance = es ? 0 : 2;
+            GLint extensions = 0;
+            gl.GetIntegerv(0x821D /* GL_NUM_EXTENSIONS */, &extensions);
+            for (GLint i = 0; i < extensions && !clipDistance; ++i)
+                if (const GLubyte *e = gl.GetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)))
+                    clipDistance = std::strcmp(reinterpret_cast<const char *>(e), "GL_EXT_clip_cull_distance") ? 0 : 1;
+            drawProgram = link(compile(GL_VERTEX_SHADER, vertexShader(es, false, clipDistance)), compile(GL_FRAGMENT_SHADER, fragment));
             if (drawProgram)
                 drawLoc = locations(drawProgram);
+            rwobj::g_gpuNear.store(drawProgram ? clipDistance : 0);
+            static const char *kLevels[] = {"no", "when every w >= 1 (GLES)", "yes"};
+            std::fprintf(stderr, "[rwrender] w planes cut by the GPU (gl_ClipDistance): %s\n", kLevels[drawProgram ? clipDistance : 0]);
             return drawProgram;
         }
 
@@ -356,7 +413,7 @@ void main() { oColor = vec4(0.0); }
         {
             if (!load())
                 return false;
-            const GLuint vs = compile(GL_VERTEX_SHADER, vertexShader(es, true));
+            const GLuint vs = compile(GL_VERTEX_SHADER, vertexShader(es, true, 0));
             const GLuint fs = compile(GL_FRAGMENT_SHADER, prefix(es, true) + kFragmentBody);
             program = gl.CreateProgram();
             gl.AttachShader(program, vs);
@@ -513,6 +570,18 @@ void main() { oColor = vec4(0.0); }
             gl.Uniform1i(loc.fogOn, (h.flags & rwobj::FFog) != 0u);
             gl.Uniform1i(loc.scaleUnlit, (h.flags & (rwobj::FMesh | rwobj::FLit)) == rwobj::FMesh);
             gl.Uniform1i(loc.clip, (h.flags & rwobj::FClip) != 0u);
+            const rwobj::RwObjectEnv *env = rwobj::env(packet, h);
+            gl.Uniform1i(loc.env, env != nullptr);
+            if (env)
+                gl.Uniform4fv(loc.envRow, 4, &env->row[0][0]);
+            const rwobj::RwObjectUva *ua = rwobj::uva(packet, h);
+            gl.Uniform1i(loc.uva, ua != nullptr);
+            if (ua)
+                gl.Uniform4fv(loc.uvaRow, 3, &ua->row[0][0]);
+            const rwobj::RwObjectPlanes *wp = rwobj::planes(packet, h);
+            gl.Uniform1i(loc.near, wp != nullptr);
+            if (wp)
+                gl.Uniform2f(loc.wPlanes, wp->a, wp->b);
             const bool skin = (h.flags & rwobj::FSkin) != 0u;
             gl.Uniform1i(loc.skin, skin);
             gl.BindBufferBase(GL_UNIFORM_BUFFER, kPaletteBinding, palette);
@@ -605,7 +674,10 @@ void main() { oColor = vec4(0.0); }
         }
 
         const Mesh *current = nullptr; // prepare()'s mesh, bound by bindDraw()
+        int clipDistance = 0;          // the draw program writes gl_ClipDistance (rwobj::g_gpuNear's levels)
+        bool clipEnabled = false;      // GL_CLIP_DISTANCE0 / 1 on (FNear's draw, until endDraw)
         MeshBounds skinned;            // prepare()'s bounds of a skinned token
+        MeshBounds envBounds;          // prepare()'s bounds of an environment map pass (FEnv) or a UV transform (FUva)
 
         // the weights of a skinned token's mesh (nullptr: not skinned, or unknown)
         static const float *skinOf(const rwobj::RwObjectHeader &h)
@@ -643,7 +715,7 @@ void main() { oColor = vec4(0.0); }
         const MeshBounds *prepare(const uint8_t *packet, const rwobj::RwObjectHeader &h, uint64_t source)
         {
             current = nullptr;
-            if (!drawProgram || h.nLights > kMaxLights || !h.nVerts)
+            if (!drawProgram || h.nLights > kMaxLights || !h.nVerts || ((h.flags & rwobj::FNear) && !clipDistance))
                 return nullptr;
             const uint8_t *verts = rwobj::vertexData(packet, h);
             const float *skin = skinOf(h);
@@ -652,10 +724,39 @@ void main() { oColor = vec4(0.0); }
             // with the guest meshes (PS2X_RWGPU=2) only tokens keep a mesh: the others are mostly skinned, new each image
             const bool token = (h.flags & rwobj::FMesh) != 0u;
             current = &mesh(verts, h.nVerts, token ? h.source | (1ull << 40) : source, token || !rwobj::g_findMesh, skin);
-            if (!skin)
-                return &current->bounds;
-            skinBounds(packet, h, current->bounds);
-            return &skinned;
+            const MeshBounds *b = &current->bounds;
+            if (skin)
+                skinBounds(packet, h, current->bounds), b = &skinned;
+            if (const rwobj::RwObjectUva *ua = rwobj::uva(packet, h))
+            {
+                // the UV pass on the corners of the mesh's UV range (affine)
+                envBounds = *b;
+                for (int i = 0; i < 2; ++i)
+                {
+                    envBounds.uvLo[i] = 3.4e38f, envBounds.uvHi[i] = -3.4e38f;
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const float u = (c & 1) ? b->uvHi[0] : b->uvLo[0], v = (c & 2) ? b->uvHi[1] : b->uvLo[1];
+                        const float x = (ua->row[2][i] + ua->row[0][i] * u) + ua->row[1][i] * v;
+                        envBounds.uvLo[i] = std::min(envBounds.uvLo[i], x), envBounds.uvHi[i] = std::max(envBounds.uvHi[i], x);
+                    }
+                }
+                b = &envBounds;
+            }
+            if (const rwobj::RwObjectEnv *env = rwobj::env(packet, h))
+            {
+                // the UVs of the environment pass: (rows . n) - row 3 for any normal of length up to 1.05 (the
+                // guest's are 8-bit fixed point), times -row 3.zw
+                envBounds = *b;
+                for (int i = 0; i < 2; ++i)
+                {
+                    const float r = 1.05f * std::sqrt(env->row[0][i] * env->row[0][i] + env->row[1][i] * env->row[1][i] + env->row[2][i] * env->row[2][i]);
+                    const float a = (-r - env->row[3][i]) * -env->row[3][2 + i], z = (r - env->row[3][i]) * -env->row[3][2 + i];
+                    envBounds.uvLo[i] = std::min(a, z), envBounds.uvHi[i] = std::max(a, z);
+                }
+                b = &envBounds;
+            }
+            return b;
         }
 
         uint32_t bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale)
@@ -666,6 +767,11 @@ void main() { oColor = vec4(0.0); }
             uniforms(packet, h, drawLoc);
             gl.Uniform4fv(drawLoc.target, 1, target);
             gl.Uniform1f(drawLoc.zScale, zScale);
+            const bool clip = (h.flags & rwobj::FNear) != 0u;
+            if (clip != clipEnabled)
+                for (GLenum plane : {0x3000u, 0x3001u}) // GL_CLIP_DISTANCE0, 1
+                    clip ? gl.Enable(plane) : gl.Disable(plane);
+            clipEnabled = clip;
             gl.BindVertexArray(current->vao);
             ++stats.draws;
             stats.vertices += h.nVerts;
@@ -707,6 +813,13 @@ void main() { oColor = vec4(0.0); }
     uint32_t ObjectRenderer::bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale)
     {
         return m->bindDraw(packet, h, target, zScale);
+    }
+    void ObjectRenderer::endDraw()
+    {
+        if (m->clipEnabled)
+            for (GLenum plane : {0x3000u, 0x3001u})
+                m->gl.Disable(plane);
+        m->clipEnabled = false;
     }
     const MeshBounds *ObjectRenderer::skinnedBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h)
     {

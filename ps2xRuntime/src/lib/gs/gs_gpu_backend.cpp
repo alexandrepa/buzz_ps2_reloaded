@@ -2613,6 +2613,7 @@ struct GSGpuBackend::Impl
         }
         if (object)
         {
+            objects->endDraw();
             cu = &u;
             cuc = &uc;
             ++breaks[BrObjectDraw];
@@ -2650,7 +2651,7 @@ struct GSGpuBackend::Impl
             static thread_local std::vector<GSVertex> verts, list;
             list.clear();
             rwobj::vertices(packet, *h, verts);
-            rwobj::triangles(*h, verts, list);
+            rwobj::triangles(*h, verts, list, packet);
             drawList(state, list.data(), static_cast<uint32_t>(list.size()));
             ++objectFallbacks;
             reportObjects();

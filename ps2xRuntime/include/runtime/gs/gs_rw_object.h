@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_types.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -16,7 +17,10 @@
 // or, for a token (FMesh, PS2X_RWGPU=2), no vertices: those of a mesh read from the guest's PS2All instance data
 // (rw/rw_hooks.cpp, found by g_findMesh), named by source and fetched by g_mesh where they are needed. A skinned token
 // (FSkin, PS2X_RWSKIN=1) adds bones * RwObjectBone after the lights: its mesh's positions and normals are those before
-// the skinning, blended here (or in rw/rw_render.cpp's shader) by the weights of g_meshSkin.
+// the skinning, blended here (or in rw/rw_render.cpp's shader) by the weights of g_meshSkin. An environment map pass
+// (FEnv, G3_GemGenericPER's second pass, PS2X_RWGEM=1) adds one RwObjectEnv after the lights and bones; a batch that
+// crosses a w plane (FNear, PS2X_RWNEAR=1) one RwObjectPlanes after that; G3_UvaPER's UV transform (FUva,
+// PS2X_RWUVA=1) one RwObjectUva after that.
 // The frontend recognises it by the tag and the magic, and draws the batch as the packet would (gs_frontend.cpp): the
 // vertex stage below (on the CPU) or g_vertexStage (the GPU one of rw/rw_render.cpp, tools/rwcap/rwrender).
 namespace rwobj
@@ -31,6 +35,11 @@ namespace rwobj
         FSkin = 8u, // with FMesh: positions and normals skinned by the bone palette (G3_SkinUvaPER, see skin())
         FClip = 16u, // the batch straddles the x / y planes of the clip volume (never its w planes: every vertex is in
                      // front): screen positions are not wrapped to the GS's 16 bits, the GPU or triangles() clips
+        FEnv = 32u,  // G3_GemGenericPER's environment map pass (rw_native's runGemNative): ST from the object space
+                     // normal by the RwObjectEnv rows, colour = min(lit colour * row 2.w, 255) (alpha kept)
+        FNear = 64u, // with FClip: some vertices are outside the w planes (near, far) of the clip volume, as the VU1's
+                     // test |a * w + b| <= w (RwObjectPlanes): the GPU (gl_ClipDistance) or triangles() cuts them in w
+        FUva = 128u, // G3_UvaPER's UV pass: uv = row 2 + row 0 * u + row 1 * v (RwObjectUva) on the mesh's UVs
     };
     enum LightType : uint32_t
     {
@@ -69,12 +78,31 @@ namespace rwobj
         float row[4][4];
     };
     constexpr uint32_t kMaxBones = 70u; // rows 696 to 975, below the lights (976)
+    // FEnv: Gem's rows q963..q966 as in VU memory: st = ((row 0 * n.x + row 1 * n.y + row 2 * n.z) - row 3).xy *
+    // -row 3.zw (then * q as the other STs), the colour scale in row 2.w
+    struct alignas(16) RwObjectEnv
+    {
+        float row[4][4];
+    };
+    // FNear: the VU1's w-plane test of a clip-space vertex, |a * w + b| <= w (a = q3fe.z, b = q3fd.z)
+    struct alignas(16) RwObjectPlanes
+    {
+        float a, b, pad[2];
+    };
+    // FUva: G3_UvaPER's rows q956..q958 as in VU memory (x, y lanes)
+    struct alignas(16) RwObjectUva
+    {
+        float row[3][4];
+    };
     static_assert(sizeof(RwObjectHeader) == 144u && sizeof(RwObjectLight) == 48u && sizeof(RwObjectVertex) == 64u, "layout");
 
     inline uint32_t packetBytes(uint32_t nVerts, uint32_t nLights, uint16_t flags = 0, uint32_t bones = 0)
     {
         return 16u + static_cast<uint32_t>(sizeof(RwObjectHeader)) + nLights * static_cast<uint32_t>(sizeof(RwObjectLight)) +
                ((flags & FSkin) ? bones * static_cast<uint32_t>(sizeof(RwObjectBone)) : 0u) +
+               ((flags & FEnv) ? static_cast<uint32_t>(sizeof(RwObjectEnv)) : 0u) +
+               ((flags & FNear) ? static_cast<uint32_t>(sizeof(RwObjectPlanes)) : 0u) +
+               ((flags & FUva) ? static_cast<uint32_t>(sizeof(RwObjectUva)) : 0u) +
                ((flags & FMesh) ? 0u : nVerts * static_cast<uint32_t>(sizeof(RwObjectVertex)));
     }
 
@@ -140,11 +168,38 @@ namespace rwobj
     {
         if (h.flags & FMesh)
             return g_mesh ? reinterpret_cast<const uint8_t *>(g_mesh(h.source, h.nVerts)) : nullptr;
-        return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight);
+        return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) + ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) +
+               ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u) + ((h.flags & FUva) ? sizeof(RwObjectUva) : 0u);
     }
     inline const RwObjectBone *bones(const uint8_t *packet, const RwObjectHeader &h)
     {
         return reinterpret_cast<const RwObjectBone *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight));
+    }
+    // FEnv: the environment rows (nullptr without the flag)
+    inline const RwObjectEnv *env(const uint8_t *packet, const RwObjectHeader &h)
+    {
+        if (!(h.flags & FEnv))
+            return nullptr;
+        return reinterpret_cast<const RwObjectEnv *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) +
+                                                     ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u));
+    }
+    // FNear: the w-plane test (nullptr without the flag)
+    inline const RwObjectPlanes *planes(const uint8_t *packet, const RwObjectHeader &h)
+    {
+        if (!(h.flags & FNear))
+            return nullptr;
+        return reinterpret_cast<const RwObjectPlanes *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) +
+                                                        ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
+                                                        ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u));
+    }
+    // FUva: the UV transform (nullptr without the flag)
+    inline const RwObjectUva *uva(const uint8_t *packet, const RwObjectHeader &h)
+    {
+        if (!(h.flags & FUva))
+            return nullptr;
+        return reinterpret_cast<const RwObjectUva *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) +
+                                                     ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
+                                                     ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) + ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u));
     }
     // G3_SkinUvaPER's skinning of a vertex (rw_native's skinGeneric, same order of operations): the rows of its 4 bones
     // blended by its weights from x to w, then position = row 3 + x * row 0 + y * row 1 + z * row 2 (normal: no row 3)
@@ -190,6 +245,9 @@ namespace rwobj
         if (!at)
             return;
         const bool lit = (h.flags & FLit) != 0u, fog = (h.flags & FFog) != 0u, scaleUnlit = !lit && (h.flags & FMesh);
+        const RwObjectEnv *ev = env(packet, h);
+        const RwObjectPlanes *wp = planes(packet, h);
+        const RwObjectUva *ua = uva(packet, h);
         const auto toInt = [](float v, float scale)
         {
             const double s = static_cast<double>(v) * scale;
@@ -201,6 +259,12 @@ namespace rwobj
             std::memcpy(&in, at + k * sizeof(in), sizeof(in));
             if (skinW)
                 skin(bones(packet, h), skinW + 4u * k, in, lit);
+            if (ua) // the UV pass: acc = row 2, acc += row 0 * u, acc += row 1 * v
+            {
+                const float u = in.uv[0], v = in.uv[1];
+                for (int i = 0; i < 2; ++i)
+                    in.uv[i] = (ua->row[2][i] + ua->row[0][i] * u) + ua->row[1][i] * v;
+            }
             float c[4] = {in.col[0], in.col[1], in.col[2], in.col[3]};
             if (lit)
             {
@@ -233,11 +297,37 @@ namespace rwobj
             else if (scaleUnlit)
                 for (int i = 0; i < 4; ++i)
                     c[i] *= h.scale[i];
+            float envSt[2] = {0.0f, 0.0f};
+            if (ev)
+            {
+                // runGemNative: acc = row 0 * n.x + row 1 * n.y + row 2 * n.z, st = (acc - row 3) * (-row 3.zw * q)
+                for (int i = 0; i < 2; ++i)
+                    envSt[i] = ((ev->row[0][i] * in.nrm[0] + ev->row[1][i] * in.nrm[1]) + ev->row[2][i] * in.nrm[2]) - ev->row[3][i];
+                for (int i = 0; i < 3; ++i)
+                    c[i] = std::min(c[i] * ev->row[2][3], 255.0f);
+            }
             float v[4];
             for (int i = 0; i < 4; ++i)
                 v[i] = h.m[3][i] + h.m[0][i] * in.pos[0] + h.m[1][i] * in.pos[1] + h.m[2][i] * in.pos[2];
-            const float q = v[3] != 0.0f ? 1.0f / v[3] : 3.4e38f;
             GSVertex &o = verts[k - first];
+            if (wp && !(std::fabs(wp->a * v[3] + wp->b) <= v[3]))
+            {
+                // outside the w planes: the projection without the packet's fixed point (triangles() cuts it away;
+                // q = 1 / w stands for w there), w kept away from 0
+                const float w = std::fabs(v[3]) < 1e-6f ? std::copysign(1e-6f, v[3]) : v[3], q = 1.0f / w;
+                o.x = v[0] * q + h.off[0], o.y = v[1] * q + h.off[1];
+                o.z = static_cast<double>(h.m[3][2] * q + h.off[2]);
+                o.r = static_cast<uint8_t>(toInt(std::min(std::max(c[0], 0.0f), 255.0f), 1.0f));
+                o.g = static_cast<uint8_t>(toInt(std::min(std::max(c[1], 0.0f), 255.0f), 1.0f));
+                o.b = static_cast<uint8_t>(toInt(std::min(std::max(c[2], 0.0f), 255.0f), 1.0f));
+                o.a = static_cast<uint8_t>(toInt(std::min(std::max(c[3], 0.0f), 255.0f), 1.0f));
+                o.fog = static_cast<uint8_t>(fog ? std::min(std::max((v[3] - h.fog[1]) * h.fog[0], 0.0f), 255.0f) : 0.0f);
+                o.s = (ev ? envSt[0] * -ev->row[3][2] : in.uv[0]) * q;
+                o.t = (ev ? envSt[1] * -ev->row[3][3] : in.uv[1]) * q;
+                o.q = q;
+                continue;
+            }
+            const float q = v[3] != 0.0f ? 1.0f / v[3] : 3.4e38f;
             if (h.flags & FClip)
             {
                 o.x = static_cast<float>(toInt(v[0] * q + h.off[0], 16.0f)) / 16.0f;
@@ -255,8 +345,8 @@ namespace rwobj
             o.g = static_cast<uint8_t>(toInt(c[1], 1.0f));
             o.b = static_cast<uint8_t>(toInt(c[2], 1.0f));
             o.a = static_cast<uint8_t>(toInt(c[3], 1.0f));
-            o.s = in.uv[0] * q;
-            o.t = in.uv[1] * q;
+            o.s = ev ? envSt[0] * (-ev->row[3][2] * q) : in.uv[0] * q;
+            o.t = ev ? envSt[1] * (-ev->row[3][3] * q) : in.uv[1] * q;
             o.q = q != 0.0f ? q : 1.0f;
         }
     }
@@ -271,12 +361,18 @@ namespace rwobj
         RwObjectHeader e = h;
         e.flags = static_cast<uint16_t>(h.flags & ~(FMesh | FSkin));
         e.source = e.bones = 0;
-        const uint32_t bytes = packetBytes(h.nVerts, h.nLights);
+        const uint32_t bytes = packetBytes(h.nVerts, h.nLights, e.flags);
         out.resize(bytes);
         writeCarrierTag(out.data(), bytes);
         std::memcpy(out.data() + 16u, &e, sizeof(e));
         std::memcpy(out.data() + 16u + sizeof(e), packet + 16u + sizeof(h), h.nLights * sizeof(RwObjectLight));
-        auto *o = reinterpret_cast<RwObjectVertex *>(out.data() + 16u + sizeof(e) + h.nLights * sizeof(RwObjectLight));
+        if (const RwObjectEnv *ev = env(packet, h))
+            std::memcpy(const_cast<RwObjectEnv *>(env(out.data(), e)), ev, sizeof(RwObjectEnv));
+        if (const RwObjectPlanes *wp = planes(packet, h))
+            std::memcpy(const_cast<RwObjectPlanes *>(planes(out.data(), e)), wp, sizeof(RwObjectPlanes));
+        if (const RwObjectUva *ua = uva(packet, h))
+            std::memcpy(const_cast<RwObjectUva *>(uva(out.data(), e)), ua, sizeof(RwObjectUva));
+        auto *o = reinterpret_cast<RwObjectVertex *>(const_cast<uint8_t *>(vertexData(out.data(), e)));
         const bool lit = (h.flags & FLit) != 0u;
         for (uint32_t k = 0; k < h.nVerts; ++k)
         {
@@ -330,14 +426,68 @@ namespace rwobj
         }
     }
 
-    // the triangles of the object's primitive (list, strip, fan) appended to tris
-    inline void triangles(const RwObjectHeader &h, const std::vector<GSVertex> &verts, std::vector<GSVertex> &tris)
+    // FNear: a triangle cut by the w planes |a * w + b| <= w (w = 1 / q), in clip space: an attribute linear on the
+    // screen (x, y, z, s, t, q) is X / w with X linear in clip space; colours and fog at the same point of the screen.
+    // New vertices get the packet's fixed point (1/16 pixel, integer z). The pieces go through clipTriangle.
+    inline void nearTriangle(const RwObjectPlanes &wp, const GSVertex &a, const GSVertex &b, const GSVertex &c, std::vector<GSVertex> &tris)
+    {
+        GSVertex poly[2][9] = {{a, b, c}};
+        int n = 3, cur = 0;
+        for (int plane = 0; plane < 2 && n >= 3; ++plane)
+        {
+            const auto dist = [&](const GSVertex &v)
+            {
+                const float w = 1.0f / v.q, k = wp.a * w + wp.b;
+                return plane ? w + k : w - k;
+            };
+            int m = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                const GSVertex &p = poly[cur][i], &q = poly[cur][(i + 1) % n];
+                const float dp = dist(p), dq = dist(q);
+                if (dp >= 0.0f)
+                    poly[cur ^ 1][m++] = p;
+                if ((dp >= 0.0f) != (dq >= 0.0f))
+                {
+                    const float t = dp / (dp - dq), wp0 = (1.0f - t) / p.q, wq0 = t / q.q, sw = wp0 + wq0;
+                    const float u = wq0 / sw; // the point on the screen
+                    const auto l = [u](float x, float y) { return x + (y - x) * u; };
+                    const auto l8 = [u](uint8_t x, uint8_t y) { return static_cast<uint8_t>(std::lround(x + (static_cast<float>(y) - x) * u)); };
+                    GSVertex o = p;
+                    o.x = std::trunc(l(p.x, q.x) * 16.0f) / 16.0f, o.y = std::trunc(l(p.y, q.y) * 16.0f) / 16.0f;
+                    o.z = std::floor(p.z + (q.z - p.z) * u);
+                    o.s = l(p.s, q.s), o.t = l(p.t, q.t), o.q = l(p.q, q.q);
+                    o.r = l8(p.r, q.r), o.g = l8(p.g, q.g), o.b = l8(p.b, q.b), o.a = l8(p.a, q.a), o.fog = l8(p.fog, q.fog);
+                    poly[cur ^ 1][m++] = o;
+                }
+            }
+            n = m, cur ^= 1;
+        }
+        for (int i = 2; i < n; ++i)
+            clipTriangle(poly[cur][0], poly[cur][i - 1], poly[cur][i], tris);
+    }
+
+    // the triangles of the object's primitive (list, strip, fan) appended to tris; packet: the object's (FNear's
+    // planes; without it, a triangle that crosses a w plane is dropped)
+    inline void triangles(const RwObjectHeader &h, const std::vector<GSVertex> &verts, std::vector<GSVertex> &tris, const uint8_t *packet = nullptr)
     {
         const uint32_t type = static_cast<uint32_t>(h.tagLo >> 47) & 7u, n = static_cast<uint32_t>(verts.size());
         const auto inside = [](const GSVertex &v) { return v.x >= 0.0f && v.x < 4096.0f && v.y >= 0.0f && v.y < 4096.0f; };
+        const RwObjectPlanes *wp = packet ? planes(packet, h) : nullptr;
+        const auto inW = [&](const GSVertex &v)
+        {
+            const float w = 1.0f / v.q;
+            return !wp || std::fabs(wp->a * w + wp->b) <= w;
+        };
         for (uint32_t k = 2; k < n; k += type == GS_PRIM_TRIANGLE ? 3u : 1u)
         {
             const GSVertex &a = verts[type == GS_PRIM_TRIFAN ? 0u : k - 2u], &b = verts[k - 1u], &c = verts[k];
+            if ((h.flags & FNear) && !(inW(a) && inW(b) && inW(c)))
+            {
+                if (wp)
+                    nearTriangle(*wp, a, b, c, tris);
+                continue;
+            }
             if ((h.flags & FClip) && !(inside(a) && inside(b) && inside(c)))
             {
                 clipTriangle(a, b, c, tris);
@@ -348,6 +498,11 @@ namespace rwobj
             tris.push_back(c);
         }
     }
+    // FNear objects cut by the GPU's vertex stage (rw/rw_render.cpp, gl_ClipDistance; GLES with EXT_clip_cull_distance):
+    // 0 not at all (rw_native keeps running the batches that cross a w plane), 1 only when every vertex has w >= 1 (GLSL
+    // ES has no noperspective: the test is divided by w, linear on the screen), 2 any (homogeneous positions)
+    constexpr float kNearScreenMinW = 1.0f;
+    inline std::atomic<int> g_gpuNear{0};
     // optional replacement of vertices() (the frontend's thread, GPU context current): true when it filled verts
     inline bool (*g_vertexStage)(const uint8_t *packet, const RwObjectHeader &h, std::vector<GSVertex> &verts) = nullptr;
 }
