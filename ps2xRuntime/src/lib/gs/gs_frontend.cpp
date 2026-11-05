@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/gs_rw_object.h"
+#include "../rw/rw_raster.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -359,6 +360,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 #ifndef PS2X_NO_GS_GPU // the isolated GS cache tests build the frontend without the OpenGL backend
     if (buzz::g_gsAsyncAllowed && GSGpuBackend::Requested() && !dynamic_cast<GSGpuBackend *>(m_backend.get()))
         m_backend = std::make_unique<GSGpuBackend>();
+    buzz::rwraster::g_backendReady.store(dynamic_cast<GSGpuBackend *>(m_backend.get()) != nullptr);
 #endif
     if (!m_backend)
         m_backend = std::make_unique<GSCpuBackend>();
@@ -2018,6 +2020,12 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         if (m_privRegs)
             m_privRegs->bgcolor = value;
         break;
+#ifndef PS2X_NO_GS_GPU
+    case buzz::rwraster::kMarkerReg: // a texture upload by its RwRaster (PS2X_RWRASTER=1)
+        if (auto *gpu = dynamic_cast<GSGpuBackend *>(m_backend.get()))
+            gpu->RasterMarker(value);
+        break;
+#endif
     default:
         break;
     }

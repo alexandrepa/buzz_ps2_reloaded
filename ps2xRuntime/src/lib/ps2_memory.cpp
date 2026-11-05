@@ -17,6 +17,7 @@ void noteChainSize(size_t size);
 #include "runtime/ps2_vu1.h"
 #include "ps2_log.h"
 #include "rw/rw_hooks.h"
+#include "rw/rw_raster.h"
 #include <atomic>
 #include "runtime/ps2_simd.h"
 #include <cstring>
@@ -1759,7 +1760,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         else if (transferTagData)
                             appendVifTagData(currentTagAddr);
 
-                        if (hasPayload)
+                        // buzz-native: a RenderWare raster's upload, its IMAGE data replaced by a replay marker
+                        // or preceded by a record marker (rw/rw_raster.h, PS2X_RWRASTER=1)
+                        if (hasPayload &&
+                            !(channelBase == 0x1000A000u && id == 3u && buzz::rwraster::g_gifRef &&
+                              buzz::rwraster::g_gifRef(dataAddr, tagQwc, g_vuCaptureArmed.load(std::memory_order_relaxed), chainBuf)))
                             appendData(dataAddr, tagQwc);
                         if (irq && tieEnabled)
                             endChain = true;

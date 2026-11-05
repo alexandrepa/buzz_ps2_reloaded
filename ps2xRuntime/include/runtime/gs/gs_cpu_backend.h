@@ -44,6 +44,8 @@ public:
     void ReadRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t *out);
     void WriteRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                    const uint32_t *in);
+    // buzz-native: VRAM written from outside (pages copied by the GPU backend): the texture read caches are stale
+    void VramWritten();
     const uint16_t *ClutData() const { return m_clut.data(); }
 
     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override;

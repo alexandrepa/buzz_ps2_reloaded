@@ -2253,6 +2253,12 @@ void GSCpuBackend::ReadRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint3
             out[static_cast<size_t>(row) * w + col] = read(m_vram, baseBlock, bw, x + col, y + row);
 }
 
+void GSCpuBackend::VramWritten()
+{
+    m_texturePageCache.Invalidate();
+    g_texCacheGeneration.fetch_add(1u, std::memory_order_release);
+}
+
 void GSCpuBackend::WriteRect(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                              const uint32_t *in)
 {

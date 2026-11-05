@@ -31,6 +31,9 @@ public:
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
+    // buzz-native: a texture upload marker (rw/rw_raster.h, PS2X_RWRASTER=1): record the coming IMAGE data, or replay
+    // a record in place of them (VRAM pages restored, or the kept data uploaded again)
+    void RasterMarker(uint64_t value);
 
     void Flush() override;
     void TextureFlush() override;

@@ -11,6 +11,7 @@
 #include "runtime/gs/gs_rw_object.h"
 #include "../rw/rw_render.h"
 #include "../rw/draw_merge.h"
+#include "../rw/rw_raster.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 
@@ -511,6 +512,7 @@ struct GSGpuBackend::Impl
             BeginTransfer,
             Upload,
             TextureFlush,
+            RasterMarker, // marker in tex0's place: rw/rw_raster.h
             Call // run fn on the worker (GL thread), then signal
         } kind = Kind::Draw;
         GSPrimitiveBatch batch{};
@@ -519,6 +521,7 @@ struct GSGpuBackend::Impl
         GSTransferCommand transfer{};
         std::vector<uint8_t> data;
         std::function<void()> fn;
+        uint64_t marker = 0;
     };
 
     GSCpuBackend cpu; // VRAM, transfers, CLUT and the display circuit (synchronous)
@@ -1233,8 +1236,17 @@ struct GSGpuBackend::Impl
         switch (command.kind)
         {
         case Command::Kind::LoadClut: cpu.LoadClut(command.tex0, command.texclut); break;
-        case Command::Kind::BeginTransfer: cpu.BeginTransfer(command.transfer); break;
-        case Command::Kind::Upload: cpu.UploadImage(command.data.data(), static_cast<uint32_t>(command.data.size())); break;
+        case Command::Kind::BeginTransfer:
+            transfer = command.transfer;
+            rasterRecording = -1;
+            cpu.BeginTransfer(command.transfer);
+            break;
+        case Command::Kind::Upload:
+            cpu.UploadImage(command.data.data(), static_cast<uint32_t>(command.data.size()));
+            if (rasterRecording >= 0)
+                rasterData(command.data);
+            break;
+        case Command::Kind::RasterMarker: rasterMarker(command.marker); break;
         case Command::Kind::Call: command.fn(); break;
         default: break;
         }
@@ -1431,6 +1443,9 @@ struct GSGpuBackend::Impl
             cpu.TextureFlush();
             texturesDirty = true;
             break;
+        case Command::Kind::RasterMarker:
+            rasterMarker(command.marker);
+            break;
         case Command::Kind::Call:
             flushBatch(BrCall);
             command.fn();
@@ -1445,6 +1460,7 @@ struct GSGpuBackend::Impl
     void beginTransfer(const GSTransferCommand &command)
     {
         transfer = command;
+        rasterRecording = -1; // a record whose data stopped short stays incomplete (never replayed)
         if (textureCaptureLeft)
             if (FILE *f = std::fopen((textureCapturePrefix + "-transfers.log").c_str(), "a"))
             {
@@ -1497,6 +1513,205 @@ struct GSGpuBackend::Impl
             }
         cpu.UploadImage(data.data(), static_cast<uint32_t>(data.size()));
         vramChanged(transferFirst, transferEnd);
+        if (rasterRecording >= 0)
+            rasterData(data);
+    }
+
+    // ---- texture uploads by RwRaster (rw/rw_raster.h, PS2X_RWRASTER=1) ----
+    // A record keeps the IMAGE data of one upload. A transfer that fills whole pages of its format (the buffer's full
+    // width from (0, 0), a whole number of page rows; not the formats that keep part of each word) writes exactly the
+    // VRAM bytes [dbp × 256, + pages × 8192), whatever dbp: the record keeps those bytes and a replay of the same shape
+    // copies them to its own dbp (no swizzle; the hashes of the VRAM pages they fill are reused at the same offset in a
+    // page, the texture cache of sky2 moves rasters around). Other replays upload the kept data again.
+    struct RasterRecord
+    {
+        GSTransferCommand transfer{};
+        std::vector<uint8_t> bytes;
+        uint32_t expected = 0;
+        bool complete = false;
+        std::vector<uint8_t> image;   // the VRAM bytes the transfer wrote (empty: not whole pages)
+        uint32_t imageOffset = 0;     // dbp % 32 when the hashes were taken
+        std::vector<uint64_t> hashes; // of the VRAM pages entirely inside the image, in order
+    };
+    std::vector<RasterRecord> rasterRecords; // by id (dense, given by the EE side)
+    int rasterRecording = -1;
+    bool rasterVerifying = false;
+    std::vector<uint8_t> rasterVerifyBytes;
+    uint64_t rasterCount[6] = {}; // recorded, replayed as VRAM bytes, uploaded again, missing, verify mismatches (data, VRAM)
+    uint64_t rasterImageBytes = 0, rasterMarkers = 0, rasterCompared = 0;
+    const uint64_t rasterDebug = std::getenv("PS2X_RWRASTER_DEBUG") ? std::strtoull(std::getenv("PS2X_RWRASTER_DEBUG"), nullptr, 10) : 0;
+
+    static uint32_t transferBytes(const GSTransferCommand &t)
+    {
+        uint32_t bits;
+        switch (t.bitbltbuf.dpsm)
+        {
+        case GS_PSM_CT32: case GS_PSM_Z32: bits = 32u; break;
+        case GS_PSM_CT24: case GS_PSM_Z24: bits = 24u; break;
+        case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_Z16: case GS_PSM_Z16S: bits = 16u; break;
+        case GS_PSM_T8: case GS_PSM_T8H: bits = 8u; break;
+        case GS_PSM_T4: case GS_PSM_T4HL: case GS_PSM_T4HH: bits = 4u; break;
+        default: return 0u;
+        }
+        return static_cast<uint32_t>(static_cast<uint64_t>(t.trxreg.rrw) * t.trxreg.rrh * bits / 8u);
+    }
+
+    static bool sameShape(const GSTransferCommand &a, const GSTransferCommand &b)
+    {
+        return a.bitbltbuf.dbw == b.bitbltbuf.dbw && a.bitbltbuf.dpsm == b.bitbltbuf.dpsm && a.trxpos.dsax == b.trxpos.dsax &&
+               a.trxpos.dsay == b.trxpos.dsay && a.trxreg.rrw == b.trxreg.rrw && a.trxreg.rrh == b.trxreg.rrh;
+    }
+
+    // VRAM bytes written by a transfer that fills whole pages of its format (0: it does not)
+    static uint32_t imageBytes(const GSTransferCommand &t)
+    {
+        const uint8_t psm = t.bitbltbuf.dpsm;
+        if (psm == GS_PSM_CT24 || psm == GS_PSM_Z24 || psm == GS_PSM_T8H || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH)
+            return 0u;
+        uint32_t pw, ph;
+        pageSize(psm, pw, ph);
+        const uint32_t width = std::max<uint32_t>(1u, t.bitbltbuf.dbw) * 64u;
+        if (t.trxpos.dsax || t.trxpos.dsay || t.trxreg.rrw != width || width % pw || !t.trxreg.rrh || t.trxreg.rrh % ph)
+            return 0u;
+        const uint64_t bytes = static_cast<uint64_t>(width / pw) * (t.trxreg.rrh / ph) * 8192u;
+        return t.bitbltbuf.dbp * 256ull + bytes <= 512u * 8192u ? static_cast<uint32_t>(bytes) : 0u;
+    }
+
+    void keepImage(RasterRecord &r)
+    {
+        r.image.clear();
+        r.hashes.clear();
+        const uint32_t n = imageBytes(r.transfer), start = r.transfer.bitbltbuf.dbp * 256u;
+        if (!n)
+            return;
+        r.image.assign(vram + start, vram + start + n);
+        r.imageOffset = r.transfer.bitbltbuf.dbp & 31u;
+        for (uint32_t page = (start + 8191u) / 8192u; page < (start + n) / 8192u; ++page)
+        {
+            refreshPage(page);
+            r.hashes.push_back(pageHash[page]);
+        }
+    }
+
+    void rasterData(const std::vector<uint8_t> &data)
+    {
+        const int id = rasterRecording;
+        RasterRecord &r = rasterRecords[id];
+        std::vector<uint8_t> &into = rasterVerifying ? rasterVerifyBytes : r.bytes;
+        into.insert(into.end(), data.begin(), data.end());
+        if (into.size() < r.expected)
+            return;
+        into.resize(r.expected);
+        rasterRecording = -1;
+        if (rasterVerifying)
+        {
+            if (rasterVerifyBytes != r.bytes && ++rasterCount[4] <= rasterDebug)
+                std::fprintf(stderr, "[gs-gpu] rwraster : écart id %d dbp %u psm %u %ux%u\n", id, transfer.bitbltbuf.dbp,
+                             transfer.bitbltbuf.dpsm, transfer.trxreg.rrw, transfer.trxreg.rrh);
+            // what a replay would have written: the kept image at this dbp, and the hashes at the same page offset
+            if (!r.image.empty() && sameShape(r.transfer, transfer))
+            {
+                const uint32_t start = transfer.bitbltbuf.dbp * 256u, end = start + static_cast<uint32_t>(r.image.size());
+                bool same = std::memcmp(vram + start, r.image.data(), r.image.size()) == 0;
+                if ((transfer.bitbltbuf.dbp & 31u) == r.imageOffset)
+                    for (uint32_t page = (start + 8191u) / 8192u, i = 0; page < end / 8192u; ++page, ++i)
+                    {
+                        refreshPage(page);
+                        same = same && pageHash[page] == r.hashes[i];
+                    }
+                ++rasterCompared;
+                if (!same && ++rasterCount[5] <= rasterDebug)
+                    std::fprintf(stderr, "[gs-gpu] rwraster : écart VRAM id %d dbp %u (enregistré à %u)\n", id, transfer.bitbltbuf.dbp,
+                                 r.transfer.bitbltbuf.dbp);
+            }
+            r.bytes.swap(rasterVerifyBytes);
+            r.transfer = transfer;
+        }
+        r.complete = true;
+        keepImage(r);
+    }
+
+    void rasterMarker(uint64_t value)
+    {
+        const uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFu), op = static_cast<uint32_t>((value >> 24) & 0xFFu);
+        rasterRecording = -1;
+        if (id >= rasterRecords.size())
+            rasterRecords.resize(id + 1u);
+        RasterRecord &r = rasterRecords[id];
+        if (++rasterMarkers % 20000u == 0u)
+            reportRasters();
+        if (rasterMarkers <= rasterDebug)
+            std::fprintf(stderr, "[gs-gpu] rwraster : marqueur %u id %u (%s) dbp %u psm %u %ux%u\n", op, id,
+                         r.complete ? "enregistré" : "absent", transfer.bitbltbuf.dbp, transfer.bitbltbuf.dpsm, transfer.trxreg.rrw,
+                         transfer.trxreg.rrh);
+        if (op == buzz::rwraster::kRecord || op == buzz::rwraster::kVerify)
+        {
+            rasterVerifying = op == buzz::rwraster::kVerify && r.complete;
+            rasterVerifyBytes.clear();
+            if (!rasterVerifying)
+            {
+                r = RasterRecord{};
+                r.transfer = transfer;
+                r.expected = transferBytes(transfer);
+                ++rasterCount[0];
+            }
+            if (transfer.direction == 0u && r.expected)
+                rasterRecording = static_cast<int>(id);
+            return;
+        }
+        if (op != buzz::rwraster::kReplay)
+            return;
+        if (!r.complete || transfer.direction != 0u)
+        {
+            ++rasterCount[3]; // the EE side replays only what it recorded: a capture started after the record
+            return;
+        }
+        if (!r.image.empty() && sameShape(r.transfer, transfer))
+        {
+            const uint32_t start = transfer.bitbltbuf.dbp * 256u, end = start + static_cast<uint32_t>(r.image.size());
+            const uint32_t first = start / 8192u, last = (end + 8191u) / 8192u;
+            std::memcpy(vram + start, r.image.data(), r.image.size());
+            const bool sameOffset = (transfer.bitbltbuf.dbp & 31u) == r.imageOffset;
+            for (uint32_t page = first, i = 0; page < last; ++page)
+            {
+                const bool whole = page * 8192u >= start && (page + 1u) * 8192u <= end;
+                if (whole && sameOffset)
+                {
+                    if (pageHash[page] != r.hashes[i])
+                        pageHash[page] = r.hashes[i], ++pageGen[page];
+                    pageDirty[page] = 0u;
+                }
+                else
+                    pageDirty[page] = 1u;
+                i += whole;
+            }
+            cpu.VramWritten();
+            texturesDirty = true;
+            for (RenderTarget &rt : targets)
+                markTargetVram(rt, first, last);
+            rasterImageBytes += r.image.size();
+            ++rasterCount[1];
+            return;
+        }
+        cpu.UploadImage(r.bytes.data(), static_cast<uint32_t>(r.bytes.size()));
+        vramChanged(transferFirst, transferEnd);
+        r.transfer = transfer;
+        keepImage(r);
+        ++rasterCount[2];
+    }
+
+    void reportRasters()
+    {
+        uint64_t kept = 0;
+        for (const RasterRecord &r : rasterRecords)
+            kept += r.bytes.size() + r.image.size();
+        std::fprintf(stderr, "[gs-gpu] rwraster : %zu enregistrements (%.1f Mio), enregistrés %llu, rejoués en VRAM %llu "
+                             "(%.0f Mio copiés), renvoyés %llu, absents %llu, écarts vérifiés %llu (VRAM %llu sur %llu)\n",
+                     rasterRecords.size(), kept / 1048576.0, static_cast<unsigned long long>(rasterCount[0]),
+                     static_cast<unsigned long long>(rasterCount[1]), rasterImageBytes / 1048576.0,
+                     static_cast<unsigned long long>(rasterCount[2]), static_cast<unsigned long long>(rasterCount[3]),
+                     static_cast<unsigned long long>(rasterCount[4]), static_cast<unsigned long long>(rasterCount[5]),
+                     static_cast<unsigned long long>(rasterCompared));
     }
 
     // VRAM pages [first, end) may have new content: their hash is checked (and generation bumped) when a texture
@@ -3245,6 +3460,14 @@ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     command.kind = Impl::Command::Kind::Upload;
     command.data = m->takeSpare();
     command.data.assign(data, data + sizeBytes);
+    m->enqueue(std::move(command));
+}
+
+void GSGpuBackend::RasterMarker(uint64_t value)
+{
+    Impl::Command command;
+    command.kind = Impl::Command::Kind::RasterMarker;
+    command.marker = value;
     m->enqueue(std::move(command));
 }
 
