@@ -11,6 +11,7 @@
 #include "game_overrides.h"
 #include "rw/rw_trace.h"
 #include "rw/rw_hooks.h"
+#include "rw/rw_textures.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
@@ -3120,6 +3121,7 @@ namespace
         runtime.configureGuestHeap(0x00080000u, 0x00100000u);
         buzz::rwtrace::install(runtime); // PS2X_RWTRACE (chantier 1, voie V3)
         buzz::rwhooks::install(runtime); // PS2X_RWGPU=2 (chantier 1, voie V5)
+        buzz::rwtextures::install(runtime); // PS2X_RWTEXSTAT=1 (chantier 1, voie V6)
         std::fprintf(stderr, "[buzz] game overrides applied (video ring%s)\n", !ntsc || std::atoi(ntsc) != 0 ? ", NTSC 60 Hz" : "");
     }
 }
