@@ -385,7 +385,7 @@ namespace
 
 
 // buzz-native: PS2X_CONTROL=<unix socket path> lets a test harness drive the game (tools/dev/native_play.py). One
-// command per line, one reply line each:
+// command per line, one reply line each. A path starting with @ is an abstract socket name (Android). 
 //   press p1.red [ms]   hold a buzzer button (default 300 ms)      -> ok
 //   shot <path>         save the last presented frame as PPM       -> ok W H | none
 //   read <addr> <n>     n bytes of EE RAM at a virtual address     -> hex
@@ -406,8 +406,15 @@ namespace
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path.c_str());
-        ::unlink(path.c_str());
-        if (server < 0 || ::bind(server, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(server, 1) != 0)
+        socklen_t addrLen = sizeof(addr);
+        if (path[0] == '@') // abstract name (Android: adb forward ... localabstract:NAME)
+        {
+            addr.sun_path[0] = '\0';
+            addrLen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + std::min(path.size(), sizeof(addr.sun_path)));
+        }
+        else
+            ::unlink(path.c_str());
+        if (server < 0 || ::bind(server, reinterpret_cast<sockaddr *>(&addr), addrLen) != 0 || ::listen(server, 1) != 0)
         {
             std::fprintf(stderr, "[control] cannot listen on %s\n", path.c_str());
             return;

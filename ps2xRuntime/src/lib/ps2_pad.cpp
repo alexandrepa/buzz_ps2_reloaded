@@ -141,6 +141,9 @@ namespace ps2x::iop
 namespace buzz
 {
     std::atomic<uint32_t> g_controlButtons{0}; // held by the control socket (ps2_runtime.cpp, PS2X_CONTROL)
+#if defined(__ANDROID__)
+    uint32_t androidButtons(); // TV remote and gamepads (ps2_android_runtime.cpp)
+#endif
 }
 namespace
 {
@@ -190,6 +193,9 @@ namespace
         for (const Press &p : s_script)
             if (t >= p.at && t < p.at + 0.3)
                 bits |= p.bit;
+#if defined(__ANDROID__)
+        bits |= buzz::androidButtons();
+#endif
         return bits | buzz::g_controlButtons.load(std::memory_order_relaxed);
     }
     struct BuzzKeyboardInstaller

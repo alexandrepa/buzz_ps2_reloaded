@@ -165,12 +165,18 @@ namespace
 }
 
 namespace buzz { extern bool g_gsAsyncAllowed; }
+#if defined(__ANDROID__)
+namespace buzz { void androidLoadEnvironment(const std::filesystem::path &filesDir); void androidInstallInput(); }
+#endif
 
 int main(int argc, char *argv[])
 {
     buzz::g_gsAsyncAllowed = true; // buzz-native: rasterizer thread for the game (unit tests stay synchronous)
 #if defined(__ANDROID__)
     redirectStdioToLogcat();
+#if defined(PS2X_DEFAULT_BOOT_ELF)
+    buzz::androidLoadEnvironment(std::filesystem::path(PS2X_DEFAULT_BOOT_ELF).parent_path().parent_path()); // <files>/env
+#endif
 #endif
     setupTerminateLogger();
 
@@ -222,6 +228,9 @@ int main(int argc, char *argv[])
             std::cerr << "Failed to initialize PS2 runtime" << std::endl;
             return 1;
         }
+#if defined(__ANDROID__)
+        buzz::androidInstallInput(); // remote and gamepads -> buzzers (ps2_android_runtime.cpp)
+#endif
 
         if (!runtime.loadELF(filePathStr))
         {
