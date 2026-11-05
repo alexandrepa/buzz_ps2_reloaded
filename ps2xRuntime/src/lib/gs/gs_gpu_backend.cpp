@@ -10,6 +10,7 @@
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/gs_rw_object.h"
 #include "../rw/rw_render.h"
+#include "../rw/draw_merge.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 
@@ -30,6 +31,7 @@ typedef void(GL_APIENTRYP PFNGLPROVOKINGVERTEXPROC)(GLenum mode);
 #endif
 
 #include <algorithm>
+#include <map>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -64,6 +66,10 @@ namespace buzz
 {
     extern std::atomic<uint64_t> g_gsFinishCount;
     extern std::atomic<uint64_t> g_gsBusyNs;
+    // buzz-native: GPU time of the backend's draws while g_gsGpuTimer is set (GL_TIME_ELAPSED around each batch, desktop
+    // GL only, results collected when the queue is idle; used by gsreplay --gpu; uploads and copies not included)
+    std::atomic<bool> g_gsGpuTimer{false};
+    std::atomic<uint64_t> g_gsGpuTimeNs{0}, g_gsGpuTimeStretches{0};
 }
 
 namespace
@@ -153,7 +159,14 @@ namespace
     X(PFNGLFENCESYNCPROC, FenceSync)                                                                              \
     X(PFNGLCLIENTWAITSYNCPROC, ClientWaitSync)                                                                    \
     X(PFNGLDELETESYNCPROC, DeleteSync)
-#define BUZZ_GL_OPTIONAL_FUNCS(X) X(PFNGLPROVOKINGVERTEXPROC, ProvokingVertex) // desktop only (GLES: always the last vertex)
+using BuzzGenQueries = void (*)(GLsizei, GLuint *);
+using BuzzBeginQuery = void (*)(GLenum, GLuint);
+using BuzzEndQuery = void (*)(GLenum);
+using BuzzGetQueryObjectui64v = void (*)(GLuint, GLenum, uint64_t *);
+#define BUZZ_GL_OPTIONAL_FUNCS(X)                                                                                 \
+    X(PFNGLPROVOKINGVERTEXPROC, ProvokingVertex) /* desktop only (GLES: always the last vertex) */                \
+    X(BuzzGenQueries, GenQueries) X(BuzzBeginQuery, BeginQuery) X(BuzzEndQuery, EndQuery)                        \
+    X(BuzzGetQueryObjectui64v, GetQueryObjectui64v) /* timer queries: desktop GL only (g_gsGpuTimer) */
 #define BUZZ_GL_DECLARE(type, name) type name = nullptr;
         BUZZ_GL_FUNCS(BUZZ_GL_DECLARE)
         BUZZ_GL_OPTIONAL_FUNCS(BUZZ_GL_DECLARE)
@@ -691,6 +704,229 @@ struct GSGpuBackend::Impl
     };
     DrawKey key{};
     bool haveKey = false;
+    std::array<GLuint, 256> timerQueries{}; // buzz::g_gsGpuTimer: a ring of queries, [timerDone, timerNext) pending
+    uint64_t timerNext = 0, timerDone = 0;
+    void collectTimers(uint64_t upTo)
+    {
+        for (; timerDone < upTo; ++timerDone)
+        {
+            uint64_t ns = 0;
+            gl.GetQueryObjectui64v(timerQueries[timerDone % timerQueries.size()], 0x8866, &ns); // GL_QUERY_RESULT
+            buzz::g_gsGpuTimeNs.fetch_add(ns, std::memory_order_relaxed);
+            buzz::g_gsGpuTimeStretches.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    // buzz-native: what ended each draw (PS2X_GS_GPU_STATS, "[gs-gpu] breaks" per frame); a key change is filed under
+    // the first differing group, and counted again under "only" when no other group differs
+    enum Break : uint32_t
+    {
+        BrTarget, BrScissor, BrTexture, BrBlend, BrDepth, BrAlpha, BrPrim, // the draw key
+        BrDate, BrObject, BrObjectDraw, BrPass2, BrFeedback, BrTransfer, BrSync, BrCall, BrIdle, BrFrame,
+        BrOverlap, BrSelf, BrLimit, BrCount // PS2X_GPU_MERGE: a batch of the state was open but covered (by a later
+                                            // batch, by itself in two passes), too many open
+    };
+    static constexpr uint32_t kKeyGroups = BrPrim + 1u;
+    uint64_t breaks[BrCount]{}, breaksOnly[kKeyGroups]{};
+    std::map<uint32_t, uint64_t> breakMasks; // key changes by set of differing groups (bit 31: the texture's name only)
+
+    // PS2X_GPU_MERGE=1: several batches of one frame and depth target stay open, drawn in their order at the next flush;
+    // a primitive joins the last open batch of its key when it touches none of the batches after it (draw_merge.h),
+    // nor that batch itself when its alpha test draws in two passes (the passes would reorder overlapping primitives).
+    // A batch sampling its own target (texScale) or testing destination alpha closes the group: nothing moves before it.
+    const bool merge = []
+    {
+        const char *env = std::getenv("PS2X_GPU_MERGE");
+        return env && std::atoi(env) != 0;
+    }();
+    struct OpenBatch
+    {
+        DrawKey key;
+        std::vector<Vertex> vertices;
+        buzz::merge::Coverage coverage;
+        bool fence; // nothing moves before it
+    };
+    static constexpr size_t kMaxOpen = 32;
+    std::vector<OpenBatch> openPool; // [0, openCount) open, in drawing order; the rest keep their allocations
+    size_t openCount = 0;
+    std::vector<Vertex> *batchOut = &vertices; // where push() appends
+    static bool twoPass(const DrawKey &k)
+    {
+        return (k.test & 1u) != 0u && ((k.test >> 1) & 7u) != 1u && ((k.test >> 12) & 3u) != 0u;
+    }
+    static bool sameAttachments(const DrawKey &a, const DrawKey &b)
+    {
+        return a.fbp == b.fbp && a.fbw == b.fbw && a.fpsm == b.fpsm && a.zbp == b.zbp && a.zpsm == b.zpsm;
+    }
+
+    // statistics of a key change ending the batch of prev; the cause (first differing group)
+    Break keyChange(const DrawKey &k, const DrawKey &prev, size_t verts)
+    {
+        const uint32_t g = keyGroups(k, prev);
+        const uint32_t first = static_cast<uint32_t>(__builtin_ctz(g | (1u << BrSync)));
+        if (first < kKeyGroups && (g & (g - 1u)) == 0u)
+            ++breaksOnly[first];
+        ++breakMasks[g | ((g & (1u << BrTexture)) && k.texName != prev.texName ? 1u << 31 : 0u)];
+        static long s_keyLog = std::getenv("PS2X_GS_GPU_KEYLOG") ? std::atol(std::getenv("PS2X_GS_GPU_KEYLOG")) : 0;
+        if (s_keyLog > 0 && s_keyLog--) // PS2X_GS_GPU_KEYLOG=N: the first N key changes (and the batch they end)
+            std::fprintf(stderr, "[gs-gpu-key] verts=%zu fbp=%u zbp=%u zmask=%u test=%llx abe=%u alpha=%llx pabe=%u fba=%u tme=%u tex=%u %ux%u clamp=%llx tfx=%u tcc=%u fst=%u iip=%u fge=%u\n",
+                         verts, prev.fbp, prev.zbp, prev.zmask, (unsigned long long)prev.test, prev.abe, (unsigned long long)prev.alpha,
+                         prev.pabe, prev.fba, prev.tme, prev.texName, prev.texW, prev.texH, (unsigned long long)prev.clamp, prev.tfx, prev.tcc, prev.fst, prev.iip, prev.fge);
+        return static_cast<Break>(first);
+    }
+
+    // PS2X_GPU_MERGE: the open batch a primitive of key k covering r joins (opened when needed); push() appends to it
+    void selectBatch(const DrawKey &k, const buzz::merge::Rect &r)
+    {
+        const bool fence = (k.tme && k.texScale) || (((k.test >> 14) & 1u) != 0u && k.fpsm != GS_PSM_CT24);
+        if (openCount && !sameAttachments(k, openPool[0].key))
+            flushBatch(keyChange(k, openPool[openCount - 1].key, openPool[openCount - 1].vertices.size()));
+        Break cause = BrSync;
+        if (openCount)
+        {
+            OpenBatch &last = openPool[openCount - 1];
+            key = k;
+            haveKey = true;
+            if (last.key == k)
+            {
+                last.coverage.add(r);
+                batchOut = &last.vertices;
+                return;
+            }
+            // the latest open batch of k, if no batch after it covers r
+            if (!fence)
+                for (size_t i = openCount - 1; i-- > 0;)
+                {
+                    const OpenBatch &after = openPool[i + 1];
+                    if (after.fence || after.coverage.touches(r))
+                    {
+                        static long s_log = std::getenv("PS2X_GPU_MERGE_LOG") ? std::atol(std::getenv("PS2X_GPU_MERGE_LOG")) : 0;
+                        if (s_log > 0 && s_log--)
+                        {
+                            std::string rs;
+                            for (const auto &q : after.coverage.rects)
+                                if (buzz::merge::overlap(q, r))
+                                    rs += " [" + std::to_string(q.x0) + "," + std::to_string(q.y0) + "-" + std::to_string(q.x1) + "," + std::to_string(q.y1) + ")";
+                            std::fprintf(stderr, "[gpu-merge] tex %u [%d,%d-%d,%d) blocked by batch %zu/%zu tex %u fence %d:%s\n", k.texName, r.x0, r.y0, r.x1, r.y1,
+                                         i + 1, openCount, after.key.texName, after.fence ? 1 : 0, rs.c_str());
+                        }
+                        for (size_t j = i + 1; j-- > 0;)
+                            if (openPool[j].key == k)
+                            {
+                                cause = BrOverlap;
+                                break;
+                            }
+                        break;
+                    }
+                    OpenBatch &b = openPool[i];
+                    if (b.key == k)
+                    {
+                        if (twoPass(k) && b.coverage.touches(r))
+                        {
+                            cause = BrSelf;
+                            break;
+                        }
+                        b.coverage.add(r);
+                        batchOut = &b.vertices;
+                        return;
+                    }
+                }
+            if (cause == BrSync)
+                cause = keyChange(k, last.key, last.vertices.size());
+            if (openCount == kMaxOpen)
+                cause = BrLimit;
+            if (cause == BrLimit)
+                flushBatch(BrLimit);
+            else
+                ++breaks[cause];
+        }
+        key = k; // after the flushes above, which leave the last batch's key
+        haveKey = true;
+        if (openPool.size() == openCount)
+            openPool.emplace_back();
+        OpenBatch &b = openPool[openCount++];
+        b.key = k;
+        b.vertices.clear();
+        b.coverage.clear();
+        b.coverage.add(r);
+        b.fence = fence;
+        batchOut = &b.vertices;
+    }
+    static const char *breakName(uint32_t b)
+    {
+        static const char *const names[BrCount] = {"target", "scissor", "texture", "blend", "depth", "alpha", "prim", "date",
+                                                   "object", "objectDraw", "pass2", "feedback", "transfer", "sync", "call", "idle", "frame",
+                                                   "overlap", "self", "limit"};
+        return names[b];
+    }
+    // the groups of the draw key in which a and b differ (bit per Break)
+    static uint32_t keyGroups(const DrawKey &a, const DrawKey &b)
+    {
+        uint32_t g = 0;
+        if (a.fbp != b.fbp || a.fbw != b.fbw || a.fpsm != b.fpsm || a.fbmsk != b.fbmsk || a.zbp != b.zbp || a.zpsm != b.zpsm || a.zmask != b.zmask)
+            g |= 1u << BrTarget;
+        if (a.sx0 != b.sx0 || a.sx1 != b.sx1 || a.sy0 != b.sy0 || a.sy1 != b.sy1)
+            g |= 1u << BrScissor;
+        if (a.tme != b.tme || a.texName != b.texName || a.texW != b.texW || a.texH != b.texH || a.limitW != b.limitW ||
+            a.limitH != b.limitH || a.texScale != b.texScale || a.texa != b.texa || a.clamp != b.clamp || a.linear != b.linear ||
+            a.tfx != b.tfx || a.tcc != b.tcc)
+            g |= 1u << BrTexture;
+        if (a.abe != b.abe || a.alpha != b.alpha || a.pabe != b.pabe || a.fba != b.fba || a.colclamp != b.colclamp)
+            g |= 1u << BrBlend;
+        if (((a.test ^ b.test) >> 16) & 7u)
+            g |= 1u << BrDepth;
+        if ((a.test ^ b.test) & 0xFFFFu)
+            g |= 1u << BrAlpha;
+        if (a.fst != b.fst || a.iip != b.iip || a.fge != b.fge || a.fogRgb != b.fogRgb)
+            g |= 1u << BrPrim;
+        return g;
+    }
+    // the causes per frame since the last report, largest first
+    void reportBreaks(uint64_t frames)
+    {
+        uint64_t total = 0;
+        for (uint64_t n : breaks)
+            total += n;
+        if (!total)
+            return;
+        const double f = static_cast<double>(std::max<uint64_t>(frames, 1u));
+        uint32_t order[BrCount];
+        for (uint32_t i = 0; i < BrCount; ++i)
+            order[i] = i;
+        std::sort(order, order + BrCount, [&](uint32_t a, uint32_t b) { return breaks[a] > breaks[b]; });
+        std::string out;
+        char buf[96];
+        for (uint32_t i : order)
+        {
+            if (!breaks[i])
+                break;
+            if (i < kKeyGroups)
+                std::snprintf(buf, sizeof(buf), " %s=%.1f(only %.1f)", breakName(i), breaks[i] / f, breaksOnly[i] / f);
+            else
+                std::snprintf(buf, sizeof(buf), " %s=%.1f", breakName(i), breaks[i] / f);
+            out += buf;
+        }
+        std::fprintf(stderr, "[gs-gpu] breaks per frame (%.1f draws, %llu frames):%s\n", total / f, (unsigned long long)frames, out.c_str());
+        std::vector<std::pair<uint64_t, uint32_t>> masks;
+        for (const auto &[m, n] : breakMasks)
+            masks.emplace_back(n, m);
+        std::sort(masks.rbegin(), masks.rend());
+        out.clear();
+        for (size_t i = 0; i < masks.size() && i < 8u; ++i)
+        {
+            std::string name;
+            for (uint32_t b = 0; b < kKeyGroups; ++b)
+                if (masks[i].second & (1u << b))
+                    name += std::string(name.empty() ? "" : "+") + breakName(b);
+            if (masks[i].second >> 31)
+                name += "(name)";
+            std::snprintf(buf, sizeof(buf), " %s=%.1f", name.c_str(), masks[i].first / f);
+            out += buf;
+        }
+        std::fprintf(stderr, "[gs-gpu] key changes per frame:%s\n", out.c_str());
+        breakMasks.clear();
+        std::fill(std::begin(breaks), std::end(breaks), 0u);
+        std::fill(std::begin(breaksOnly), std::end(breaksOnly), 0u);
+    }
     std::vector<Vertex> vertices;
     GLuint currentTexture = 0;
     GLuint feedbackTexture = 0;
@@ -784,7 +1020,9 @@ struct GSGpuBackend::Impl
     {
         call([this]
         {
-            if (glReady) flushBatch();
+            if (glReady) flushBatch(BrFrame);
+            if (std::getenv("PS2X_GS_GPU_STATS"))
+                reportBreaks(gpuPresents); // a replay's draws (gsreplay, rwrender)
             if (feedbackTexture) gl.DeleteTextures(1, &feedbackTexture);
             feedbackTexture = 0;
             if (objects && std::getenv("PS2X_GS_GPU_STATS"))
@@ -946,7 +1184,9 @@ struct GSGpuBackend::Impl
             }
             if (!more)
             {
-                flushBatch();
+                if (!merge || std::getenv("PS2X_GPU_MERGE_IDLE"))
+                    flushBatch(BrIdle); // merging: the open batches wait for the next flush (every read path flushes)
+                collectTimers(timerNext);
                 gl.Flush();
             }
             static const bool s_stats = std::getenv("PS2X_GS_GPU_STATS") != nullptr;
@@ -965,6 +1205,7 @@ struct GSGpuBackend::Impl
                                  feedbackCopies.exchange(0) / sec, textures.size(), textureBytes / 1048576.0,
                                  static_cast<unsigned long long>(evictedTextures), static_cast<double>(gpuPresents) / sec,
                                  100.0 * s_busy / 1e9 / sec);
+                    const uint64_t frames = gpuPresents;
                     gpuPresents = 0;
                     std::string causes = " weaves=" + std::to_string(weaves);
                     weaves = 0;
@@ -975,6 +1216,7 @@ struct GSGpuBackend::Impl
                     wbCount.clear();
                     upCount.clear();
                     std::fprintf(stderr, "[gs-gpu] causes over %.1f s:%s\n", sec, causes.c_str());
+                    reportBreaks(frames);
                     s_last = now;
                     s_busy = 0;
                 }
@@ -1190,7 +1432,7 @@ struct GSGpuBackend::Impl
             texturesDirty = true;
             break;
         case Command::Kind::Call:
-            flushBatch();
+            flushBatch(BrCall);
             command.fn();
             break;
         }
@@ -1218,7 +1460,7 @@ struct GSGpuBackend::Impl
                       command.trxpos.dsay + command.trxreg.rrh, transferFirst, transferEnd);
             if (overlapsTargets(transferFirst, transferEnd))
             {
-                flushBatch();
+                flushBatch(BrTransfer);
                 wbTag = "host->local";
                 writeBackOverlapping(transferFirst, transferEnd);
             }
@@ -1226,7 +1468,7 @@ struct GSGpuBackend::Impl
             return;
         }
         // local -> host or local -> local: the CPU side reads VRAM now
-        flushBatch();
+        flushBatch(BrTransfer);
         uint32_t sf, se;
         pageRange(command.bitbltbuf.sbp, command.bitbltbuf.sbw, command.bitbltbuf.spsm, command.trxpos.ssay + command.trxreg.rrh,
                   sf, se);
@@ -1617,7 +1859,7 @@ struct GSGpuBackend::Impl
                     rt.psm == state.context.frame.psm)
                 {
                     syncTarget(rt);
-                    flushBatch();
+                    flushBatch(BrFeedback);
                     return snapshotFeedback(rt);
                 }
                 lastTexTarget = static_cast<int>(&rt - targets.data());
@@ -1747,7 +1989,7 @@ struct GSGpuBackend::Impl
         // DATE observes destination alpha before each primitive. A preceding
         // primitive may have changed it, even when every draw register matches.
         if (((ctx.test >> 14) & 1u) != 0u && ctx.frame.psm != GS_PSM_CT24)
-            flushBatch();
+            flushBatch(BrDate);
 
         RenderTarget &rt = prepare(state, verts, used);
         const DrawKey &k = key;
@@ -1758,7 +2000,7 @@ struct GSGpuBackend::Impl
 
     // the draw key of a primitive (flushing the batch when it changes), its frame target and the rows its used
     // vertices can touch (synchronized with VRAM, marked dirty)
-    RenderTarget &prepare(const GSDrawState &state, const GSVertex *verts, uint32_t used)
+    RenderTarget &prepare(const GSDrawState &state, const GSVertex *verts, uint32_t used, bool batch = true)
     {
         const GSContext &ctx = state.context;
         const bool sprite = state.prim.type == GS_PRIM_SPRITE;
@@ -1775,6 +2017,14 @@ struct GSGpuBackend::Impl
         k.sy0 = ctx.scissor.y0;
         k.sy1 = ctx.scissor.y1;
         k.test = ctx.test & 0x7FFFFull;
+        if (merge)
+        {
+            // PS2X_GPU_MERGE: the fields of an alpha test without effect leave the key (disabled or always passing).
+            // FB_ONLY without Z writes would also draw in one pass, the GS's order, but not the image of the two
+            // passes (overlapping translucent primitives of a batch swap): not done
+            if (!(k.test & 1u) || ((k.test >> 1) & 7u) == 1u)
+                k.test &= ~0x3FFFull;
+        }
         k.abe = state.prim.abe ? 1u : 0u;
         k.alpha = k.abe ? ctx.alpha : 0ull;
         k.tme = state.prim.tme ? 1u : 0u;
@@ -1787,6 +2037,11 @@ struct GSGpuBackend::Impl
         k.colclamp = static_cast<uint32_t>(state.colclamp & 1u);
         if (k.tme)
         {
+            // evictTextures (after a new texture of at most 4 << (tw + th) bytes) may delete a texture an open batch
+            // draws with: draw them before it can run
+            if (openCount && (textures.size() >= 4096u ||
+                              textureBytes + (4ull << (std::min<uint32_t>(ctx.tex0.tw, 10u) + std::min<uint32_t>(ctx.tex0.th, 10u))) > textureBudget))
+                flushBatch(BrSync);
             sampledRows(state, verts, used, sampleY0, sampleY1);
             if (texturesDirty || !haveKey || !key.tme || (feedbackTexture && lastTexName == feedbackTexture) ||
                 std::memcmp(&lastTex0, &ctx.tex0, sizeof(lastTex0)) != 0 ||
@@ -1817,9 +2072,11 @@ struct GSGpuBackend::Impl
             k.tfx = ctx.tex0.tfx;
             k.tcc = ctx.tex0.tcc;
         }
-        if (!haveKey || !(k == key))
+        const bool merged = merge && batch;
+        if (!merged && (!haveKey || !(k == key)))
         {
-            flushBatch();
+            if (haveKey && !vertices.empty())
+                flushBatch(keyChange(k, key, vertices.size()));
             key = k;
             haveKey = true;
         }
@@ -1833,14 +2090,25 @@ struct GSGpuBackend::Impl
         else if ((ctx.xyoffset.ofy & 15u) == 0u && !sprite)
             rt.halfLine = false;
         // rows the primitive can touch (bottom vertex, clipped by the scissor): the target's extent in VRAM
+        buzz::merge::Rect covered{};
         {
             float minY = static_cast<float>(rt.height), maxY = 0.0f;
+            float minX = static_cast<float>(rt.width), maxX = 0.0f;
+            const float ofx = sprite ? static_cast<float>(ctx.xyoffset.ofx >> 4) : static_cast<float>(ctx.xyoffset.ofx) / 16.0f;
             for (uint32_t i = 0; i < used; ++i)
             {
                 const float y = verts[i].y - (sprite ? static_cast<float>(ofy) : static_cast<float>(ctx.xyoffset.ofy) / 16.0f);
                 minY = std::min(minY, y);
                 maxY = std::max(maxY, y);
+                minX = std::min(minX, verts[i].x - ofx);
+                maxX = std::max(maxX, verts[i].x - ofx);
             }
+            // the pixels for PS2X_GPU_MERGE: the vertices' extent, a pixel more on each side, within the scissor
+            const auto clampTo = [](float v, int lo, int hi) { return std::max(lo, std::min(hi, static_cast<int>(std::max(-1e6f, std::min(1e6f, v))))); };
+            covered.x0 = clampTo(std::floor(minX) - 1.0f, k.sx0, k.sx1 + 1);
+            covered.x1 = clampTo(std::ceil(maxX) + 2.0f, k.sx0, k.sx1 + 1);
+            covered.y0 = clampTo(std::floor(minY) - 1.0f, k.sy0, k.sy1 + 1);
+            covered.y1 = clampTo(std::ceil(maxY) + 2.0f, k.sy0, k.sy1 + 1);
             // Integer bottom edges are exclusive, as in the emitted triangles.
             // Counting an extra row crosses a whole GS page at a buffer boundary
             // and needlessly invalidates the next frame buffer.
@@ -1873,6 +2141,9 @@ struct GSGpuBackend::Impl
                 pageRange(GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, rt.psm, rt.used, rt.pageFirst, rt.pageEnd);
             }
         }
+        // after the synchronizations above (they draw the open batches first)
+        if (merged)
+            selectBatch(k, covered);
         return rt;
     }
 
@@ -1917,7 +2188,7 @@ struct GSGpuBackend::Impl
                     out.q = v.q;
                 }
                 out.fog = static_cast<float>(v.fog) / 255.0f;
-                vertices.push_back(out);
+                batchOut->push_back(out);
             }
             return;
         }
@@ -1990,7 +2261,7 @@ struct GSGpuBackend::Impl
         const int X1 = x0 + spanX, Y1 = y0 + spanY;
         const Vertex a = corner(x0, y0, u0, vv0), b = corner(X1, y0, u1, vv0), c = corner(x0, Y1, u0, vv1),
                      d = corner(X1, Y1, u1, vv1);
-        vertices.insert(vertices.end(), {a, b, c, b, d, c});
+        batchOut->insert(batchOut->end(), {a, b, c, b, d, c});
     }
 
     // texture rows a primitive can sample (bilinear margin included; all of them when the texture repeats and the
@@ -2137,10 +2408,28 @@ struct GSGpuBackend::Impl
         return true;
     }
 
-    void flushBatch()
+    void flushBatch(Break cause = BrSync)
     {
+        if (openCount)
+        {
+            ++breaks[cause];
+            const size_t n = openCount;
+            openCount = 0;
+            batchOut = &vertices;
+            for (size_t i = 0; i < n; ++i)
+            {
+                OpenBatch &b = openPool[i];
+                key = b.key;
+                vertices.swap(b.vertices);
+                execute(nullptr);
+                vertices.clear();
+                vertices.swap(b.vertices);
+            }
+            return;
+        }
         if (vertices.empty() || !haveKey)
             return;
+        ++breaks[cause];
         execute(nullptr);
         vertices.clear();
     }
@@ -2156,6 +2445,24 @@ struct GSGpuBackend::Impl
 
     // the current key's state, then the batch's vertices or the object
     void execute(const ObjectDraw *object)
+    {
+        const bool timed = buzz::g_gsGpuTimer.load(std::memory_order_relaxed) && !es && gl.GetQueryObjectui64v;
+        if (timed)
+        {
+            if (!timerQueries[0])
+                gl.GenQueries(static_cast<GLsizei>(timerQueries.size()), timerQueries.data());
+            if (timerNext - timerDone == timerQueries.size())
+                collectTimers(timerDone + 1u);
+            gl.BeginQuery(0x88BF, timerQueries[timerNext % timerQueries.size()]); // GL_TIME_ELAPSED
+        }
+        executeDraw(object);
+        if (timed)
+        {
+            gl.EndQuery(0x88BF);
+            ++timerNext;
+        }
+    }
+    void executeDraw(const ObjectDraw *object)
     {
         const DrawKey &k = key;
         RenderTarget &rt = target(k.fbp, k.fbw, static_cast<uint8_t>(k.fpsm));
@@ -2279,12 +2586,15 @@ struct GSGpuBackend::Impl
             gl.DepthMask(depth ? GL_TRUE : GL_FALSE);
             gl.DrawArrays(mode, 0, count);
             drawCalls.fetch_add(1u, std::memory_order_relaxed);
+            if (atPass == 2)
+                ++breaks[BrPass2];
         };
         if (!ate || atst == 1)
             pass(0, wr, wg, wb, wa, zwrite);
         else
         {
-            pass(1, wr, wg, wb, wa, zwrite); // fragments passing the test
+            if (!merge || atst != 0) // NEVER: no fragment passes (PS2X_GPU_MERGE skips that pass)
+                pass(1, wr, wg, wb, wa, zwrite); // fragments passing the test
             switch (afail)
             {
             case 1: // FB_ONLY
@@ -2305,6 +2615,7 @@ struct GSGpuBackend::Impl
         {
             cu = &u;
             cuc = &uc;
+            ++breaks[BrObjectDraw];
             ++objectDraws;
             reportObjects();
         }
@@ -2369,8 +2680,8 @@ struct GSGpuBackend::Impl
                 proxy[c].y = ofy + static_cast<float>((c & 2u) ? ctx.scissor.y1 + 1u : ctx.scissor.y0);
                 proxy[c].q = 0.0f;
             }
-        flushBatch(); // the triangles before it, in stream order
-        prepare(state, proxy, 8u);
+        flushBatch(BrObject); // the triangles before it, in stream order
+        prepare(state, proxy, 8u, false);
         objectTokens += (h->flags & rwobj::FMesh) != 0u;
         const uint32_t type = static_cast<uint32_t>(h->tagLo >> 47) & 7u;
         prims.fetch_add(type == GS_PRIM_TRIANGLE ? h->nVerts / 3u : h->nVerts > 2u ? h->nVerts - 2u : 0u, std::memory_order_relaxed);
@@ -2721,7 +3032,7 @@ struct GSGpuBackend::Impl
 
     PresentationFrame present(const GSPresentationRequest &request)
     {
-        flushBatch();
+        flushBatch(BrFrame);
         {
             PresentationFrame frame;
             if (presentOnGpu(request, frame))
