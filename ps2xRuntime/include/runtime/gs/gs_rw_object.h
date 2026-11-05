@@ -29,6 +29,8 @@ namespace rwobj
         FFog = 2u,  // XYZF2 fog from w (variant 608), else 0
         FMesh = 4u, // token: the vertices are those of mesh source (unlit colours not yet scaled)
         FSkin = 8u, // with FMesh: positions and normals skinned by the bone palette (G3_SkinUvaPER, see skin())
+        FClip = 16u, // the batch straddles the x / y planes of the clip volume (never its w planes: every vertex is in
+                     // front): screen positions are not wrapped to the GS's 16 bits, the GPU or triangles() clips
     };
     enum LightType : uint32_t
     {
@@ -157,7 +159,7 @@ namespace rwobj
                 {
                     uint32_t raw;
                     std::memcpy(&raw, &w[b], 4);
-                    const float x = palette[(raw & 0xFFFFu) >> 2].row[r][i] * w[b];
+                    const float x = palette[(raw & 0x3FFu) >> 2].row[r][i] * w[b];
                     acc = b ? acc + x : x;
                 }
                 rows[r][i] = acc;
@@ -236,8 +238,16 @@ namespace rwobj
                 v[i] = h.m[3][i] + h.m[0][i] * in.pos[0] + h.m[1][i] * in.pos[1] + h.m[2][i] * in.pos[2];
             const float q = v[3] != 0.0f ? 1.0f / v[3] : 3.4e38f;
             GSVertex &o = verts[k - first];
-            o.x = static_cast<float>(static_cast<uint16_t>(toInt(v[0] * q + h.off[0], 16.0f))) / 16.0f;
-            o.y = static_cast<float>(static_cast<uint16_t>(toInt(v[1] * q + h.off[1], 16.0f))) / 16.0f;
+            if (h.flags & FClip)
+            {
+                o.x = static_cast<float>(toInt(v[0] * q + h.off[0], 16.0f)) / 16.0f;
+                o.y = static_cast<float>(toInt(v[1] * q + h.off[1], 16.0f)) / 16.0f;
+            }
+            else
+            {
+                o.x = static_cast<float>(static_cast<uint16_t>(toInt(v[0] * q + h.off[0], 16.0f))) / 16.0f;
+                o.y = static_cast<float>(static_cast<uint16_t>(toInt(v[1] * q + h.off[1], 16.0f))) / 16.0f;
+            }
             o.z = static_cast<double>((static_cast<uint32_t>(toInt(h.m[3][2] * q + h.off[2], 16.0f)) >> 4) & 0xFFFFFFu);
             const float f = fog ? std::min(std::max((v[3] - h.fog[1]) * h.fog[0], 0.0f), 255.0f) : 0.0f;
             o.fog = static_cast<uint8_t>(static_cast<uint32_t>(toInt(f, 16.0f)) >> 4);
@@ -280,15 +290,62 @@ namespace rwobj
         return true;
     }
 
+    // FClip: a triangle cut to the GS's coordinate range (screen space; every attribute is linear there, as the GS
+    // interpolates them), as a fan appended to tris
+    inline void clipTriangle(const GSVertex &a, const GSVertex &b, const GSVertex &c, std::vector<GSVertex> &tris)
+    {
+        GSVertex poly[2][10] = {{a, b, c}};
+        int n = 3, cur = 0;
+        const auto lerp = [](const GSVertex &p, const GSVertex &q, float t)
+        {
+            GSVertex o = p;
+            const auto l = [t](float x, float y) { return x + (y - x) * t; };
+            const auto l8 = [t](uint8_t x, uint8_t y) { return static_cast<uint8_t>(std::lround(x + (static_cast<float>(y) - x) * t)); };
+            o.x = l(p.x, q.x), o.y = l(p.y, q.y), o.z = p.z + (q.z - p.z) * t;
+            o.r = l8(p.r, q.r), o.g = l8(p.g, q.g), o.b = l8(p.b, q.b), o.a = l8(p.a, q.a), o.fog = l8(p.fog, q.fog);
+            o.s = l(p.s, q.s), o.t = l(p.t, q.t), o.q = l(p.q, q.q);
+            return o;
+        };
+        for (int plane = 0; plane < 4 && n >= 3; ++plane)
+        {
+            // x >= 0, x <= 4095.9375, y >= 0, y <= 4095.9375
+            const auto dist = [plane](const GSVertex &v) { const float c = plane < 2 ? v.x : v.y; return (plane & 1) ? 4095.9375f - c : c; };
+            int m = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                const GSVertex &p = poly[cur][i], &q = poly[cur][(i + 1) % n];
+                const float dp = dist(p), dq = dist(q);
+                if (dp >= 0.0f)
+                    poly[cur ^ 1][m++] = p;
+                if ((dp >= 0.0f) != (dq >= 0.0f))
+                    poly[cur ^ 1][m++] = lerp(p, q, dp / (dp - dq));
+            }
+            n = m, cur ^= 1;
+        }
+        for (int i = 2; i < n; ++i)
+        {
+            tris.push_back(poly[cur][0]);
+            tris.push_back(poly[cur][i - 1]);
+            tris.push_back(poly[cur][i]);
+        }
+    }
+
     // the triangles of the object's primitive (list, strip, fan) appended to tris
     inline void triangles(const RwObjectHeader &h, const std::vector<GSVertex> &verts, std::vector<GSVertex> &tris)
     {
         const uint32_t type = static_cast<uint32_t>(h.tagLo >> 47) & 7u, n = static_cast<uint32_t>(verts.size());
+        const auto inside = [](const GSVertex &v) { return v.x >= 0.0f && v.x < 4096.0f && v.y >= 0.0f && v.y < 4096.0f; };
         for (uint32_t k = 2; k < n; k += type == GS_PRIM_TRIANGLE ? 3u : 1u)
         {
-            tris.push_back(verts[type == GS_PRIM_TRIFAN ? 0u : k - 2u]);
-            tris.push_back(verts[k - 1u]);
-            tris.push_back(verts[k]);
+            const GSVertex &a = verts[type == GS_PRIM_TRIFAN ? 0u : k - 2u], &b = verts[k - 1u], &c = verts[k];
+            if ((h.flags & FClip) && !(inside(a) && inside(b) && inside(c)))
+            {
+                clipTriangle(a, b, c, tris);
+                continue;
+            }
+            tris.push_back(a);
+            tris.push_back(b);
+            tris.push_back(c);
         }
     }
     // optional replacement of vertices() (the frontend's thread, GPU context current): true when it filled verts

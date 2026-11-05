@@ -242,6 +242,8 @@ namespace
     struct SkinStats
     {
         std::atomic<uint64_t> tokens{0}, unknown{0}, differ{0}, palette{0}, unaligned{0}, verified{0}, verifyBad{0};
+        std::atomic<uint64_t> tokenVerts{0}, paletteVerts{0}, unknownVerts{0}, paletteSpan[8]{}; // span of bones used, by 16
+        std::atomic<uint64_t> boundsTokens{0}, boundsCulled{0}; // PS2X_RWSKIN=2: judged on the bounds, without skinGeneric
         double verifyMax = 0; // largest vertex error seen in verify mode (pixels, colour and fog units), VuWorker only
         void print() const
         {
@@ -250,6 +252,15 @@ namespace
                          static_cast<unsigned long long>(differ.load()), static_cast<unsigned long long>(palette.load()),
                          static_cast<unsigned long long>(unaligned.load()),
                          static_cast<unsigned long long>(verified.load()), static_cast<unsigned long long>(verifyBad.load()), verifyMax);
+            std::fprintf(stderr, "[rwnative] skinned on the bounds (no skinning pass): tokens %llu, culled %llu\n",
+                         static_cast<unsigned long long>(boundsTokens.load()), static_cast<unsigned long long>(boundsCulled.load()));
+            std::fprintf(stderr, "[rwnative] skinned vertices: tokens %llu, unknown mesh %llu, beyond the palette %llu; bones used beyond 70 (lowest..highest, by 16): %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                         static_cast<unsigned long long>(tokenVerts.load()), static_cast<unsigned long long>(unknownVerts.load()),
+                         static_cast<unsigned long long>(paletteVerts.load()), static_cast<unsigned long long>(paletteSpan[0].load()),
+                         static_cast<unsigned long long>(paletteSpan[1].load()), static_cast<unsigned long long>(paletteSpan[2].load()),
+                         static_cast<unsigned long long>(paletteSpan[3].load()), static_cast<unsigned long long>(paletteSpan[4].load()),
+                         static_cast<unsigned long long>(paletteSpan[5].load()), static_cast<unsigned long long>(paletteSpan[6].load()),
+                         static_cast<unsigned long long>(paletteSpan[7].load()));
         }
         ~SkinStats()
         {
@@ -322,6 +333,7 @@ namespace
         bool clipPath = false;      // the batch went through clipping: the VU1 clipper's CLIP history is not reproduced
         V vf28, vf29, vf30, vf31, vf2; // setup registers an MSCNT continuation (0x138) reuses
         uint32_t variant = 0;          // vi12, also stored to q3ff.y by the setup
+        uint32_t orFlags = 0;          // clip flags of the clip-test pass, ORed over the batch's vertices
     };
 
     // registers an MSCNT continuation starts from (the previous batch's setup)
@@ -615,6 +627,7 @@ namespace
         }
         fx.judgements = itop + 1u;
         fx.storesTransformed = true;
+        fx.orFlags = orFlags;
         if (andFlags != 0u)
             return Culled;
         const uint64_t tmplLo = static_cast<uint64_t>(_mm_cvtsi128_si64(ldi(d, 0x3fa)));
@@ -1089,15 +1102,15 @@ namespace
         return s_on;
     }
 
-    // G3_SkinUvaPER's bone palette: 4 rows per bone from 696 (x, y, z axes, translation); a weight's low 16 bits are
-    // the row offset of its bone
+    // G3_SkinUvaPER's bone palette: 4 rows per bone from 696 (x, y, z axes, translation); a weight's low 10 bits are
+    // the row offset of its bone (of its low 16, which the VU1 adds to 696 in a 10-bit address)
     constexpr uint32_t kSkinPalette = 696u;
 
     // a skinned batch at top (5 qwords per vertex: xyz, uv, rgba, normal, weights) as a token of mesh: the bone count of
     // its palette (0: not a token, mesh left 0): same positions, UVs, colours, normals and weights as the mesh's batch,
     // bone offsets multiples of 4 within the palette. PS2X_RWSKIN_VERIFY=1 also compares the token's vertices (CPU
     // stage) with the object's, skinned by skinGeneric (in report()).
-    uint32_t skinToken(const uint8_t *d, uint32_t top, uint32_t itop, bool lit, uint32_t &mesh)
+    uint32_t skinToken(const uint8_t *d, uint32_t top, uint32_t itop, bool lit, uint32_t &mesh, bool count = true)
     {
         mesh = 0;
         if (top + 5u * itop > 0x2b8u)
@@ -1108,10 +1121,11 @@ namespace
         const float *mw = id ? rwobj::g_meshSkin(id, itop) : nullptr;
         if (!mv || !mw)
         {
-            g_skinStats.unknown.fetch_add(1, std::memory_order_relaxed);
+            if (count)
+                g_skinStats.unknown.fetch_add(1, std::memory_order_relaxed), g_skinStats.unknownVerts.fetch_add(itop, std::memory_order_relaxed);
             return 0;
         }
-        uint32_t maxRow = 0, low = 0;
+        uint32_t maxRow = 0, minRow = 0xFFFFu, low = 0;
         for (uint32_t k = 0; k < itop; ++k)
         {
             int32_t c[4], n[4];
@@ -1124,20 +1138,34 @@ namespace
                 same = same && static_cast<float>(n[i]) * 0.0078125f == mv[k].nrm[i];
             if (!same)
             {
-                g_skinStats.differ.fetch_add(1, std::memory_order_relaxed);
+                if (count)
+                    g_skinStats.differ.fetch_add(1, std::memory_order_relaxed);
                 return 0;
             }
             uint32_t raw[4];
             std::memcpy(raw, qw(k, 4), 16);
             for (int b = 0; b < 4; ++b)
-                maxRow = std::max(maxRow, raw[b] & 0xFFFFu), low |= raw[b] & 3u;
+                // the VU1 adds the 16 bits to 696 in a 10-bit address: the bits above 0x3FF (left by the weight's
+                // rounding) do not change the row
+                maxRow = std::max(maxRow, raw[b] & 0x3FFu), minRow = std::min(minRow, raw[b] & 0x3FFu), low |= raw[b] & 3u;
         }
+        if ((low || maxRow / 4u >= rwobj::kMaxBones) && !count)
+            return 0;
         if (low || maxRow / 4u >= rwobj::kMaxBones)
         {
             (low ? g_skinStats.unaligned : g_skinStats.palette).fetch_add(1, std::memory_order_relaxed);
+            if (!low)
+            {
+                g_skinStats.paletteVerts.fetch_add(itop, std::memory_order_relaxed);
+                g_skinStats.paletteSpan[std::min(7u, (maxRow - minRow) / 4u / 16u)].fetch_add(1, std::memory_order_relaxed);
+                static std::atomic<int> s_shown{0};
+                if (s_shown.fetch_add(1) < 6)
+                    std::fprintf(stderr, "[rwnative] skinned batch beyond the palette: itop=%u rows %u..%u\n", itop, minRow, maxRow);
+            }
             return 0;
         }
-        g_skinStats.tokens.fetch_add(1, std::memory_order_relaxed);
+        if (count)
+            g_skinStats.tokens.fetch_add(1, std::memory_order_relaxed), g_skinStats.tokenVerts.fetch_add(itop, std::memory_order_relaxed);
         mesh = id;
         return maxRow / 4u + 1u;
     }
@@ -1146,7 +1174,7 @@ namespace
     // Run with the VU rounding mode set (the per-batch light constants are computed as the VU1 does).
     // token: the batch of a guest mesh drawn from a marker (PS2X_RWGPU=3): its source, no vertex data (vd unused)
     bool objectPacket(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, const uint8_t *vd, uint32_t vtop,
-                      const V *uvs, const SideEffects &fx, std::vector<uint8_t> &o, uint32_t token = 0u)
+                      const V *uvs, const SideEffects &fx, std::vector<uint8_t> &o, uint32_t token = 0u, uint16_t extraFlags = 0u)
     {
         rwobj::RwObjectLight lights[24];
         uint32_t nLights = 0;
@@ -1228,7 +1256,7 @@ namespace
         h.version = rwobj::kVersion;
         h.nVerts = itop;
         h.nLights = nLights;
-        h.flags = static_cast<uint16_t>((lit ? rwobj::FLit : 0u) | (fx.storesTransformed ? rwobj::FFog : 0u) | meshFlag);
+        h.flags = static_cast<uint16_t>((lit ? rwobj::FLit : 0u) | (fx.storesTransformed ? rwobj::FFog : 0u) | meshFlag | extraFlags);
         __m128i tag = _mm_insert_epi32(ldi(d, 0x3fa), static_cast<int>(0x8000u | itop), 0);
         _mm_storeu_si128(reinterpret_cast<__m128i *>(&h.tagLo), tag);
         _mm_storeu_ps(h.m[0], fx.vf28);
@@ -1301,9 +1329,15 @@ namespace
         Cull,
         Run,
     };
+    // why a batch of a marker is run instead of drawn as a token
+    enum RunCause { RunProgram, RunVariant, RunFogW, RunStraddle, RunNear, RunObject, RunKick, kRunCauses };
+    const char *kRunCauseNames[kRunCauses] = {"program", "variant", "q3fc.w", "straddling", "w planes", "object", "kick"};
     struct TokenStats
     {
         std::atomic<uint64_t> markers{0}, tokens{0}, culled{0}, run{0}, lost{0}, verifyOk{0}, verifyBad{0}, verifyStale{0}, verifyStaleRun{0};
+        std::atomic<uint64_t> tokenVerts{0}, culledVerts{0}, runBy[kRunCauses]{}, runVertsBy[kRunCauses]{}, runNs{0}, planNs{0}, clipTokens{0};
+        std::atomic<uint64_t> wPlane[4]{}; // RunNear: clip flags of lane z (1: above, 2: below, 3: both)
+        std::atomic<uint64_t> programVerts[6]{}; // RunProgram: vertices by resident program (kPrograms index, 4: none, 5: empty batch)
     };
     TokenStats g_tokenStats;
     struct Expected // PS2X_RWTOKEN_VERIFY: what the marker planned for the next batch the instance data runs
@@ -1327,12 +1361,30 @@ namespace
                      static_cast<unsigned long long>(t.lost.load()), static_cast<unsigned long long>(t.verifyOk.load()),
                      static_cast<unsigned long long>(t.verifyBad.load()), static_cast<unsigned long long>(t.verifyStale.load()),
                      static_cast<unsigned long long>(t.verifyStaleRun.load()));
+        char causes[320] = {0};
+        int n = 0;
+        for (int i = 0; i < kRunCauses; ++i)
+            n += std::snprintf(causes + n, sizeof(causes) - n, " %s=%llu/%llu", kRunCauseNames[i], static_cast<unsigned long long>(t.runBy[i].load()),
+                               static_cast<unsigned long long>(t.runVertsBy[i].load()));
+        std::fprintf(stderr, "[rwnative] marker run, w planes crossed: +%llu -%llu both %llu\n", static_cast<unsigned long long>(t.wPlane[1].load()),
+                     static_cast<unsigned long long>(t.wPlane[2].load()), static_cast<unsigned long long>(t.wPlane[3].load()));
+        std::fprintf(stderr, "[rwnative] marker run by program (vertices): GenericPER %llu UvaPER %llu SkinUvaPER %llu Gem %llu none %llu empty %llu\n",
+                     static_cast<unsigned long long>(t.programVerts[0].load()), static_cast<unsigned long long>(t.programVerts[1].load()),
+                     static_cast<unsigned long long>(t.programVerts[2].load()), static_cast<unsigned long long>(t.programVerts[3].load()),
+                     static_cast<unsigned long long>(t.programVerts[4].load()), static_cast<unsigned long long>(t.programVerts[5].load()));
+        std::fprintf(stderr, "[rwnative] marker vertices: tokens %llu (straddling, clipped by the GPU: %llu batches), culled %llu; run by cause (batches/vertices):%s; us plan %llu, run %llu\n",
+                     static_cast<unsigned long long>(t.tokenVerts.load()), static_cast<unsigned long long>(t.clipTokens.load()),
+                     static_cast<unsigned long long>(t.culledVerts.load()), causes,
+                     static_cast<unsigned long long>(t.planNs.load() / 1000ull), static_cast<unsigned long long>(t.runNs.load() / 1000ull));
     }
 
     // with the VU rounding mode set
-    TokenPlan planToken(const Program *prog, const uint8_t *d, const rwobj::MeshBatch &b, SideEffects &fx, std::vector<uint8_t> &o)
+    TokenPlan planToken(const Program *prog, const uint8_t *d, const rwobj::MeshBatch &b, SideEffects &fx, std::vector<uint8_t> &o,
+                        RunCause &cause, uint16_t &clipFlag)
     {
+        clipFlag = 0u;
         const int variant = switchVariant(d);
+        cause = prog != &kPrograms[0] || b.nVerts == 0u ? RunProgram : variant == 0 ? RunVariant : RunFogW;
         if (prog != &kPrograms[0] || variant == 0 || lane(ld(d, 0x3fc), 3) != 0.0f || b.nVerts == 0u)
             return TokenPlan::Run;
         V m0, m1, m2, m3, off;
@@ -1345,10 +1397,125 @@ namespace
             // generic()'s clip test (variant 608) on the corners: the clip volume is convex
             const V fd = ld(d, 0x3fd), fe = ld(d, 0x3fe), one = _mm_set1_ps(1.0f);
             const V cs = _mm_setr_ps(lane(fd, 1), lane(fe, 1), lane(fe, 2), 1.0f);
+            const auto flagsOf = [&](const float *xyz)
+            {
+                const V p = _mm_setr_ps(xyz[0], xyz[1], xyz[2], 1.0f);
+                V acc = mul(m3, one);
+                acc = _mm_blend_ps(acc, madd(m0, bc(p, 0), acc), 0xB);
+                acc = _mm_blend_ps(acc, madd(m1, bc(p, 1), acc), 0xB);
+                const V v3 = setLane(madd(m2, bc(p, 2), acc), 2, 0.0f);
+                V k = mul(v3, cs);
+                k = setLane(k, 2, lane(madd(bc(cs, 2), bc(v3, 3), _mm_set1_ps(lane(fd, 2))), 0));
+                return clipFlags(k);
+            };
             uint32_t andFlags = 63u, orFlags = 0u;
             for (int c = 0; c < 8; ++c)
             {
-                const V p = _mm_setr_ps((c & 1) ? b.hi[0] : b.lo[0], (c & 2) ? b.hi[1] : b.lo[1], (c & 4) ? b.hi[2] : b.lo[2], 1.0f);
+                const float p[3] = {(c & 1) ? b.hi[0] : b.lo[0], (c & 2) ? b.hi[1] : b.lo[1], (c & 4) ? b.hi[2] : b.lo[2]};
+                const uint32_t f = flagsOf(p);
+                andFlags &= f;
+                orFlags |= f;
+            }
+            if (andFlags != 0u)
+                return TokenPlan::Cull;
+            if (orFlags != 0u)
+            {
+                // PS2X_RWCLIP=1: a batch straddling only the x / y planes (every vertex inside the w planes, so in
+                // front of the eye) is a token whose triangles the GPU clips (FClip); one that may cross a w plane
+                // (near, far) still runs, for the exact clipping
+                static const bool s_gpuClip = std::getenv("PS2X_RWCLIP") && std::atoi(std::getenv("PS2X_RWCLIP")) != 0;
+                cause = RunStraddle;
+                if (!s_gpuClip)
+                    return TokenPlan::Run;
+                if (orFlags & 0x30u)
+                {
+                    const rwobj::RwObjectVertex *v = rwobj::g_mesh ? rwobj::g_mesh(b.source, b.nVerts) : nullptr;
+                    uint32_t vertexFlags = v ? 0u : 0x30u;
+                    for (uint32_t k = 0; v && k < b.nVerts && !(vertexFlags & 0x30u); ++k)
+                        vertexFlags |= flagsOf(v[k].pos);
+                    cause = RunNear;
+                    if (vertexFlags & 0x30u)
+                    {
+                        g_tokenStats.wPlane[(vertexFlags >> 4) & 3u].fetch_add(1);
+                        return TokenPlan::Run;
+                    }
+                }
+                clipFlag = rwobj::FClip;
+            }
+        }
+        cause = RunObject;
+        return objectPacket(*prog, d, 0u, b.nVerts, nullptr, 0u, nullptr, fx, o, b.source, clipFlag) ? TokenPlan::Token : TokenPlan::Run;
+    }
+
+    // PS2X_RWSKIN=2: a skinned batch (G3_SkinUvaPER) that can be a skinned token, judged without its skinning pass:
+    // the clip test of generic() on the corners of the mesh's extent through each bone the batch uses (a vertex is a
+    // blend of its bones' transforms, inside their hull; 1 % margin for the weights' low bits). Token (o) if wholly
+    // inside, Cull if wholly outside one plane, else Run (skinGeneric and generic() as before). With the VU rounding
+    // mode set. cont: the registers of an MSCNT continuation, else the setup from memory.
+    TokenPlan planSkinToken(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, bool lit, const Continuation *cont,
+                            SideEffects &fx, std::vector<uint8_t> &o)
+    {
+        const int variant = cont ? static_cast<int>(static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3ff), 1)) & 0xFFFFu) - prog.variantBase
+                                 : switchVariant(d);
+        if ((variant != 422 && variant != 608 && variant != 987) || top + 5u * itop > 0x2b8u)
+            return TokenPlan::Run;
+        uint32_t mesh = 0;
+        const uint32_t bones = skinToken(d, top, itop, lit, mesh, false);
+        const rwobj::RwObjectVertex *mv = bones ? rwobj::g_mesh(mesh, itop) : nullptr;
+        if (!mv)
+            return TokenPlan::Run;
+        V m0, m1, m2, m3, off;
+        if (cont)
+            m0 = cont->vf28, m1 = cont->vf29, m2 = cont->vf30, m3 = cont->vf31, off = cont->vf2;
+        else
+            setupFromMemory(d, m0, m1, m2, m3, off);
+        fx.vf28 = m0, fx.vf29 = m1, fx.vf30 = m2, fx.vf31 = m3, fx.vf2 = off;
+        fx.variant = static_cast<uint32_t>(variant + prog.variantBase);
+        fx.storesTransformed = variant != 422;
+        if (variant != 422)
+        {
+            // the bones used and the mesh's extent (before the skinning)
+            uint64_t used[2] = {0, 0};
+            float lo[3] = {3.4e38f, 3.4e38f, 3.4e38f}, hi[3] = {-3.4e38f, -3.4e38f, -3.4e38f};
+            for (uint32_t k = 0; k < itop; ++k)
+            {
+                uint32_t raw[4];
+                std::memcpy(raw, d + (top + 5u * k + 4u) * 16u, 16);
+                for (int b = 0; b < 4; ++b)
+                {
+                    // a weight with a zero exponent is 0 for the VU1 (denormal): its bone (often an unused row) is not
+                    // part of the blend
+                    const uint32_t bone = (raw[b] & 0x3FFu) >> 2;
+                    if (raw[b] & 0x7F800000u)
+                        used[bone >> 6] |= 1ull << (bone & 63u);
+                }
+                for (int i = 0; i < 3; ++i)
+                    lo[i] = std::min(lo[i], mv[k].pos[i]), hi[i] = std::max(hi[i], mv[k].pos[i]);
+            }
+            const V c0 = _mm_setr_ps(0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2]), 0.0f);
+            const V e0 = _mm_setr_ps(0.5f * (hi[0] - lo[0]), 0.5f * (hi[1] - lo[1]), 0.5f * (hi[2] - lo[2]), 0.0f);
+            const V absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+            V blo = _mm_set1_ps(3.4e38f), bhi = _mm_set1_ps(-3.4e38f);
+            for (uint32_t bone = 0; bone < bones; ++bone)
+            {
+                if (!((used[bone >> 6] >> (bone & 63u)) & 1u))
+                    continue;
+                const uint32_t q = kSkinPalette + 4u * bone; // rows: x, y, z axes, translation (lanes x, y, z)
+                const V ax = ld(d, q), ay = ld(d, q + 1u), az = ld(d, q + 2u), t = ld(d, q + 3u);
+                const V c = add(add(add(t, mul(ax, bc(c0, 0))), mul(ay, bc(c0, 1))), mul(az, bc(c0, 2)));
+                const V e = add(add(mul(_mm_and_ps(ax, absMask), bc(e0, 0)), mul(_mm_and_ps(ay, absMask), bc(e0, 1))),
+                                mul(_mm_and_ps(az, absMask), bc(e0, 2)));
+                blo = _mm_min_ps(blo, sub(c, e));
+                bhi = _mm_max_ps(bhi, add(c, e));
+            }
+            const V margin = add(mul(sub(bhi, blo), _mm_set1_ps(0.01f)), _mm_set1_ps(1e-3f));
+            blo = sub(blo, margin), bhi = add(bhi, margin);
+            const V fd = ld(d, 0x3fd), fe = ld(d, 0x3fe), one = _mm_set1_ps(1.0f);
+            const V cs = _mm_setr_ps(lane(fd, 1), lane(fe, 1), lane(fe, 2), 1.0f);
+            uint32_t andFlags = 63u, orFlags = 0u;
+            for (int c = 0; c < 8; ++c)
+            {
+                const V p = _mm_blendv_ps(blo, bhi, _mm_castsi128_ps(_mm_setr_epi32(c & 1 ? -1 : 0, c & 2 ? -1 : 0, c & 4 ? -1 : 0, 0)));
                 V acc = mul(m3, one);
                 acc = _mm_blend_ps(acc, madd(m0, bc(p, 0), acc), 0xB);
                 acc = _mm_blend_ps(acc, madd(m1, bc(p, 1), acc), 0xB);
@@ -1364,7 +1531,9 @@ namespace
             if (orFlags != 0u)
                 return TokenPlan::Run;
         }
-        return objectPacket(*prog, d, 0u, b.nVerts, nullptr, 0u, nullptr, fx, o, b.source) ? TokenPlan::Token : TokenPlan::Run;
+        return objectPacket(prog, d, top, itop, d, top, nullptr, fx, o) && (rwobj::match(o.data(), static_cast<uint32_t>(o.size()))->flags & rwobj::FSkin)
+                   ? TokenPlan::Token
+                   : TokenPlan::Run;
     }
 
     // the batch's input as the instance data's unpacks leave it at TOP (xyz, uv, rgba, normal; w lanes kept)
@@ -1487,8 +1656,13 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         {
             const unsigned previousCsr = _mm_getcsr();
             _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u); // round to zero, FTZ, DAZ
-            TokenPlan plan = planToken(prog, vuData, batches[k], tfx, token);
+            const auto planStart = std::chrono::steady_clock::now();
+            RunCause cause = RunProgram;
+            uint16_t clipFlag = 0u;
+            TokenPlan plan = planToken(prog, vuData, batches[k], tfx, token, cause, clipFlag);
             _mm_setcsr(previousCsr);
+            const auto planEnd = std::chrono::steady_clock::now();
+            g_tokenStats.planNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(planEnd - planStart).count()));
             if (verify)
             {
                 g_expected.push_back({plan, plan == TokenPlan::Token ? token : std::vector<uint8_t>{}});
@@ -1504,23 +1678,33 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 if (m_xgkick.active)
                     advanceXgkickTo(m_xgkick.progressCycle + (1ull << 20));
                 if (m_xgkick.active)
-                    plan = TokenPlan::Run;
+                    plan = TokenPlan::Run, cause = RunKick;
             }
             if (plan == TokenPlan::Token)
             {
                 memory->submitGifPacket(GifPathId::Path1, token.data(), static_cast<uint32_t>(token.size()));
                 g_tokenStats.tokens.fetch_add(1);
+                g_tokenStats.tokenVerts.fetch_add(batches[k].nVerts);
+                if (clipFlag)
+                    g_tokenStats.clipTokens.fetch_add(1);
                 setupLeft = true;
             }
             else if (plan == TokenPlan::Cull)
             {
                 g_tokenStats.culled.fetch_add(1);
+                g_tokenStats.culledVerts.fetch_add(batches[k].nVerts);
                 setupLeft = true;
             }
             else if (writeBatchInput(vuData, 0u, batches[k]))
             {
                 execute(vuCode, codeSize, vuData, dataSize, gs, memory, 0u, 0u, batches[k].nVerts, maxCycles);
                 g_tokenStats.run.fetch_add(1);
+                g_tokenStats.runBy[cause].fetch_add(1);
+                g_tokenStats.runVertsBy[cause].fetch_add(batches[k].nVerts);
+                if (cause == RunProgram)
+                    g_tokenStats.programVerts[batches[k].nVerts == 0u ? 5 : prog ? prog - kPrograms : 4].fetch_add(batches[k].nVerts ? batches[k].nVerts : 1u);
+                g_tokenStats.runNs.fetch_add(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - planEnd).count()));
                 setupLeft = false;
             }
             else
@@ -1793,6 +1977,54 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     const bool skinOk = !prog.skin || (lane(ld(vuData, 0x3fc), 3) == 0.0f && (itop & 0x3FFu) != 0u &&
                                        5u * (itop & 0x3FFu) + 5u <= 0x3c0u - (top & 0x3FFu));
     const auto progTimeStart = std::chrono::steady_clock::now();
+    // PS2X_RWSKIN=2: a skinned token judged on its bounds, without the skinning pass and generic()
+    static const bool s_skinBounds = std::getenv("PS2X_RWSKIN") && std::atoi(std::getenv("PS2X_RWSKIN")) >= 2 &&
+                                     !(std::getenv("PS2X_RWSKIN_VERIFY") && std::atoi(std::getenv("PS2X_RWSKIN_VERIFY")) != 0);
+    static thread_local std::vector<uint8_t> objPacket;
+    if (prog.skin && skinOk && s_skinBounds && m != 2 && objectsWanted() && rwobj::g_meshSkin && rwobj::g_findMesh && !prog.uvTransform)
+    {
+        const TokenPlan plan = planSkinToken(prog, vuData, top & 0x3FFu, itop & 0x3FFu, skinLit, continuation ? &regs : nullptr, fx, objPacket);
+        if (plan != TokenPlan::Run)
+        {
+            g_progStats[progIdx].ns.fetch_add(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - progTimeStart).count()));
+            _mm_setcsr(previousCsr);
+            m_activeVuData = vuData;
+            m_activeVuDataSize = dataSize;
+            m_activeGs = &gs;
+            m_activeMemory = memory;
+            if (m_xgkick.active)
+                advanceXgkickTo(m_xgkick.progressCycle + (1ull << 20));
+            if (!m_xgkick.active)
+            {
+                m_cycle += 120u + 64u * (itop & 0x3FFu);
+                m_state.cycles = m_cycle;
+                if (plan == TokenPlan::Token)
+                {
+                    memory->submitGifPacket(GifPathId::Path1, objPacket.data(), static_cast<uint32_t>(objPacket.size()));
+                    g_progStats[progIdx].drawn.fetch_add(1);
+                    g_progStats[progIdx].verts.fetch_add(itop & 0x3FFu);
+                    g_skinStats.boundsTokens.fetch_add(1, std::memory_order_relaxed);
+                }
+                else
+                {
+                    g_progStats[progIdx].culled.fetch_add(1);
+                    g_skinStats.boundsCulled.fetch_add(1, std::memory_order_relaxed);
+                }
+                // as after a culled batch: nothing written to VU memory, the packet buffers stay
+                applySetupState(*this, vuData, fx, false, out, other);
+                if (continuation)
+                    g_stats.continued.fetch_add(1);
+                m_state.pc = prog.resumePc;
+                m_state.ebit = false;
+                m_state.haltAfterDelaySlot = false;
+                m_state.branchPending = false;
+                report();
+                return true;
+            }
+            _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u);
+        }
+    }
     if (prog.skin && skinOk)
         skinGeneric(vuData, top & 0x3FFu, itop & 0x3FFu, skinLit, skinned);
     const Outcome outcome = !skinOk ? Fallback
@@ -1803,10 +2035,13 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - progTimeStart).count()));
     if (!skinOk)
         why = RMorph;
-    static thread_local std::vector<uint8_t> objPacket;
-    const bool asObject = outcome == Drawn && m != 2 && objectsWanted() &&
+    // PS2X_RWCLIP=1: a clipped batch whose vertices are all inside the w planes goes as an object the GPU clips (FClip)
+    static const bool s_gpuClip = std::getenv("PS2X_RWCLIP") && std::atoi(std::getenv("PS2X_RWCLIP")) != 0;
+    const bool clipObject = outcome == Clipped && s_gpuClip && !(fx.orFlags & 0x30u);
+    const bool asObject = (outcome == Drawn || clipObject) && m != 2 && objectsWanted() &&
                           objectPacket(prog, vuData, top & 0x3FFu, itop & 0x3FFu, prog.skin ? skinned : vuData,
-                                       prog.skin ? 0u : (top & 0x3FFu), prog.uvTransform ? uvs : nullptr, fx, objPacket);
+                                       prog.skin ? 0u : (top & 0x3FFu), prog.uvTransform ? uvs : nullptr, fx, objPacket, 0u,
+                                       clipObject ? rwobj::FClip : 0u);
     checkExpected(outcome, asObject, objPacket); // PS2X_RWTOKEN_VERIFY: the batch a marker planned
     const auto skinStoresMatch = [&]()
     {
@@ -1996,7 +2231,10 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     else if (outcome == Clipped)
     {
         // straight to PATH1 (the clipped packet may not fit the VU1 buffer), as the end of an XGKICK would
-        memory->submitGifPacket(GifPathId::Path1, clipPacket.data(), static_cast<uint32_t>(clipPacket.size()));
+        if (asObject)
+            memory->submitGifPacket(GifPathId::Path1, objPacket.data(), static_cast<uint32_t>(objPacket.size()));
+        else
+            memory->submitGifPacket(GifPathId::Path1, clipPacket.data(), static_cast<uint32_t>(clipPacket.size()));
         g_stats.clipped.fetch_add(1);
         g_progStats[progIdx].clipped.fetch_add(1);
         g_progStats[progIdx].verts.fetch_add(itop & 0x3FFu);

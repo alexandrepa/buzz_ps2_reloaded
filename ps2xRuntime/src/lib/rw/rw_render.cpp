@@ -132,6 +132,7 @@ uniform vec4 uScale;                // q3fb: colour scale after the lights
 uniform vec2 uFog;                  // multiplier, start
 uniform int uLit, uFogOn, uLights;
 uniform int uScaleUnlit;            // token meshes: unlit colours not yet scaled
+uniform int uClip;                  // FClip: screen positions not wrapped (the batch straddles the x / y clip planes)
 uniform int uLightType[RW_MAX_LIGHTS];   // 2 ambient, 1 directional, 128 point
 uniform vec4 uLightColour[RW_MAX_LIGHTS];
 uniform vec4 uLightVec[RW_MAX_LIGHTS];   // directional: direction (negated); point: position, w = -1 / radius
@@ -190,7 +191,8 @@ void main()
         c *= uScale;
     vec4 v = uMat[3] + uMat[0] * pos.x + uMat[1] * pos.y + uMat[2] * pos.z;
     float q = v.w != 0.0 ? 1.0 / v.w : 3.4e38;
-    vec2 xy = vec2(fixedWrap(v.x * q + uOff.x, 16.0, 65536.0), fixedWrap(v.y * q + uOff.y, 16.0, 65536.0)) / 16.0;
+    vec2 xy = uClip != 0 ? trunc((v.xy * q + uOff.xy) * 16.0) / 16.0
+                         : vec2(fixedWrap(v.x * q + uOff.x, 16.0, 65536.0), fixedWrap(v.y * q + uOff.y, 16.0, 65536.0)) / 16.0;
     float z = mod(floor(trunc((uMat[3].z * q + uOff.z) * 16.0) / 16.0), 16777216.0);
     float f = uFogOn != 0 ? floor(clamp((v.w - uFog.y) * uFog.x, 0.0, 255.0)) : 0.0;
     vec4 col = vec4(fixedWrap(c.r, 1.0, 256.0), fixedWrap(c.g, 1.0, 256.0), fixedWrap(c.b, 1.0, 256.0), fixedWrap(c.a, 1.0, 256.0));
@@ -251,7 +253,7 @@ void main() { oColor = vec4(0.0); }
         size_t feedbackBytes = 0;
         struct Locations
         {
-            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale, scaleUnlit, skin;
+            GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale, scaleUnlit, skin, clip;
         };
         Locations loc{}, drawLoc{}; // transform feedback program, draw program
         GLuint drawProgram = 0;
@@ -296,6 +298,7 @@ void main() { oColor = vec4(0.0); }
             l.target = gl.GetUniformLocation(p, "uTarget");
             l.zScale = gl.GetUniformLocation(p, "uZScale");
             l.scaleUnlit = gl.GetUniformLocation(p, "uScaleUnlit");
+            l.clip = gl.GetUniformLocation(p, "uClip");
             l.skin = gl.GetUniformLocation(p, "uSkin");
             const GLuint block = gl.GetUniformBlockIndex(p, "RwPalette");
             if (block != GL_INVALID_INDEX)
@@ -451,7 +454,7 @@ void main() { oColor = vec4(0.0); }
                     {
                         uint32_t raw;
                         std::memcpy(&raw, skin + 4u * k + b, 4);
-                        raw = (raw & 0xFFFFu) >> 2;
+                        raw = (raw & 0x3FFu) >> 2; // the row offset in a 10-bit VU address
                         std::memcpy(o + 16 + b, &raw, 4);
                     }
                 }
@@ -509,6 +512,7 @@ void main() { oColor = vec4(0.0); }
             gl.Uniform1i(loc.lit, (h.flags & rwobj::FLit) != 0u);
             gl.Uniform1i(loc.fogOn, (h.flags & rwobj::FFog) != 0u);
             gl.Uniform1i(loc.scaleUnlit, (h.flags & (rwobj::FMesh | rwobj::FLit)) == rwobj::FMesh);
+            gl.Uniform1i(loc.clip, (h.flags & rwobj::FClip) != 0u);
             const bool skin = (h.flags & rwobj::FSkin) != 0u;
             gl.Uniform1i(loc.skin, skin);
             gl.BindBufferBase(GL_UNIFORM_BUFFER, kPaletteBinding, palette);
