@@ -675,6 +675,7 @@ struct GSGpuBackend::Impl
         std::vector<uint32_t> gens;
         uint64_t lastUse = 0;
         uint32_t bytes = 0;
+        uint8_t alphaLo = 0, alphaHi = 255; // range of the decoded alpha (PS2X_GPU_MERGE=2, else the full range)
     };
     std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> textures;
     // decoded textures are content-addressed, so stale contents stay until evicted: least recently used first, past
@@ -703,6 +704,7 @@ struct GSGpuBackend::Impl
         uint32_t tme, fst, iip, abe, fge, pabe, fba, linear, tfx, tcc;
         uint32_t texName, texW, texH, limitW, limitH, texScale, texa;
         uint32_t fogRgb, colclamp;
+        uint32_t texAlpha; // PS2X_GPU_MERGE >= 2: alpha range of the decoded texture (lo | hi << 8)
         bool operator==(const DrawKey &o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
     };
     DrawKey key{};
@@ -725,8 +727,9 @@ struct GSGpuBackend::Impl
     {
         BrTarget, BrScissor, BrTexture, BrBlend, BrDepth, BrAlpha, BrPrim, // the draw key
         BrDate, BrObject, BrObjectDraw, BrPass2, BrFeedback, BrTransfer, BrSync, BrCall, BrIdle, BrFrame,
-        BrOverlap, BrSelf, BrLimit, BrCount // PS2X_GPU_MERGE: a batch of the state was open but covered (by a later
-                                            // batch, by itself in two passes), too many open
+        BrOverlap, BrSelf, BrLimit, // PS2X_GPU_MERGE: a batch of the state was open but covered (by a later batch, by
+                                    // itself in two passes), too many open
+        BrPass2Object, BrCount      // the second pass of an object's alpha test (pass2: of a batch)
     };
     static constexpr uint32_t kKeyGroups = BrPrim + 1u;
     uint64_t breaks[BrCount]{}, breaksOnly[kKeyGroups]{};
@@ -736,11 +739,17 @@ struct GSGpuBackend::Impl
     // a primitive joins the last open batch of its key when it touches none of the batches after it (draw_merge.h),
     // nor that batch itself when its alpha test draws in two passes (the passes would reorder overlapping primitives).
     // A batch sampling its own target (texScale) or testing destination alpha closes the group: nothing moves before it.
-    const bool merge = []
+    const int mergeLevel = []
     {
         const char *env = std::getenv("PS2X_GPU_MERGE");
-        return env && std::atoi(env) != 0;
+        return env ? std::atoi(env) : 0;
     }();
+    const bool merge = mergeLevel != 0;
+    // PS2X_GPU_MERGE=2: a batch whose alpha test cannot change result over its range of alpha (vertices and texture)
+    // skips the pass that would draw nothing, so the two passes of the GS's alpha test cost one draw (same image).
+    // Not per primitive in the draw key: its primitives would then leave the two passes of a mixed batch, which do
+    // not keep the GS's order where they overlap (m1rw 66.9 dB, for 3 % fewer draws)
+    const bool mergeAlpha = mergeLevel >= 2;
     struct OpenBatch
     {
         DrawKey key;
@@ -858,7 +867,7 @@ struct GSGpuBackend::Impl
     {
         static const char *const names[BrCount] = {"target", "scissor", "texture", "blend", "depth", "alpha", "prim", "date",
                                                    "object", "objectDraw", "pass2", "feedback", "transfer", "sync", "call", "idle", "frame",
-                                                   "overlap", "self", "limit"};
+                                                   "overlap", "self", "limit", "pass2obj"};
         return names[b];
     }
     // the groups of the draw key in which a and b differ (bit per Break)
@@ -2057,6 +2066,8 @@ struct GSGpuBackend::Impl
         pageRange(tex.tbp0, tex.tbw, tex.psm, 1u << th, first, end);
         lastTexTarget = -1;
         lastTexTexa = 0u;
+        lastTexAlphaLo = 0u;
+        lastTexAlphaHi = 255u;
         for (RenderTarget &rt : targets)
         {
             if (!(rt.pageFirst < end && first < rt.pageEnd))
@@ -2129,9 +2140,28 @@ struct GSGpuBackend::Impl
         limitW = 1u << tw;
         limitH = 1u << th;
         if (valid)
+        {
+            lastTexAlphaLo = entry.alphaLo;
+            lastTexAlphaHi = entry.alphaHi;
             return entry.tex;
+        }
         decodeBuffer.resize(static_cast<size_t>(limitW) * limitH);
         cpu.DecodeTexture(state, decodeBuffer.data());
+        // only for a draw whose alpha test has two passes (not the video's frames): others keep the full range
+        const uint64_t test = state.context.test;
+        if (mergeAlpha && (test & 1u) && ((test >> 1) & 7u) != 1u && ((test >> 12) & 3u) != 0u)
+        {
+            uint32_t lo = 255u, hi = 0u;
+            for (uint32_t texel : decodeBuffer)
+            {
+                lo = std::min(lo, texel >> 24);
+                hi = std::max(hi, texel >> 24);
+            }
+            entry.alphaLo = static_cast<uint8_t>(lo);
+            entry.alphaHi = static_cast<uint8_t>(hi);
+            lastTexAlphaLo = entry.alphaLo;
+            lastTexAlphaHi = entry.alphaHi;
+        }
         decodes.fetch_add(1u, std::memory_order_relaxed);
         decodedTexels.fetch_add(static_cast<uint64_t>(limitW) * limitH, std::memory_order_relaxed);
         if (!entry.tex)
@@ -2213,6 +2243,53 @@ struct GSGpuBackend::Impl
         push(state, verts, n, rt, ofx, ofy, zscale);
     }
 
+    // PS2X_GPU_MERGE >= 2: the result of the alpha test of k (enabled, not ALWAYS) for fragments of vertex alpha in
+    // [clo, chi], from the decoded texture's alpha range (k.texAlpha; as the shader, each texture function is
+    // monotonic in both): 1 always passes, 0 always fails, -1 either
+    static int alphaTestResult(const DrawKey &k, uint32_t clo, uint32_t chi)
+    {
+        uint32_t lo = clo, hi = chi;
+        if (k.tme && k.tcc)
+        {
+            const uint32_t tlo = k.texAlpha & 0xFFu, thi = k.texAlpha >> 8;
+            switch (k.tfx)
+            {
+            case 0: // MODULATE
+                lo = std::min(tlo * clo / 128u, 255u);
+                hi = std::min(thi * chi / 128u, 255u);
+                break;
+            case 2: // HIGHLIGHT
+                lo = std::min(tlo + clo, 255u);
+                hi = std::min(thi + chi, 255u);
+                break;
+            default: // DECAL, HIGHLIGHT2
+                lo = tlo;
+                hi = thi;
+                break;
+            }
+        }
+        const uint32_t atst = static_cast<uint32_t>((k.test >> 1) & 7u), aref = static_cast<uint32_t>((k.test >> 4) & 0xFFu);
+        const auto passes = [&](uint32_t a)
+        {
+            switch (atst)
+            {
+            case 0: return false;
+            case 2: return a < aref;
+            case 3: return a <= aref;
+            case 4: return a == aref;
+            case 5: return a >= aref;
+            case 6: return a > aref;
+            case 7: return a != aref;
+            default: return true;
+            }
+        };
+        const bool pl = passes(lo), ph = passes(hi);
+        // EQUAL and NOTEQUAL are not monotonic: constant only on a single value, or with aref outside the range
+        if (pl != ph || ((atst == 4u || atst == 7u) && lo != hi && aref >= lo && aref <= hi))
+            return -1;
+        return pl ? 1 : 0;
+    }
+
     // the draw key of a primitive (flushing the batch when it changes), its frame target and the rows its used
     // vertices can touch (synchronized with VRAM, marked dirty)
     RenderTarget &prepare(const GSDrawState &state, const GSVertex *verts, uint32_t used, bool batch = true)
@@ -2287,6 +2364,8 @@ struct GSGpuBackend::Impl
             k.tfx = ctx.tex0.tfx;
             k.tcc = ctx.tex0.tcc;
         }
+        if (k.tme)
+            k.texAlpha = lastTexAlphaLo | (lastTexAlphaHi << 8);
         const bool merged = merge && batch;
         if (!merged && (!haveKey || !(k == key)))
         {
@@ -2537,6 +2616,7 @@ struct GSGpuBackend::Impl
     GSTexaReg lastTexa{};
     uint32_t lastTexTexa = 0; // uTexa of the current texture: nonzero for an RGB16 / RGB24 render target sampled in place
     GLuint lastTexName = 0;
+    uint32_t lastTexAlphaLo = 0, lastTexAlphaHi = 255; // alpha range of a decoded texture (render targets: unknown)
     uint32_t lastLimitW = 1, lastLimitH = 1, lastTexScale = 0; // texScale: 1 when the texture is upscaled
 
     // GS blend (A - B) * C + D onto dual-source blending; false when not expressible
@@ -2802,13 +2882,28 @@ struct GSGpuBackend::Impl
             gl.DrawArrays(mode, 0, count);
             drawCalls.fetch_add(1u, std::memory_order_relaxed);
             if (atPass == 2)
-                ++breaks[BrPass2];
+                ++breaks[object ? BrPass2Object : BrPass2];
         };
+        // PS2X_GPU_MERGE >= 2: the result of the test over the batch's alpha range, when constant (-1: either)
+        int known = -1;
+        if (mergeAlpha && ate && atst != 1)
+        {
+            uint32_t clo = 255u, chi = 0u;
+            for (const Vertex &v : vertices)
+            {
+                clo = std::min<uint32_t>(clo, v.a);
+                chi = std::max<uint32_t>(chi, v.a);
+            }
+            if (!object || objectAlpha(object->packet, *object->header, clo, chi))
+                known = alphaTestResult(k, clo, chi);
+        }
         if (!ate || atst == 1)
             pass(0, wr, wg, wb, wa, zwrite);
+        else if (known == 1)
+            pass(1, wr, wg, wb, wa, zwrite); // the fail pass would draw nothing
         else
         {
-            if (!merge || atst != 0) // NEVER: no fragment passes (PS2X_GPU_MERGE skips that pass)
+            if ((!merge || atst != 0) && known != 0) // NEVER: no fragment passes (PS2X_GPU_MERGE skips that pass)
                 pass(1, wr, wg, wb, wa, zwrite); // fragments passing the test
             switch (afail)
             {
@@ -2837,6 +2932,56 @@ struct GSGpuBackend::Impl
         }
         else
             watch(k, rt, count);
+    }
+
+    // PS2X_GPU_MERGE >= 2: the vertex alpha range of a token as the vertex stage of rw/rw_render.cpp computes it
+    // (base alpha, at most 255 when lit, times the colour scale when lit or a token; the lights add only to RGB), from
+    // the base alphas of its mesh or of the packet's vertices; false when unknown or when the GIF's 8-bit wrap could apply
+    std::unordered_map<uint64_t, std::pair<float, float>> meshAlpha; // (source, nVerts): base alpha range
+    bool objectAlpha(const uint8_t *packet, const rwobj::RwObjectHeader &h, uint32_t &lo, uint32_t &hi)
+    {
+        const auto range = [](const rwobj::RwObjectVertex *v, uint32_t n)
+        {
+            float a0 = v[0].col[3], a1 = v[0].col[3];
+            for (uint32_t i = 1; i < n; ++i)
+            {
+                a0 = std::min(a0, v[i].col[3]);
+                a1 = std::max(a1, v[i].col[3]);
+            }
+            return std::make_pair(a0, a1);
+        };
+        if (!h.nVerts)
+            return false;
+        std::pair<float, float> base;
+        if (h.flags & rwobj::FMesh)
+        {
+            if (!rwobj::g_mesh)
+                return false;
+            const uint64_t id = (static_cast<uint64_t>(h.source) << 32) | h.nVerts;
+            auto found = meshAlpha.find(id);
+            if (found == meshAlpha.end())
+            {
+                const rwobj::RwObjectVertex *v = rwobj::g_mesh(h.source, h.nVerts);
+                if (!v)
+                    return false;
+                found = meshAlpha.emplace(id, range(v, h.nVerts)).first;
+            }
+            base = found->second;
+        }
+        else
+            base = range(reinterpret_cast<const rwobj::RwObjectVertex *>(rwobj::vertexData(packet, h)), h.nVerts);
+        float a0 = base.first, a1 = base.second;
+        if (h.flags & rwobj::FLit)
+            a0 = std::min(a0, 255.0f), a1 = std::min(a1, 255.0f);
+        const float sa = (h.flags & (rwobj::FLit | rwobj::FMesh)) ? h.scale[3] : 1.0f;
+        if (!(sa >= 0.0f) || !(a0 >= 0.0f))
+            return false;
+        const float t0 = std::trunc(a0 * sa), t1 = std::trunc(a1 * sa);
+        if (!(t1 < 256.0f))
+            return false;
+        lo = static_cast<uint32_t>(t0);
+        hi = static_cast<uint32_t>(t1);
+        return true;
     }
 
     // coverage of the native path, every PS2X_RWGPU_REPORT objects (100000; 0: never)
