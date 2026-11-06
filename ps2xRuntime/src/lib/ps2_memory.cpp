@@ -18,6 +18,7 @@ void noteChainSize(size_t size);
 #include "ps2_log.h"
 #include "rw/rw_hooks.h"
 #include "rw/rw_raster.h"
+#include "rw/rw_only.h"
 #include <atomic>
 #include "runtime/ps2_simd.h"
 #include <cstring>
@@ -1554,6 +1555,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
                     const int kMaxChainTags = 4096;
+                    const bool rwonlyStats = buzz::rwonly::statsWanted();
+                    const auto chainStart = rwonlyStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     std::vector<uint8_t> chainBuf = takeChainBuffer();
                     std::vector<std::pair<uint32_t, uint32_t>> chainSources;
 
@@ -1706,6 +1709,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 if (buzz::rwhooks::g_callMarker(addr, tp + 8, markerCodes, keepCall))
                                 {
                                     marked = true;
+                                    if (rwonlyStats)
+                                        (keepCall ? buzz::rwonly::g_stats.keptCalls : buzz::rwonly::g_stats.tokenCalls).fetch_add(1u, std::memory_order_relaxed);
                                     if (!keepCall)
                                     {
                                         tagAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
@@ -1780,6 +1785,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     m_ioRegisters[channelBase + 0x00] = chcr;
 
                     noteChainSize(chainBuf.size());
+                    if (rwonlyStats)
+                    {
+                        const int c = channelBase == 0x1000A000u ? 2 : channelBase == 0x10009000u ? 1 : 0;
+                        buzz::rwonly::g_stats.chains[c].fetch_add(1u, std::memory_order_relaxed);
+                        buzz::rwonly::g_stats.chainBytes[c].fetch_add(chainBuf.size(), std::memory_order_relaxed);
+                        buzz::rwonly::g_stats.chainNs[c].fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                       std::chrono::steady_clock::now() - chainStart).count()),
+                                                                   std::memory_order_relaxed);
+                    }
                     if (!chainBuf.empty())
                     {
                         PendingTransfer pt;
@@ -2125,6 +2139,7 @@ struct PS2Memory::VuWorker
             if (g_vuCaptureArmed.load(std::memory_order_relaxed))
                 memory->vuCaptureJob(job.gif, job.vif1);
             memory->executeTransfers(job.gif, none, job.vif1);
+            jobDone();
             giveBackChainBuffers(job.gif);
             giveBackChainBuffers(job.vif1);
             buzz::g_vuWorkerBusyNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2132,6 +2147,7 @@ struct PS2Memory::VuWorker
                                              std::memory_order_relaxed);
         }
     }
+    void jobDone(); // after GsFeeder
     void push(Job &&job)
     {
         std::unique_lock<std::mutex> lock(mutex);
@@ -2175,6 +2191,13 @@ struct PS2Memory::GsFeeder
     // 200 _mm_pause iterations (PS2X_FEEDER_SPIN): as fluid as 4000 in the heaviest round, GsFeeder 51 -> 22 % CPU
     static inline const int kSpin = std::getenv("PS2X_FEEDER_SPIN") ? std::atoi(std::getenv("PS2X_FEEDER_SPIN")) : 200;
     static inline const int kIdleSpin = waitBlockWanted() ? 0 : kSpin; // PS2X_WAIT_BLOCK=1, as the VU worker
+    // PS2X_RWONLY=1 (rw/rw_only.h): the sleeping feeder is woken every kBatch packets (PS2X_FEEDER_BATCH, 32), or by
+    // flush (end of a VU worker job, drain), instead of at each packet (732 a frame in a round: futex wake-ups made
+    // half of the feeder's time and 7 % of the VU worker's)
+    static inline const uint32_t kBatch = std::getenv("PS2X_FEEDER_BATCH") ? static_cast<uint32_t>(std::atoi(std::getenv("PS2X_FEEDER_BATCH")))
+                                          : buzz::rwonly::enabled() ? 32u : 0u;
+    bool sleeping = false;
+    int drainers = 0; // threads in drain: every packet wakes the feeder
 
     explicit GsFeeder(std::function<void(const uint8_t *, uint32_t)> fn) : sink(std::move(fn))
     {
@@ -2218,7 +2241,9 @@ struct PS2Memory::GsFeeder
                         _mm_pause();
                     lock.lock();
                 }
+                sleeping = true;
                 cv.wait(lock, [&] { return !queue.empty() || stop; });
+                sleeping = false;
                 if (queue.empty())
                     return; // stop, everything processed
                 work.swap(queue);
@@ -2254,13 +2279,27 @@ struct PS2Memory::GsFeeder
         queue.push_back(std::move(buffer));
         idle.store(false, std::memory_order_relaxed);
         queued.store(static_cast<uint32_t>(queue.size()), std::memory_order_release);
+        const bool wake = kBatch == 0u || (sleeping && (queue.size() >= kBatch || drainers != 0));
         lock.unlock();
-        cv.notify_one();
+        if (wake)
+            cv.notify_one();
+    }
+    // wakes the feeder for the packets held back by kBatch
+    void flush()
+    {
+        if (kBatch == 0u)
+            return;
+        std::unique_lock<std::mutex> lock(mutex);
+        const bool wake = sleeping && !queue.empty();
+        lock.unlock();
+        if (wake)
+            cv.notify_one();
     }
     void drain()
     {
         if (std::this_thread::get_id() == id)
             return;
+        flush();
         for (int i = 0; i < kSpin; ++i)
         {
             if (idle.load(std::memory_order_acquire))
@@ -2268,9 +2307,21 @@ struct PS2Memory::GsFeeder
             _mm_pause();
         }
         std::unique_lock<std::mutex> lock(mutex);
+        ++drainers;
+        if (sleeping && !queue.empty()) // pushed since the flush
+            cv.notify_one();
         idleCv.wait(lock, [&] { return queue.empty() && !busy; });
+        --drainers;
     }
 };
+
+void PS2Memory::VuWorker::jobDone()
+{
+    if (GsFeeder *feeder = memory->m_gsFeeder.get())
+        feeder->flush();
+    if (buzz::rwonly::enabled())
+        buzz::rwonly::jobDone();
+}
 
 void PS2Memory::setGsPacketSink(std::function<void(const uint8_t *, uint32_t)> sink)
 {
@@ -2286,6 +2337,8 @@ bool PS2Memory::queueGsPacket(const uint8_t *data, uint32_t size)
 {
     if (!m_gsFeeder || !m_vuWorker || std::this_thread::get_id() != m_vuWorker->id)
         return false;
+    if (buzz::rwonly::statsWanted())
+        buzz::rwonly::notePacket(data, size);
     m_gsFeeder->push(data, size);
     return true;
 }

@@ -2,6 +2,7 @@
 #include <cstdlib>
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include "rw/rw_only.h"
 #include <cstring>
 
 enum VIFCmd : uint8_t
@@ -375,9 +376,20 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
     }
 
     uint32_t pos = 0;
+    // buzz-native: PS2X_RWONLY_STAT=1 (rw/rw_only.h), each code with the bytes up to the next one
+    const bool rwonlyStats = buzz::rwonly::statsWanted();
+    int statOp = -1;
+    uint32_t statPos = 0;
 
     while (pos + 4 <= sizeBytes)
     {
+        if (rwonlyStats)
+        {
+            if (statOp >= 0)
+                buzz::rwonly::noteVifCode(static_cast<uint8_t>(statOp), pos - statPos);
+            statOp = data[pos + 3] & 0x7F;
+            statPos = pos;
+        }
         if (m_vif1PendingPath2ImageQwc != 0u)
         {
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
@@ -908,4 +920,6 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             continue;
         }
     }
+    if (rwonlyStats && statOp >= 0)
+        buzz::rwonly::noteVifCode(static_cast<uint8_t>(statOp), std::min(pos, sizeBytes) - statPos);
 }

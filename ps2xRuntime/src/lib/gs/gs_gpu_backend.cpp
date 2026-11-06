@@ -12,6 +12,7 @@
 #include "../rw/rw_render.h"
 #include "../rw/draw_merge.h"
 #include "../rw/rw_raster.h"
+#include "../rw/rw_only.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 
@@ -1189,6 +1190,13 @@ struct GSGpuBackend::Impl
             for (Command &command : work)
                 process(command);
             giveBackSpares(work);
+            // buzz-native: PS2X_RWONLY=1 (rw/rw_only.h): the queues circulate by swap and keep the capacity of their
+            // peak (50 000 commands of 448 bytes, 2 x 28 MiB, reached while loading): given back once it has passed
+            if (buzz::rwonly::enabled() && work.capacity() > 8192u && work.size() < 1024u)
+            {
+                work.clear();
+                work.shrink_to_fit();
+            }
             bool more;
             {
                 std::lock_guard<std::mutex> lock(queueMutex);
