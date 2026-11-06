@@ -560,7 +560,7 @@ struct GSGpuBackend::Impl
     // buzz-native: RenderWare objects drawn from persistent meshes (PS2X_RWGPU): the native vertex stage linked with
     // the fragment shader below
     std::unique_ptr<buzz::rwrender::ObjectRenderer> objects;
-    GLuint objectProgram = 0;
+    GLuint objectProgram = 0, runProgram = 0;
     uint64_t objectDraws = 0, objectFallbacks = 0, objectTokens = 0; // tokens: drawn without their vertices (PS2X_RWGPU=2)
     GLuint depthPackProgram = 0, depthPackTex = 0, depthPackFbo = 0; // GLES: depth read back through an RGBA8 copy
     GLint depthPackSource = -1;
@@ -589,7 +589,7 @@ struct GSGpuBackend::Impl
             std::memcpy(&b, &f, sizeof(b));
             return b;
         }
-    } uc, uco; // main program, object program
+    } uc, uco, urc; // main program, object program, run program
     void setI(GLint loc, int v)
     {
         if (cuc->changed(loc, static_cast<uint32_t>(v)))
@@ -628,7 +628,7 @@ struct GSGpuBackend::Impl
     {
         GLint viewport, tex, tme, fst, tfx, tcc, iip, linear, fge, fba, pabe, atst, aref, atPass, texSize, texLimit, texScale, wrap,
             region, texa, fix, fogColor, dest, date, datm, factorInAlpha;
-    } u{}, uo{}; // main program, object program (fragment uniforms only)
+    } u{}, uo{}, ur{}; // main program, object program, run program (fragment uniforms only)
     Uniforms *cu = &u; // the program being drawn with, and its cache
     UniformCache *cuc = &uc;
 
@@ -733,6 +733,8 @@ struct GSGpuBackend::Impl
     };
     static constexpr uint32_t kKeyGroups = BrPrim + 1u;
     uint64_t breaks[BrCount]{}, breaksOnly[kKeyGroups]{};
+    uint64_t runDrawsSeen = 0, runTokensSeen = 0; // PS2X_GPU_MERGE=3's runs at the last report
+    bool objPrev = false; // the last draw was a token's (no batch drawn since)
     std::map<uint32_t, uint64_t> breakMasks; // key changes by set of differing groups (bit 31: the texture's name only)
 
     // PS2X_GPU_MERGE=1: several batches of one frame and depth target stay open, drawn in their order at the next flush;
@@ -750,6 +752,20 @@ struct GSGpuBackend::Impl
     // Not per primitive in the draw key: its primitives would then leave the two passes of a mixed batch, which do
     // not keep the GS's order where they overlap (m1rw 66.9 dB, for 3 % fewer draws)
     const bool mergeAlpha = mergeLevel >= 2;
+    // PS2X_GPU_MERGE=3: consecutive tokens of one draw key (and alpha test result, screen offset) wait in a run of
+    // rw_render's, drawn as one draw (its triangles in their order) by the next flush, batch or token that does not join.
+    // Two runs: an additive pass right after its opaque base token (Gem: same mesh and placement) waits in run 1, drawn
+    // after run 0, and the opaque tokens that follow join run 0 before it: they commute (see opaqueToken)
+    const bool mergeRuns = mergeLevel >= 3;
+    struct PendingRun
+    {
+        bool pending = false;
+        DrawKey key{};
+        int known = -1;
+        float ofx = 0.0f, ofy = 0.0f;
+    } runs[2];
+    bool prevOpaque = false;           // the previous token (objPrev: nothing drawn since) is an opaque base
+    std::vector<uint8_t> prevPacket;   // and its packet
     struct OpenBatch
     {
         DrawKey key;
@@ -935,6 +951,13 @@ struct GSGpuBackend::Impl
             out += buf;
         }
         std::fprintf(stderr, "[gs-gpu] key changes per frame:%s\n", out.c_str());
+        if (objects && mergeRuns)
+        {
+            uint64_t rd = 0, rt = 0;
+            objects->runStats(rd, rt);
+            std::fprintf(stderr, "[gs-gpu] runs per frame: %.1f draws of %.1f tokens\n", (rd - runDrawsSeen) / f, (rt - runTokensSeen) / f);
+            runDrawsSeen = rd, runTokensSeen = rt;
+        }
         breakMasks.clear();
         std::fill(std::begin(breaks), std::end(breaks), 0u);
         std::fill(std::begin(breaksOnly), std::end(breaksOnly), 0u);
@@ -1365,8 +1388,10 @@ struct GSGpuBackend::Impl
             }
             else
             {
-                gl.UseProgram(objectProgram);
-#define BUZZ_UNIFORM(field, name) uo.field = gl.GetUniformLocation(objectProgram, name);
+                const auto locate = [&](GLuint p, Uniforms &uo)
+                {
+                gl.UseProgram(p);
+#define BUZZ_UNIFORM(field, name) uo.field = gl.GetUniformLocation(p, name);
                 BUZZ_UNIFORM(viewport, "uViewport") BUZZ_UNIFORM(tex, "uTex") BUZZ_UNIFORM(tme, "uTme") BUZZ_UNIFORM(fst, "uFst")
                 BUZZ_UNIFORM(tfx, "uTfx") BUZZ_UNIFORM(tcc, "uTcc") BUZZ_UNIFORM(iip, "uIip") BUZZ_UNIFORM(linear, "uLinear")
                 BUZZ_UNIFORM(fge, "uFge") BUZZ_UNIFORM(fba, "uFba") BUZZ_UNIFORM(pabe, "uPabe") BUZZ_UNIFORM(atst, "uAtst")
@@ -1378,6 +1403,11 @@ struct GSGpuBackend::Impl
 #undef BUZZ_UNIFORM
                 gl.Uniform1i(uo.tex, 0);
                 gl.Uniform1i(uo.dest, 1);
+                };
+                locate(objectProgram, uo);
+                runProgram = objects->runProgram();
+                if (runProgram)
+                    locate(runProgram, ur);
                 gl.UseProgram(program);
             }
         }
@@ -2187,6 +2217,7 @@ struct GSGpuBackend::Impl
 
     void evictTextures()
     {
+        drawRuns(); // its texture may go
         std::vector<std::pair<uint64_t, TextureKey>> byAge;
         for (const auto &[k, e] : textures)
             byAge.emplace_back(e.lastUse, k);
@@ -2248,7 +2279,15 @@ struct GSGpuBackend::Impl
     // monotonic in both): 1 always passes, 0 always fails, -1 either
     static int alphaTestResult(const DrawKey &k, uint32_t clo, uint32_t chi)
     {
-        uint32_t lo = clo, hi = chi;
+        uint32_t lo = 0u, hi = 0u;
+        alphaRange(k, clo, chi, lo, hi);
+        const uint32_t atst = static_cast<uint32_t>((k.test >> 1) & 7u), aref = static_cast<uint32_t>((k.test >> 4) & 0xFFu);
+        return alphaTestOf(atst, aref, lo, hi);
+    }
+    // the alpha range of k's fragments for vertex alpha in [clo, chi]
+    static void alphaRange(const DrawKey &k, uint32_t clo, uint32_t chi, uint32_t &lo, uint32_t &hi)
+    {
+        lo = clo, hi = chi;
         if (k.tme && k.tcc)
         {
             const uint32_t tlo = k.texAlpha & 0xFFu, thi = k.texAlpha >> 8;
@@ -2268,7 +2307,9 @@ struct GSGpuBackend::Impl
                 break;
             }
         }
-        const uint32_t atst = static_cast<uint32_t>((k.test >> 1) & 7u), aref = static_cast<uint32_t>((k.test >> 4) & 0xFFu);
+    }
+    static int alphaTestOf(uint32_t atst, uint32_t aref, uint32_t lo, uint32_t hi)
+    {
         const auto passes = [&](uint32_t a)
         {
             switch (atst)
@@ -2294,6 +2335,8 @@ struct GSGpuBackend::Impl
     // vertices can touch (synchronized with VRAM, marked dirty)
     RenderTarget &prepare(const GSDrawState &state, const GSVertex *verts, uint32_t used, bool batch = true)
     {
+        if (batch)
+            drawRuns();
         const GSContext &ctx = state.context;
         const bool sprite = state.prim.type == GS_PRIM_SPRITE;
         DrawKey k{};
@@ -2435,12 +2478,22 @@ struct GSGpuBackend::Impl
                 pageRange(GSInternal::framePageBaseToBlock(rt.fbp), rt.fbw, rt.psm, rt.used, rt.pageFirst, rt.pageEnd);
             }
         }
+        lastCovered = covered;
         // after the synchronizations above (they draw the open batches first)
         if (merged)
             selectBatch(k, covered);
         return rt;
     }
 
+    buzz::merge::Rect lastCovered{}; // pixels of the last prepare()
+    uint64_t presentsTotal = 0;
+    Break lastCause = BrSync;
+    // PS2X_GPU_DRAWLOG=F: every draw of frames F, F + 1500, ... (diagnostic)
+    bool drawLogOn() const
+    {
+        static const long s_f = std::getenv("PS2X_GPU_DRAWLOG") ? std::atol(std::getenv("PS2X_GPU_DRAWLOG")) : 0;
+        return s_f > 0 && presentsTotal >= static_cast<uint64_t>(s_f) && (presentsTotal - s_f) % 1500u == 0u;
+    }
     void push(const GSDrawState &state, const GSVertex *verts, uint32_t n, RenderTarget &rt, int ofx, int ofy, double zscale)
     {
         const GSContext &ctx = state.context;
@@ -2705,6 +2758,8 @@ struct GSGpuBackend::Impl
 
     void flushBatch(Break cause = BrSync)
     {
+        drawRuns(); // the tokens came before the open batches
+        lastCause = cause;
         if (openCount)
         {
             ++breaks[cause];
@@ -2736,7 +2791,106 @@ struct GSGpuBackend::Impl
         const uint8_t *packet;
         const rwobj::RwObjectHeader *header;
         float originX, originY; // XYOFFSET in pixels
+        int run = -1;           // rw_render's run (packet and header unused)
     };
+
+    void drawRun(int i)
+    {
+        if (!runs[i].pending)
+            return;
+        runs[i].pending = false;
+        const DrawKey saved = key;
+        const bool had = haveKey;
+        key = runs[i].key;
+        haveKey = true;
+        const ObjectDraw run{nullptr, nullptr, runs[i].ofx, runs[i].ofy, i};
+        execute(&run);
+        key = saved;
+        haveKey = had;
+        objects->runClear(i);
+    }
+    void drawRuns()
+    {
+        drawRun(0);
+        drawRun(1);
+    }
+    // the token joins run i, or starts it when not pending
+    bool joinRun(int i, const DrawKey &k, int known, float ofx, float ofy, const uint8_t *packet, const rwobj::RwObjectHeader &h)
+    {
+        PendingRun &r = runs[i];
+        if (r.pending)
+            return k == r.key && known == r.known && ofx == r.ofx && ofy == r.ofy && objects->runAdd(i, packet, h);
+        if (!objects->runAdd(i, packet, h))
+            return false;
+        r.pending = true;
+        r.key = k;
+        r.known = known;
+        r.ofx = ofx;
+        r.ofy = ofy;
+        return true;
+    }
+    // Deferring an additive pass A (after its opaque base, same mesh and placement: it draws where the base wrote its
+    // depth, at the same depth) after later opaque tokens B: where B is in front, B covers A's pixels in both orders (A's
+    // depth test fails after B); where B is behind, B fails in both orders. Additive passes commute with one another
+    // (sums clamped at 255). Only equal depths differ (GEQUAL: B then A adds A's colour on B). Opaque: depth test GEQUAL
+    // or GREATER, depth written, every fragment passes the alpha test, colour Cs (no blending, or Cs * 128 / 128),
+    // no masked channel.
+    static bool depthOrdered(const DrawKey &k)
+    {
+        const uint32_t ztst = static_cast<uint32_t>((k.test >> 17) & 3u);
+        return ((k.test >> 16) & 1u) && (ztst == 2u || ztst == 3u) && !k.fbmsk;
+    }
+    bool opaqueToken(const DrawKey &k, const ObjectDraw &object, int known)
+    {
+        const bool ate = (k.test & 1u) && ((k.test >> 1) & 7u) != 1u;
+        if (!depthOrdered(k) || k.zmask || (ate && known != 1))
+            return false;
+        if (!k.abe)
+            return true;
+        const uint32_t a = static_cast<uint32_t>(k.alpha & 3u), b = static_cast<uint32_t>((k.alpha >> 2) & 3u),
+                       c = static_cast<uint32_t>((k.alpha >> 4) & 3u), d = static_cast<uint32_t>((k.alpha >> 6) & 3u);
+        if (a != 0u || b != 1u || d != 1u) // (Cs - Cd) * C + Cd
+            return false;
+        if (c == 2u)
+            return ((k.alpha >> 32) & 0xFFu) == 128u;
+        if (c != 0u)
+            return false;
+        uint32_t clo = 255u, chi = 0u, lo = 0u, hi = 0u;
+        if (!objectAlpha(object.packet, *object.header, clo, chi))
+            return false;
+        alphaRange(k, clo, chi, lo, hi);
+        return lo == 128u && hi == 128u;
+    }
+    bool additiveToken(const DrawKey &k, int known)
+    {
+        const bool ate = (k.test & 1u) && ((k.test >> 1) & 7u) != 1u;
+        const uint32_t a = static_cast<uint32_t>(k.alpha & 3u), b = static_cast<uint32_t>((k.alpha >> 2) & 3u),
+                       c = static_cast<uint32_t>((k.alpha >> 4) & 3u), d = static_cast<uint32_t>((k.alpha >> 6) & 3u);
+        return depthOrdered(k) && !(ate && known != 1) && k.abe && a == 0u && b == 2u && d == 1u && c != 1u; // Cs * (As | FIX) + Cd
+    }
+    // same mesh, transform, screen offset and bones
+    bool samePlacement(const uint8_t *packet, const rwobj::RwObjectHeader &h) const
+    {
+        if (prevPacket.size() < 16u + sizeof(rwobj::RwObjectHeader))
+            return false;
+        const auto &p = *reinterpret_cast<const rwobj::RwObjectHeader *>(prevPacket.data() + 16u);
+        if (p.source != h.source || p.nVerts != h.nVerts || ((p.flags ^ h.flags) & (rwobj::FMesh | rwobj::FSkin)) ||
+            std::memcmp(p.m, h.m, sizeof(h.m)) || std::memcmp(p.off, h.off, sizeof(h.off)))
+            return false;
+        if (!(h.flags & rwobj::FSkin))
+            return true;
+        const rwobj::RwObjectBone *a = rwobj::bones(prevPacket.data(), p), *b = rwobj::bones(packet, h);
+        return a && b && p.bones == h.bones && !std::memcmp(a, b, h.bones * sizeof(rwobj::RwObjectBone));
+    }
+    // PS2X_GPU_MERGE >= 2: the result of a token's alpha test over its alpha range, when constant (-1: either)
+    int objectKnown(const DrawKey &k, const ObjectDraw &object)
+    {
+        const bool ate = (k.test & 1u) != 0u;
+        if (!mergeAlpha || !ate || ((k.test >> 1) & 7u) == 1u)
+            return -1;
+        uint32_t clo = 255u, chi = 0u;
+        return objectAlpha(object.packet, *object.header, clo, chi) ? alphaTestResult(k, clo, chi) : -1;
+    }
 
     // the current key's state, then the batch's vertices or the object
     void execute(const ObjectDraw *object)
@@ -2751,6 +2905,20 @@ struct GSGpuBackend::Impl
             gl.BeginQuery(0x88BF, timerQueries[timerNext % timerQueries.size()]); // GL_TIME_ELAPSED
         }
         executeDraw(object);
+        if (drawLogOn())
+        {
+            const DrawKey &k = key;
+            if (object)
+                std::fprintf(stderr, "[drawlog] %llu O src=%x n=%u fl=%x tex=%u alpha=%llx abe=%u test=%llx zm=%u rect=%d,%d-%d,%d\n",
+                             (unsigned long long)presentsTotal, object->header->source, object->header->nVerts, object->header->flags, k.texName,
+                             (unsigned long long)k.alpha, k.abe, (unsigned long long)k.test, k.zmask, lastCovered.x0, lastCovered.y0,
+                             lastCovered.x1, lastCovered.y1);
+            else
+                std::fprintf(stderr, "[drawlog] %llu B %s v=%zu tex=%u alpha=%llx abe=%u test=%llx zm=%u\n", (unsigned long long)presentsTotal,
+                             breakName(lastCause), vertices.size(), k.texName, (unsigned long long)k.alpha, k.abe, (unsigned long long)k.test, k.zmask);
+        }
+        if (!object)
+            objPrev = false;
         if (timed)
         {
             gl.EndQuery(0x88BF);
@@ -2793,9 +2961,10 @@ struct GSGpuBackend::Impl
         gl.Enable(GL_SCISSOR_TEST);
         gl.Scissor(k.sx0 * scale, k.sy0 * scaleY, std::max(0, static_cast<int>(k.sx1) - static_cast<int>(k.sx0) + 1) * scale,
                    std::max(0, static_cast<int>(k.sy1) - static_cast<int>(k.sy0) + 1) * scaleY);
-        cu = object ? &uo : &u;
-        cuc = object ? &uco : &uc;
-        gl.UseProgram(object ? objectProgram : program);
+        const bool runDraw = object && object->run >= 0 && objects->runSize(object->run) > 1u;
+        cu = runDraw ? &ur : object ? &uo : &u;
+        cuc = runDraw ? &urc : object ? &uco : &uc;
+        gl.UseProgram(runDraw ? runProgram : object ? objectProgram : program);
         if (!object)
             setF2(cu->viewport, static_cast<float>(rt.width), static_cast<float>(rt.height));
         setI(cu->tme, k.tme);
@@ -2857,10 +3026,19 @@ struct GSGpuBackend::Impl
         if (object)
         {
             const float target[4] = {object->originX, object->originY, 2.0f / static_cast<float>(rt.width), 2.0f / static_cast<float>(rt.height)};
-            count = static_cast<GLsizei>(objects->bindDraw(object->packet, *object->header, target,
-                                                           static_cast<float>(1.0 / static_cast<double>(zMax(static_cast<uint8_t>(k.zpsm))))));
-            const uint32_t type = static_cast<uint32_t>(object->header->tagLo >> 47) & 7u;
-            mode = type == GS_PRIM_TRISTRIP ? GL_TRIANGLE_STRIP : type == GS_PRIM_TRIFAN ? GL_TRIANGLE_FAN : GL_TRIANGLES;
+            const float zScale = static_cast<float>(1.0 / static_cast<double>(zMax(static_cast<uint8_t>(k.zpsm))));
+            if (object->run >= 0)
+            {
+                uint32_t m = GL_TRIANGLES;
+                count = static_cast<GLsizei>(objects->bindRun(object->run, target, zScale, m));
+                mode = m;
+            }
+            else
+            {
+                count = static_cast<GLsizei>(objects->bindDraw(object->packet, *object->header, target, zScale));
+                const uint32_t type = static_cast<uint32_t>(object->header->tagLo >> 47) & 7u;
+                mode = type == GS_PRIM_TRISTRIP ? GL_TRIANGLE_STRIP : type == GS_PRIM_TRIFAN ? GL_TRIANGLE_FAN : GL_TRIANGLES;
+            }
         }
         else
         {
@@ -2879,14 +3057,17 @@ struct GSGpuBackend::Impl
             setI(cu->atPass, atPass);
             gl.ColorMask(r, g, b, a);
             gl.DepthMask(depth ? GL_TRUE : GL_FALSE);
-            gl.DrawArrays(mode, 0, count);
+            if (object)
+                objects->draw(mode, count);
+            else
+                gl.DrawArrays(mode, 0, count);
             drawCalls.fetch_add(1u, std::memory_order_relaxed);
             if (atPass == 2)
                 ++breaks[object ? BrPass2Object : BrPass2];
         };
         // PS2X_GPU_MERGE >= 2: the result of the test over the batch's alpha range, when constant (-1: either)
-        int known = -1;
-        if (mergeAlpha && ate && atst != 1)
+        int known = object && object->run >= 0 ? runs[object->run].known : -1;
+        if (mergeAlpha && ate && atst != 1 && !(object && object->run >= 0))
         {
             uint32_t clo = 255u, chi = 0u;
             for (const Vertex &v : vertices)
@@ -3037,6 +3218,7 @@ struct GSGpuBackend::Impl
             rwobj::vertices(packet, *h, verts);
             rwobj::triangles(*h, verts, list, packet);
             drawList(state, list.data(), static_cast<uint32_t>(list.size()));
+            prevOpaque = false;
             ++objectFallbacks;
             reportObjects();
             return;
@@ -3065,12 +3247,52 @@ struct GSGpuBackend::Impl
                 proxy[c].y = ofy + static_cast<float>((c & 2u) ? ctx.scissor.y1 + 1u : ctx.scissor.y0);
                 proxy[c].q = 0.0f;
             }
-        flushBatch(BrObject); // the triangles before it, in stream order
+        if (openCount || !vertices.empty())
+            flushBatch(BrObject); // the triangles before it, in stream order (a pending run stays open)
         prepare(state, proxy, 8u, false);
         objectTokens += (h->flags & rwobj::FMesh) != 0u;
         const uint32_t type = static_cast<uint32_t>(h->tagLo >> 47) & 7u;
         prims.fetch_add(type == GS_PRIM_TRIANGLE ? h->nVerts / 3u : h->nVerts > 2u ? h->nVerts - 2u : 0u, std::memory_order_relaxed);
+        const bool afterObject = objPrev;
         const ObjectDraw object{packet, h, ofx, ofy};
+        objPrev = true;
+        if (mergeRuns && !(key.tme && (key.texScale || key.texName == feedbackTexture)))
+        {
+            const int known = objectKnown(key, object);
+            const bool opaque = opaqueToken(key, object, known);
+            const bool deferred = afterObject && prevOpaque && additiveToken(key, known) && samePlacement(packet, *h);
+            prevOpaque = opaque;
+            prevPacket.assign(packet, packet + bytes);
+            if (deferred)
+            {
+                if (joinRun(1, key, known, ofx, ofy, packet, *h))
+                    return;
+                drawRuns();
+                if (joinRun(1, key, known, ofx, ofy, packet, *h))
+                    return;
+            }
+            else if (opaque && runs[1].pending) // before the deferred passes
+            {
+                if (joinRun(0, key, known, ofx, ofy, packet, *h))
+                    return;
+                drawRun(0);
+                if (joinRun(0, key, known, ofx, ofy, packet, *h))
+                    return;
+                execute(&object);
+                return;
+            }
+            else
+            {
+                if (!runs[1].pending && joinRun(0, key, known, ofx, ofy, packet, *h))
+                    return;
+                drawRuns();
+                if (joinRun(0, key, known, ofx, ofy, packet, *h))
+                    return;
+            }
+        }
+        else
+            prevOpaque = false;
+        drawRuns();
         execute(&object);
     }
 
@@ -3412,6 +3634,7 @@ struct GSGpuBackend::Impl
         frame.displayFbp = fbp;
         frame.sourceFbp = fbp;
         ++gpuPresents;
+        ++presentsTotal;
         return true;
     }
 

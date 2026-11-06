@@ -16,7 +16,8 @@ namespace buzz::rwrender
     // be linked with its fragment shader (V5). feedback adds vScreen (x, y in 1/16 snapped GS pixels, integer z),
     // captured with the other outputs by transform feedback.
     // clipDistance: gl_ClipDistance for the w planes of FNear objects (GLES: EXT_clip_cull_distance)
-    std::string vertexShader(bool es, bool feedback, int clipDistance = 0);
+    // run: PS2X_GPU_MERGE=3's variant, the constants of up to 16 tokens in a uniform block (ObjectRenderer::runAdd)
+    std::string vertexShader(bool es, bool feedback, int clipDistance = 0, bool run = false);
 
     // object-space extent of a mesh and the range of its UVs (rows a draw can touch and sample, without its vertices)
     struct MeshBounds
@@ -54,8 +55,21 @@ namespace buzz::rwrender
         // GS primitive coordinates of the target's origin (x, y) and 2 / its size (z, w); zScale: 1 / zmax. Returns
         // the vertices to draw with the object's primitive (0: nothing prepared)
         uint32_t bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale);
-        // after the draws of a bound object: the GL state bindDraw changed for it back (FNear's clip distances)
+        // a draw of the bound object or run with the backend's state (mode: its GL primitive; count: bindDraw's or bindRun's)
+        void draw(uint32_t mode, int32_t count);
+        // after the draws of a bound object or run: the GL state bindDraw changed for it back (FNear's clip distances)
         void endDraw();
+        // PS2X_GPU_MERGE=3: tokens of one draw state in one draw, in two runs (run 0 or 1: the backend draws 1 after 0).
+        // runAdd: the token just prepared joins the run (its packet copied; false when it cannot: meshes of two layouts
+        // or the same mesh twice, more than 16 tokens, 24 lights or 70 bones in all). bindRun binds the run (one token:
+        // as bindDraw) and gives the vertex count and GL primitive to draw; runClear empties it after its draws. Meshes
+        // are not evicted while a run holds tokens.
+        bool runAdd(int run, const uint8_t *packet, const rwobj::RwObjectHeader &h);
+        size_t runSize(int run) const;
+        uint32_t bindRun(int run, const float target[4], float zScale, uint32_t &mode);
+        void runClear(int run);
+        void runStats(uint64_t &draws, uint64_t &tokens) const;
+        uint32_t runProgram() const; // the run variant of initDraw's program (0: none, PS2X_GPU_MERGE < 3)
         // the extent prepare() gives for a skinned token (FSkin): its mesh's through the bones (nullptr if not one)
         const MeshBounds *skinnedBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h);
         const Stats &stats() const;

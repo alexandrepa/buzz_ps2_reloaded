@@ -17,6 +17,7 @@ extern "C" void *glfwGetProcAddress(const char *name);
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 
@@ -31,6 +32,9 @@ namespace buzz::rwrender
         constexpr uint64_t kMeshBudget = 64ull << 20;
         constexpr GLuint kPaletteBinding = 7u;  // uniform buffer binding of the bone palette (RwPalette)
         constexpr uint32_t kFloats = 12u, kSkinFloats = 20u; // per vertex: + 4 weights, 4 bone numbers (skinned meshes)
+        constexpr GLuint kRunBinding = 8u;      // uniform buffer binding of a run's token constants (RwRun)
+        constexpr uint32_t kRunSlots = 16u;     // tokens per run (PS2X_GPU_MERGE=3)
+        constexpr GLsizeiptr kRunRing = 1 << 20; // bytes of the rings of run constants and indices
 
         void *glProc(const char *name)
         {
@@ -91,7 +95,9 @@ namespace buzz::rwrender
     X(GLuint, GetUniformBlockIndex, (GLuint, const GLchar *))                                                     \
     X(void, UniformBlockBinding, (GLuint, GLuint, GLuint))                                                        \
     X(void, GetIntegerv, (GLenum, GLint *))                                                                       \
-    X(const GLubyte *, GetStringi, (GLenum, GLuint))
+    X(const GLubyte *, GetStringi, (GLenum, GLuint))                                                              \
+    X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))                                                \
+    X(void, CopyBufferSubData, (GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr))
         struct GlApi
         {
 #define RW_GL_DECLARE(ret, name, args) ret(*name) args = nullptr;
@@ -128,6 +134,63 @@ layout(location = 5) in uvec4 aBones;  // and their bones
 // the bone palette of a skinned token (gs_rw_object.h, FSkin): per bone, the x, y, z lanes of its rows (axis x, y, z,
 // translation); a uniform block, so that 70 bones do not take 210 of the default uniform vectors (GLES: 256 at least)
 layout(std140) uniform RwPalette { vec4 uBone[3 * RW_MAX_BONES]; };
+#if RW_RUN
+// PS2X_GPU_MERGE=3: the tokens of one draw state in one draw, their constants in a uniform block. Each token's mesh is a
+// range of the shared vertex array, drawn by index: a vertex's token is the slot whose range starts at or below its
+// index (slots sorted by start; a run holds a mesh once)
+struct RwSlot
+{
+    vec4 mat[4];
+    vec4 off, scale, fog;
+    ivec4 info;  // the flags of the token's uniforms (bits: lit, fog, unlit scale, clip, env, uva, near, xd, xd env, skin),
+                 // first light, lights, first bone
+    ivec4 info2; // first vertex, xd bones
+    vec4 envRow[4], uvaRow[3], wPlanes, xdBase, xdCap, xdLight[4], xdRow[3], xdEnvU, xdEnvV, xdEnvK, xdEnvA;
+};
+layout(std140) uniform RwRun { RwSlot uSlot[RW_RUN_SLOTS]; };
+uniform int uRunCount;
+int uSkin, uLit, uFogOn, uLights, uScaleUnlit, uClip, uEnv, uUva, uNear, uXd, uXdEnv, uXdBones, uLightBase, uBoneBase;
+vec4 uMat[4], uOff, uScale, uEnvRow[4], uUvaRow[3], uXdBase, uXdCap, uXdLight[4], uXdRow[3], uXdEnvU, uXdEnvV, uXdEnvK;
+vec2 uFog, uWPlanes;
+float uXdEnvA;
+void loadSlot()
+{
+    int s = 0;
+    for (int i = 1; i < uRunCount; ++i)
+        if (gl_VertexID >= uSlot[i].info2.x)
+            s = i;
+    int b = uSlot[s].info.x;
+    uLit = b & 1;
+    uFogOn = (b >> 1) & 1;
+    uScaleUnlit = (b >> 2) & 1;
+    uClip = (b >> 3) & 1;
+    uEnv = (b >> 4) & 1;
+    uUva = (b >> 5) & 1;
+    uNear = (b >> 6) & 1;
+    uXd = (b >> 7) & 1;
+    uXdEnv = (b >> 8) & 1;
+    uSkin = (b >> 9) & 1;
+    uLightBase = uSlot[s].info.y;
+    uLights = uSlot[s].info.z;
+    uBoneBase = uSlot[s].info.w;
+    uXdBones = uSlot[s].info2.y;
+    uMat = uSlot[s].mat;
+    uOff = uSlot[s].off;
+    uScale = uSlot[s].scale;
+    uFog = uSlot[s].fog.xy;
+    uEnvRow = uSlot[s].envRow;
+    uUvaRow = uSlot[s].uvaRow;
+    uWPlanes = uSlot[s].wPlanes.xy;
+    uXdBase = uSlot[s].xdBase;
+    uXdCap = uSlot[s].xdCap;
+    uXdLight = uSlot[s].xdLight;
+    uXdRow = uSlot[s].xdRow;
+    uXdEnvU = uSlot[s].xdEnvU;
+    uXdEnvV = uSlot[s].xdEnvV;
+    uXdEnvK = uSlot[s].xdEnvK;
+    uXdEnvA = uSlot[s].xdEnvA.x;
+}
+#else
 uniform int uSkin;
 uniform vec4 uMat[4];               // vf28..vf31: object -> clip rows (z lane of row 3: the z scale)
 uniform vec4 uOff;                  // vf2: screen offset
@@ -147,6 +210,8 @@ uniform vec2 uWPlanes;              // a, b
 uniform int uXd, uXdEnv, uXdBones;
 uniform vec4 uXdBase, uXdCap, uXdLight[4], uXdRow[3], uXdEnvU, uXdEnvV, uXdEnvK;
 uniform float uXdEnvA;
+const int uLightBase = 0, uBoneBase = 0; // a run's offsets in the shared lights and palette
+#endif
 uniform int uLightType[RW_MAX_LIGHTS];   // 2 ambient, 1 directional, 128 point
 uniform vec4 uLightColour[RW_MAX_LIGHTS];
 uniform vec4 uLightVec[RW_MAX_LIGHTS];   // directional: direction (negated); point: position, w = -1 / radius
@@ -164,23 +229,26 @@ float fixedWrap(float v, float scale, float range) { return mod(trunc(v * scale)
 // G3_SkinUvaPER's skinning (gs_rw_object.h, rwobj::skin): one lane of the blended rows
 vec4 blend(int lane)
 {
-    vec4 r = uBone[3 * int(aBones.x & 0xFFFFu) + lane] * aWeights.x;
-    r += uBone[3 * int(aBones.y) + lane] * aWeights.y;
-    r += uBone[3 * int(aBones.z) + lane] * aWeights.z;
-    return r + uBone[3 * int(aBones.w) + lane] * aWeights.w;
+    vec4 r = uBone[3 * (uBoneBase + int(aBones.x & 0xFFFFu)) + lane] * aWeights.x;
+    r += uBone[3 * (uBoneBase + int(aBones.y)) + lane] * aWeights.y;
+    r += uBone[3 * (uBoneBase + int(aBones.z)) + lane] * aWeights.z;
+    return r + uBone[3 * (uBoneBase + int(aBones.w)) + lane] * aWeights.w;
 }
 // FXd: the G3xd skinning (rwobj::xdSkin): one bone as is, else the bones up to the count, last to first
 vec4 xdBlend(int lane, int nb)
 {
     if (nb == 1)
-        return uBone[3 * int(aBones.x & 0xFFFFu) + lane];
-    vec4 r = uBone[3 * int(aBones[nb - 1]) + lane] * aWeights[nb - 1];
+        return uBone[3 * (uBoneBase + int(aBones.x & 0xFFFFu)) + lane];
+    vec4 r = uBone[3 * (uBoneBase + int(aBones[nb - 1])) + lane] * aWeights[nb - 1];
     for (int b = nb - 2; b >= 1; --b)
-        r = uBone[3 * int(aBones[b]) + lane] * aWeights[b] + r;
-    return uBone[3 * int(aBones.x & 0xFFFFu) + lane] * aWeights.x + r;
+        r = uBone[3 * (uBoneBase + int(aBones[b])) + lane] * aWeights[b] + r;
+    return uBone[3 * (uBoneBase + int(aBones.x & 0xFFFFu)) + lane] * aWeights.x + r;
 }
 void main()
 {
+#if RW_RUN
+    loadSlot();
+#endif
     vec4 c = aCol;
     vec3 pos = aPos, nrm = aNrm;
     if (uXd != 0 && uSkin != 0)
@@ -221,13 +289,14 @@ void main()
     {
         for (int i = 0; i < uLights; ++i)
         {
-            vec3 colour = uLightColour[i].rgb;
-            vec4 p = uLightVec[i];
-            if (uLightType[i] == 2)
+            vec3 colour = uLightColour[uLightBase + i].rgb;
+            vec4 p = uLightVec[uLightBase + i];
+            int type = uLightType[uLightBase + i];
+            if (type == 2)
                 c.rgb += colour;
-            else if (uLightType[i] == 1)
+            else if (type == 1)
                 c.rgb += colour * max(dot(nrm, p.xyz), 0.0);
-            else if (uLightType[i] == 128)
+            else if (type == 128)
             {
                 vec3 L = p.xyz - pos;
                 float d2 = dot(L, L);
@@ -296,7 +365,7 @@ void main() { oColor = vec4(0.0); }
 )";
 
         // clipDistance: gl_ClipDistance written (FNear; rwobj::g_gpuNear's levels); GLES needs EXT_clip_cull_distance
-        std::string prefix(bool es, bool feedback, int clipDistance = 0)
+        std::string prefix(bool es, bool feedback, int clipDistance = 0, bool run = false)
         {
             std::string header = es ? "#version 300 es\n" : "#version 330 core\n";
             if (es && clipDistance)
@@ -305,6 +374,7 @@ void main() { oColor = vec4(0.0); }
             header += es ? "#define NOPERSPECTIVE\n" : "#define NOPERSPECTIVE noperspective\n";
             header += feedback ? "#define RW_FEEDBACK 1\n" : "#define RW_FEEDBACK 0\n";
             header += "#define RW_CLIPDIST " + std::to_string(clipDistance) + "\n";
+            header += run ? "#define RW_RUN 1\n#define RW_RUN_SLOTS " + std::to_string(kRunSlots) + "\n" : "#define RW_RUN 0\n";
             return header;
         }
 
@@ -325,16 +395,26 @@ void main() { oColor = vec4(0.0); }
         }
     }
 
-    std::string vertexShader(bool es, bool feedback, int clipDistance) { return prefix(es, feedback, clipDistance) + kVertexBody; }
+    std::string vertexShader(bool es, bool feedback, int clipDistance, bool run) { return prefix(es, feedback, clipDistance, run) + kVertexBody; }
 
     struct ObjectRenderer::Impl
     {
         struct Mesh
         {
-            GLuint vbo = 0, vao = 0;
+            GLuint vbo = 0, vao = 0; // a streamed mesh's (arena < 0)
             uint32_t nVerts = 0;
             MeshBounds bounds;
+            int arena = -1;          // persistent meshes: vertices [first, first + nVerts) of arenas[arena]
+            uint32_t first = 0;
         };
+        // the persistent meshes of one vertex layout in one VBO (index 0: kFloats, 1: kSkinFloats), so that the tokens of
+        // a run draw from one vertex array; appended to, grown by copy (vertex numbers stay), emptied by evict()
+        struct Arena
+        {
+            GLuint vbo = 0, vao = 0;
+            uint32_t used = 0, cap = 0; // vertices
+        };
+        Arena arenas[2];
         GlApi gl;
         bool ready = false, timer = false;
         GLuint program = 0, feedback = 0, query = 0;
@@ -343,9 +423,10 @@ void main() { oColor = vec4(0.0); }
         {
             GLint mat, off, scale, fog, lit, fogOn, lights, type, colour, vec, target, zScale, scaleUnlit, skin, clip, env, envRow, near, wPlanes, uva, uvaRow;
             GLint xd, xdEnv, xdBones, xdBase, xdCap, xdLight, xdRow, xdEnvU, xdEnvV, xdEnvK, xdEnvA;
+            GLint runCount;
         };
-        Locations loc{}, drawLoc{}; // transform feedback program, draw program
-        GLuint drawProgram = 0;
+        Locations loc{}, drawLoc{}, runLoc{}; // transform feedback program, draw program, run program (PS2X_GPU_MERGE=3)
+        GLuint drawProgram = 0, runProgram = 0;
         bool loaded = false;
         std::unordered_map<uint64_t, Mesh> meshes;
         uint64_t meshBytes = 0;
@@ -412,9 +493,13 @@ void main() { oColor = vec4(0.0); }
             l.xdEnvV = gl.GetUniformLocation(p, "uXdEnvV");
             l.xdEnvK = gl.GetUniformLocation(p, "uXdEnvK");
             l.xdEnvA = gl.GetUniformLocation(p, "uXdEnvA");
+            l.runCount = gl.GetUniformLocation(p, "uRunCount");
             const GLuint block = gl.GetUniformBlockIndex(p, "RwPalette");
             if (block != GL_INVALID_INDEX)
                 gl.UniformBlockBinding(p, block, kPaletteBinding);
+            const GLuint run = gl.GetUniformBlockIndex(p, "RwRun");
+            if (run != GL_INVALID_INDEX)
+                gl.UniformBlockBinding(p, run, kRunBinding);
             if (!palette)
             {
                 gl.GenBuffers(1, &palette);
@@ -471,6 +556,13 @@ void main() { oColor = vec4(0.0); }
             drawProgram = link(compile(GL_VERTEX_SHADER, vertexShader(es, false, clipDistance)), compile(GL_FRAGMENT_SHADER, fragment));
             if (drawProgram)
                 drawLoc = locations(drawProgram);
+            if (drawProgram && runsWanted())
+            {
+                runProgram = link(compile(GL_VERTEX_SHADER, vertexShader(es, false, clipDistance, true)), compile(GL_FRAGMENT_SHADER, fragment));
+                if (runProgram)
+                    runLoc = locations(runProgram);
+                std::fprintf(stderr, "[rwrender] runs of tokens in one draw (PS2X_GPU_MERGE=3): %s\n", runProgram ? "yes" : "no");
+            }
             rwobj::g_gpuNear.store(drawProgram ? clipDistance : 0);
             static const char *kLevels[] = {"no", "when every w >= 1 (GLES)", "yes"};
             std::fprintf(stderr, "[rwrender] w planes cut by the GPU (gl_ClipDistance): %s\n", kLevels[drawProgram ? clipDistance : 0]);
@@ -534,14 +626,57 @@ void main() { oColor = vec4(0.0); }
 
         void evict()
         {
-            for (auto &[key, mesh] : meshes)
-            {
-                gl.DeleteBuffers(1, &mesh.vbo);
-                gl.DeleteVertexArrays(1, &mesh.vao);
-            }
             meshes.clear();
             meshBytes = 0;
+            for (Arena &a : arenas)
+                a.used = 0;
         }
+        void freeArenas()
+        {
+            for (Arena &a : arenas)
+            {
+                if (a.vbo)
+                    gl.DeleteBuffers(1, &a.vbo);
+                if (a.vao)
+                    gl.DeleteVertexArrays(1, &a.vao);
+                a = Arena{};
+            }
+        }
+        // count vertices of layout index a appended to its arena; their first vertex
+        uint32_t arenaAppend(int a, const float *data, uint32_t count)
+        {
+            Arena &r = arenas[a];
+            const GLsizeiptr stride = static_cast<GLsizeiptr>((a ? kSkinFloats : kFloats) * sizeof(float));
+            if (r.used + count > r.cap)
+            {
+                const uint32_t cap = std::max({r.cap * 2u, r.used + count, 1u << 16});
+                GLuint vbo = 0;
+                gl.GenBuffers(1, &vbo);
+                gl.BindBuffer(GL_COPY_WRITE_BUFFER, vbo);
+                gl.BufferData(GL_COPY_WRITE_BUFFER, cap * stride, nullptr, GL_STATIC_DRAW);
+                if (r.used)
+                {
+                    gl.BindBuffer(GL_COPY_READ_BUFFER, r.vbo);
+                    gl.CopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, r.used * stride);
+                }
+                if (r.vbo)
+                    gl.DeleteBuffers(1, &r.vbo);
+                r.vbo = vbo;
+                r.cap = cap;
+                if (!r.vao)
+                    gl.GenVertexArrays(1, &r.vao);
+                gl.BindVertexArray(r.vao);
+                gl.BindBuffer(GL_ARRAY_BUFFER, r.vbo);
+                attributes(a != 0);
+                gl.BindVertexArray(0);
+            }
+            gl.BindBuffer(GL_ARRAY_BUFFER, r.vbo);
+            gl.BufferSubData(GL_ARRAY_BUFFER, r.used * stride, count * stride, data);
+            const uint32_t first = r.used;
+            r.used += count;
+            return first;
+        }
+        GLuint vaoOf(const Mesh &m) const { return m.arena >= 0 ? arenas[m.arena].vao : m.vao; }
 
         Mesh stream; // the vertices of objects without a lasting mesh, sent at each draw
 
@@ -564,7 +699,7 @@ void main() { oColor = vec4(0.0); }
                     return it->second;
                 }
                 ++stats.meshMisses;
-                if (meshBytes > kMeshBudget)
+                if (meshBytes > kMeshBudget && runs[0].members.empty() && runs[1].members.empty()) // pending runs draw from the arenas as they are
                     evict();
             }
             // per vertex: position 3, UV 2, colour 4, normal 3 (skinned: weights 4, bone numbers 4)
@@ -639,17 +774,60 @@ void main() { oColor = vec4(0.0); }
                 ++stats.streamed;
                 return stream;
             }
-            gl.GenVertexArrays(1, &m.vao);
-            gl.BindVertexArray(m.vao);
-            gl.GenBuffers(1, &m.vbo);
-            gl.BindBuffer(GL_ARRAY_BUFFER, m.vbo);
-            gl.BufferData(GL_ARRAY_BUFFER, bytes, staging.data(), GL_STATIC_DRAW);
-            attributes(skin != nullptr);
-            gl.BindVertexArray(0);
+            m.arena = skin ? 1 : 0;
+            m.first = arenaAppend(m.arena, staging.data(), count);
             stats.uploadBytes += static_cast<uint64_t>(bytes);
             meshBytes += static_cast<uint64_t>(bytes);
             stats.meshes = meshes.size() + 1u;
             return meshes.emplace(key, m).first->second;
+        }
+
+        // the palette of n bones bound to kPaletteBinding (written to the ring unless it holds them already)
+        void bindPalette(const rwobj::RwObjectBone *bones, uint32_t n)
+        {
+            const size_t boneBytes = bones ? n * sizeof(rwobj::RwObjectBone) : 0u;
+            if (bones && (paletteLast < 0 || paletteBones.size() != boneBytes || std::memcmp(paletteBones.data(), bones, boneBytes)))
+            {
+                // per bone, the x, y, z lanes of its 4 rows (the shader's uBone)
+                for (uint32_t b = 0; b < n; ++b)
+                    for (int i = 0; i < 3; ++i)
+                        for (int r = 0; r < 4; ++r)
+                            paletteData[3u * b + i][r] = bones[b].row[r][i];
+                const GLsizeiptr slot = (static_cast<GLsizeiptr>(sizeof(paletteData)) + paletteAlign - 1) / paletteAlign * paletteAlign;
+                GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
+                if (paletteHead + slot > kPaletteRing)
+                    paletteHead = 0, access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+                const GLsizeiptr bytes = static_cast<GLsizeiptr>(n * 3u * 16u);
+                gl.BindBuffer(GL_UNIFORM_BUFFER, palette);
+                if (void *p = gl.MapBufferRange(GL_UNIFORM_BUFFER, paletteHead, bytes, access))
+                {
+                    std::memcpy(p, paletteData, static_cast<size_t>(bytes));
+                    gl.UnmapBuffer(GL_UNIFORM_BUFFER);
+                }
+                gl.BindBuffer(GL_UNIFORM_BUFFER, 0);
+                paletteLast = paletteHead;
+                paletteHead += slot;
+                paletteBones.assign(reinterpret_cast<const uint8_t *>(bones), reinterpret_cast<const uint8_t *>(bones) + boneBytes);
+            }
+            gl.BindBufferRange(GL_UNIFORM_BUFFER, kPaletteBinding, palette, bones ? paletteLast : 0, sizeof(paletteData));
+        }
+
+        // bytes written to ring (a buffer of kRunRing bytes bound to target) at head, unsynchronised, with reserve bytes
+        // of the ring from there (a bound range); their offset
+        GLintptr ringWrite(GLuint ring, GLenum target, GLintptr &head, const void *data, GLsizeiptr bytes, GLint align, GLsizeiptr reserve = 0)
+        {
+            GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
+            if (head + std::max(bytes, reserve) > kRunRing)
+                head = 0, access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+            const GLintptr at = head;
+            gl.BindBuffer(target, ring);
+            if (void *p = gl.MapBufferRange(target, at, bytes, access))
+            {
+                std::memcpy(p, data, static_cast<size_t>(bytes));
+                gl.UnmapBuffer(target);
+            }
+            head = (at + bytes + align - 1) / align * align;
+            return at;
         }
 
         void uniforms(const uint8_t *packet, const rwobj::RwObjectHeader &h, const Locations &loc)
@@ -692,31 +870,7 @@ void main() { oColor = vec4(0.0); }
             const bool skin = (h.flags & rwobj::FSkin) != 0u;
             gl.Uniform1i(loc.skin, skin);
             const rwobj::RwObjectBone *bones = skin ? rwobj::bones(packet, h) : nullptr;
-            const size_t boneBytes = bones ? h.bones * sizeof(rwobj::RwObjectBone) : 0u;
-            if (bones && (paletteLast < 0 || paletteBones.size() != boneBytes || std::memcmp(paletteBones.data(), bones, boneBytes)))
-            {
-                // per bone, the x, y, z lanes of its 4 rows (the shader's uBone)
-                for (uint32_t b = 0; b < h.bones; ++b)
-                    for (int i = 0; i < 3; ++i)
-                        for (int r = 0; r < 4; ++r)
-                            paletteData[3u * b + i][r] = bones[b].row[r][i];
-                const GLsizeiptr slot = (static_cast<GLsizeiptr>(sizeof(paletteData)) + paletteAlign - 1) / paletteAlign * paletteAlign;
-                GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
-                if (paletteHead + slot > kPaletteRing)
-                    paletteHead = 0, access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
-                const GLsizeiptr bytes = static_cast<GLsizeiptr>(h.bones * 3u * 16u);
-                gl.BindBuffer(GL_UNIFORM_BUFFER, palette);
-                if (void *p = gl.MapBufferRange(GL_UNIFORM_BUFFER, paletteHead, bytes, access))
-                {
-                    std::memcpy(p, paletteData, static_cast<size_t>(bytes));
-                    gl.UnmapBuffer(GL_UNIFORM_BUFFER);
-                }
-                gl.BindBuffer(GL_UNIFORM_BUFFER, 0);
-                paletteLast = paletteHead;
-                paletteHead += slot;
-                paletteBones.assign(reinterpret_cast<const uint8_t *>(bones), reinterpret_cast<const uint8_t *>(bones) + boneBytes);
-            }
-            gl.BindBufferRange(GL_UNIFORM_BUFFER, kPaletteBinding, palette, bones ? paletteLast : 0, sizeof(paletteData));
+            bindPalette(bones, bones ? h.bones : 0u);
             gl.Uniform1i(loc.lights, static_cast<GLint>(h.nLights));
             if (!h.nLights)
                 return;
@@ -754,12 +908,12 @@ void main() { oColor = vec4(0.0); }
                 gl.BufferData(GL_TRANSFORM_FEEDBACK_BUFFER, static_cast<GLsizeiptr>(feedbackBytes), nullptr, GL_STREAM_READ);
             }
             gl.BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, feedback);
-            gl.BindVertexArray(m.vao);
+            gl.BindVertexArray(vaoOf(m));
             gl.Enable(GL_RASTERIZER_DISCARD);
             if (timer)
                 gl.BeginQuery(kTimeElapsed, query);
             gl.BeginTransformFeedback(GL_POINTS);
-            gl.DrawArrays(GL_POINTS, 0, static_cast<GLsizei>(h.nVerts));
+            gl.DrawArrays(GL_POINTS, static_cast<GLint>(m.first), static_cast<GLsizei>(h.nVerts));
             gl.EndTransformFeedback();
             if (timer)
                 gl.EndQuery(kTimeElapsed);
@@ -891,29 +1045,251 @@ void main() { oColor = vec4(0.0); }
             return b;
         }
 
-        uint32_t bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale)
+        void setClip(bool clip)
         {
-            if (!current)
-                return 0;
-            gl.UseProgram(drawProgram);
-            uniforms(packet, h, drawLoc);
-            gl.Uniform4fv(drawLoc.target, 1, target);
-            gl.Uniform1f(drawLoc.zScale, zScale);
-            const bool clip = (h.flags & rwobj::FNear) != 0u;
             if (clip != clipEnabled)
                 for (GLenum plane : {0x3000u, 0x3001u}) // GL_CLIP_DISTANCE0, 1
                     clip ? gl.Enable(plane) : gl.Disable(plane);
             clipEnabled = clip;
-            gl.BindVertexArray(current->vao);
+        }
+        uint32_t bindMesh(const uint8_t *packet, const rwobj::RwObjectHeader &h, const Mesh &mesh, const float target[4], float zScale)
+        {
+            gl.UseProgram(drawProgram);
+            uniforms(packet, h, drawLoc);
+            gl.Uniform4fv(drawLoc.target, 1, target);
+            gl.Uniform1f(drawLoc.zScale, zScale);
+            setClip((h.flags & rwobj::FNear) != 0u);
+            gl.BindVertexArray(vaoOf(mesh));
+            drawFirst = static_cast<GLint>(mesh.first);
+            runDrawing = false;
             ++stats.draws;
             stats.vertices += h.nVerts;
-            return (h.flags & rwobj::FXd) ? current->nVerts : h.nVerts; // FXd: the strip with its ADC copies
+            return (h.flags & rwobj::FXd) ? mesh.nVerts : h.nVerts; // FXd: the strip with its ADC copies
+        }
+        uint32_t bindDraw(const uint8_t *packet, const rwobj::RwObjectHeader &h, const float target[4], float zScale)
+        {
+            if (!current)
+                return 0;
+            return bindMesh(packet, h, *current, target, zScale);
+        }
+        GLint drawFirst = 0;
+        bool runDrawing = false;
+        void draw(GLenum mode, GLsizei count)
+        {
+            if (runDrawing)
+                gl.DrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, reinterpret_cast<const void *>(runIndexOffset));
+            else
+                gl.DrawArrays(mode, drawFirst, count);
+        }
+
+        // ---- PS2X_GPU_MERGE=3: runs of tokens in one draw (the backend groups consecutive tokens of one draw state)
+        static bool runsWanted()
+        {
+            const char *env = std::getenv("PS2X_GPU_MERGE");
+            return env && std::atoi(env) >= 3;
+        }
+        struct RunSlot // the shader's RwSlot (std140: vec4s only)
+        {
+            float mat[4][4], off[4], scale[4], fog[4];
+            int32_t info[4], info2[4];
+            float envRow[4][4], uvaRow[3][4], wPlanes[4], xdBase[4], xdCap[4], xdLight[4][4], xdRow[3][4], xdEnvU[4], xdEnvV[4], xdEnvK[4], xdEnvA[4];
+        };
+        static_assert(sizeof(RunSlot) == 30u * 16u, "RwSlot layout");
+        struct RunMember
+        {
+            std::vector<uint8_t> packet;
+            Mesh mesh;
+            RunSlot slot;
+        };
+        struct Run
+        {
+            std::vector<RunMember> members;
+            std::vector<rwobj::RwObjectLight> lights; // the run's lights and palette, each token's at its offsets
+            std::vector<rwobj::RwObjectBone> bones;
+        };
+        Run runs[2]; // the backend's: [0] in stream order, [1] passes it defers after [0] (additive Gem passes)
+        std::vector<RunSlot> runSlots;
+        std::vector<uint32_t> runIndices;
+        GLuint runUbo = 0, runIbo = 0;
+        GLintptr runUboHead = 0, runIboHead = 0, runIndexOffset = 0;
+        uint64_t runDraws = 0, runTokens = 0;
+
+        // the token just prepared joins the run; false when it cannot (the run is left as it was)
+        bool runAdd(int ri, const uint8_t *packet, const rwobj::RwObjectHeader &h)
+        {
+            Run &run = runs[ri];
+            if (!runProgram || !current || current->arena < 0 || run.members.size() == kRunSlots || h.nLights > kMaxLights)
+                return false;
+            const Mesh &m = *current;
+            for (const RunMember &r : run.members)
+                if (r.mesh.arena != m.arena || r.mesh.first == m.first) // one vertex array; a mesh once (its range names its slot)
+                    return false;
+            const uint8_t *at = packet + 16u + sizeof(rwobj::RwObjectHeader);
+            rwobj::RwObjectLight lights[kMaxLights];
+            std::memcpy(lights, at, h.nLights * sizeof(rwobj::RwObjectLight));
+            // the token's lights and bones, shared with an earlier token's when the same
+            const auto find = [](const auto &all, const auto *items, uint32_t n) -> int
+            {
+                if (!n)
+                    return 0;
+                for (size_t i = 0; i + n <= all.size(); ++i)
+                    if (!std::memcmp(&all[i], items, n * sizeof(*items)))
+                        return static_cast<int>(i);
+                return -1;
+            };
+            int lightBase = find(run.lights, lights, h.nLights);
+            if (lightBase < 0 && run.lights.size() + h.nLights > kMaxLights)
+                return false;
+            const bool skin = (h.flags & rwobj::FSkin) != 0u;
+            const rwobj::RwObjectBone *bones = skin ? rwobj::bones(packet, h) : nullptr;
+            int boneBase = bones ? find(run.bones, bones, h.bones) : 0;
+            if (boneBase < 0 && run.bones.size() + h.bones > rwobj::kMaxBones)
+                return false;
+            if (lightBase < 0)
+                lightBase = static_cast<int>(run.lights.size()), run.lights.insert(run.lights.end(), lights, lights + h.nLights);
+            if (boneBase < 0)
+                boneBase = static_cast<int>(run.bones.size()), run.bones.insert(run.bones.end(), bones, bones + h.bones);
+            RunMember r;
+            r.packet.assign(packet, packet + rwobj::packetBytes(h.nVerts, h.nLights, h.flags, h.bones));
+            r.mesh = m;
+            RunSlot &sl = r.slot;
+            sl = RunSlot{};
+            std::memcpy(sl.mat, h.m, sizeof(sl.mat));
+            std::memcpy(sl.off, h.off, sizeof(sl.off));
+            std::memcpy(sl.scale, h.scale, sizeof(sl.scale));
+            sl.fog[0] = h.fog[0], sl.fog[1] = h.fog[1];
+            const rwobj::RwObjectEnv *env = rwobj::env(packet, h);
+            const rwobj::RwObjectUva *ua = rwobj::uva(packet, h);
+            const rwobj::RwObjectPlanes *wp = rwobj::planes(packet, h);
+            const rwobj::RwObjectXd *xd = rwobj::xd(packet, h);
+            // as uniforms() sets them
+            sl.info[0] = ((h.flags & rwobj::FLit) ? 1 : 0) | ((h.flags & rwobj::FFog) ? 2 : 0) |
+                         ((h.flags & (rwobj::FMesh | rwobj::FLit)) == rwobj::FMesh ? 4 : 0) | ((h.flags & rwobj::FClip) ? 8 : 0) |
+                         (env ? 16 : 0) | (ua ? 32 : 0) | (wp ? 64 : 0) | (xd ? 128 : 0) | (xd && (h.flags & rwobj::FXdEnv) ? 256 : 0) |
+                         (skin ? 512 : 0);
+            sl.info[1] = lightBase, sl.info[2] = static_cast<int32_t>(h.nLights), sl.info[3] = boneBase;
+            sl.info2[0] = static_cast<int32_t>(m.first);
+            if (env)
+                std::memcpy(sl.envRow, env->row, sizeof(sl.envRow));
+            if (ua)
+                std::memcpy(sl.uvaRow, ua->row, sizeof(sl.uvaRow));
+            if (wp)
+                sl.wPlanes[0] = wp->a, sl.wPlanes[1] = wp->b;
+            if (xd)
+            {
+                sl.info2[1] = static_cast<int32_t>(xd->maxBones);
+                std::memcpy(sl.xdBase, xd->base, 16), std::memcpy(sl.xdCap, xd->cap, 16);
+                std::memcpy(sl.xdLight, xd->light, sizeof(sl.xdLight)), std::memcpy(sl.xdRow, xd->rows, sizeof(sl.xdRow));
+                std::memcpy(sl.xdEnvU, xd->envU, 16), std::memcpy(sl.xdEnvV, xd->envV, 16), std::memcpy(sl.xdEnvK, xd->envK, 16);
+                sl.xdEnvA[0] = xd->envA;
+            }
+            run.members.push_back(std::move(r));
+            return true;
+        }
+
+        // binds the run as one draw (one token: as bindDraw); its vertex count and primitive (GL mode)
+        uint32_t bindRun(int ri, const float target[4], float zScale, uint32_t &mode)
+        {
+            Run &run = runs[ri];
+            if (run.members.empty())
+                return 0;
+            if (run.members.size() == 1u)
+            {
+                const RunMember &r = run.members[0];
+                const auto &h = *reinterpret_cast<const rwobj::RwObjectHeader *>(r.packet.data() + 16u);
+                const uint32_t type = static_cast<uint32_t>(h.tagLo >> 47) & 7u;
+                mode = type == 4u ? GL_TRIANGLE_STRIP : type == 5u ? GL_TRIANGLE_FAN : GL_TRIANGLES; // GS_PRIM_TRISTRIP, TRIFAN
+                return bindMesh(r.packet.data(), h, r.mesh, target, zScale);
+            }
+            if (!runUbo)
+            {
+                for (GLuint *b : {&runUbo, &runIbo})
+                {
+                    gl.GenBuffers(1, b);
+                    gl.BindBuffer(GL_COPY_WRITE_BUFFER, *b);
+                    gl.BufferData(GL_COPY_WRITE_BUFFER, kRunRing, nullptr, GL_STREAM_DRAW);
+                }
+                gl.BindBuffer(GL_COPY_WRITE_BUFFER, 0);
+            }
+            // indices in drawing order, every primitive as a triangle list (same triangles, same last vertex); slots by
+            // first vertex
+            runIndices.clear();
+            runSlots.clear();
+            bool clip = false;
+            uint32_t vertices = 0;
+            for (const RunMember &r : run.members)
+            {
+                const auto &h = *reinterpret_cast<const rwobj::RwObjectHeader *>(r.packet.data() + 16u);
+                const uint32_t type = static_cast<uint32_t>(h.tagLo >> 47) & 7u;
+                const uint32_t n = (h.flags & rwobj::FXd) ? r.mesh.nVerts : h.nVerts, b = r.mesh.first;
+                if (type == 4u)
+                    for (uint32_t i = 0; i + 2u < n; ++i)
+                        runIndices.insert(runIndices.end(), {b + i, b + i + 1u, b + i + 2u});
+                else if (type == 5u)
+                    for (uint32_t i = 1; i + 1u < n; ++i)
+                        runIndices.insert(runIndices.end(), {b, b + i, b + i + 1u});
+                else
+                    for (uint32_t i = 0; i + 2u < n; i += 3u)
+                        runIndices.insert(runIndices.end(), {b + i, b + i + 1u, b + i + 2u});
+                runSlots.push_back(r.slot);
+                clip = clip || (h.flags & rwobj::FNear);
+                vertices += h.nVerts;
+            }
+            std::sort(runSlots.begin(), runSlots.end(), [](const RunSlot &a, const RunSlot &b) { return a.info2[0] < b.info2[0]; });
+            gl.UseProgram(runProgram);
+            const GLintptr slots = ringWrite(runUbo, GL_UNIFORM_BUFFER, runUboHead, runSlots.data(),
+                                             static_cast<GLsizeiptr>(runSlots.size() * sizeof(RunSlot)), paletteAlign,
+                                             static_cast<GLsizeiptr>(kRunSlots * sizeof(RunSlot)));
+            gl.BindBufferRange(GL_UNIFORM_BUFFER, kRunBinding, runUbo, slots, static_cast<GLsizeiptr>(kRunSlots * sizeof(RunSlot)));
+            gl.Uniform1i(runLoc.runCount, static_cast<GLint>(runSlots.size()));
+            bindPalette(run.bones.empty() ? nullptr : run.bones.data(), static_cast<uint32_t>(run.bones.size()));
+            if (!run.lights.empty())
+            {
+                GLint types[kMaxLights];
+                float colour[kMaxLights][4], vec[kMaxLights][4];
+                for (size_t i = 0; i < run.lights.size(); ++i)
+                {
+                    types[i] = static_cast<GLint>(run.lights[i].type);
+                    std::memcpy(colour[i], run.lights[i].colour, 16), std::memcpy(vec[i], run.lights[i].vec, 16);
+                }
+                const GLsizei n = static_cast<GLsizei>(run.lights.size());
+                gl.Uniform1iv(runLoc.type, n, types);
+                gl.Uniform4fv(runLoc.colour, n, &colour[0][0]);
+                gl.Uniform4fv(runLoc.vec, n, &vec[0][0]);
+            }
+            gl.Uniform4fv(runLoc.target, 1, target);
+            gl.Uniform1f(runLoc.zScale, zScale);
+            setClip(clip);
+            gl.BindVertexArray(arenas[run.members[0].mesh.arena].vao);
+            runIndexOffset = ringWrite(runIbo, GL_ELEMENT_ARRAY_BUFFER, runIboHead, runIndices.data(),
+                                       static_cast<GLsizeiptr>(runIndices.size() * sizeof(uint32_t)), 4);
+            runDrawing = true;
+            ++stats.draws;
+            stats.vertices += vertices;
+            ++runDraws;
+            runTokens += run.members.size();
+            mode = GL_TRIANGLES;
+            return static_cast<uint32_t>(runIndices.size());
+        }
+        void runClear(int ri)
+        {
+            runs[ri].members.clear();
+            runs[ri].lights.clear();
+            runs[ri].bones.clear();
         }
     };
-
     ObjectRenderer::ObjectRenderer() : m(std::make_unique<Impl>()) {}
     ObjectRenderer::~ObjectRenderer()
     {
+        if (m->ready || m->drawProgram)
+        {
+            m->freeArenas();
+            for (GLuint *b : {&m->runUbo, &m->runIbo})
+                if (*b)
+                    m->gl.DeleteBuffers(1, b), *b = 0;
+            if (m->runProgram)
+                m->gl.DeleteProgram(m->runProgram), m->runProgram = 0;
+        }
         if (m->ready)
         {
             m->evict();
@@ -948,11 +1324,16 @@ void main() { oColor = vec4(0.0); }
     }
     void ObjectRenderer::endDraw()
     {
-        if (m->clipEnabled)
-            for (GLenum plane : {0x3000u, 0x3001u})
-                m->gl.Disable(plane);
-        m->clipEnabled = false;
+        m->setClip(false);
+        m->runDrawing = false;
     }
+    void ObjectRenderer::draw(uint32_t mode, int32_t count) { m->draw(static_cast<GLenum>(mode), static_cast<GLsizei>(count)); }
+    bool ObjectRenderer::runAdd(int run, const uint8_t *packet, const rwobj::RwObjectHeader &h) { return m->runAdd(run, packet, h); }
+    size_t ObjectRenderer::runSize(int run) const { return m->runs[run].members.size(); }
+    uint32_t ObjectRenderer::bindRun(int run, const float target[4], float zScale, uint32_t &mode) { return m->bindRun(run, target, zScale, mode); }
+    void ObjectRenderer::runClear(int run) { m->runClear(run); }
+    uint32_t ObjectRenderer::runProgram() const { return m->runProgram; }
+    void ObjectRenderer::runStats(uint64_t &draws, uint64_t &tokens) const { draws = m->runDraws, tokens = m->runTokens; }
     const MeshBounds *ObjectRenderer::skinnedBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h)
     {
         const auto *v = reinterpret_cast<const rwobj::RwObjectVertex *>(rwobj::vertexData(packet, h));
