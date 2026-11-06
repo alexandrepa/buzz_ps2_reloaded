@@ -281,6 +281,12 @@ public:
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     void accountCycles(uint32_t cycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
+    // buzz-native (chantier 1, voie V17, rw_wait.cpp): a guest busy-wait loop whose back edge is a checkpoint at pc.
+    // Armed, the next checkpoint reached at pc on ctx, outside an interrupt, hands control back to this scheduler
+    // (once), where the loop is recognised; blockGuestSpin then sleeps until an event is posted or the next deadline,
+    // instead of letting the guest spin, and counts the host time elapsed as EE cycles (false: not now).
+    void armGuestSpin(R5900Context *ctx, uint32_t pc) noexcept;
+    bool blockGuestSpin();
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
     // EE executor and therefore need no host synchronization.
@@ -453,4 +459,8 @@ private:
     mutable std::mutex m_snapshotMutex;
     EeKernelSnapshot m_snapshot;
     uint64_t m_snapshotSequence = 0;
+    R5900Context *m_spinCtx = nullptr; // armGuestSpin
+    uint32_t m_spinPc = 0;
+    uint64_t m_iopBatchCycles = 0;   // PS2X_WAIT_BLOCK=1: EE cycles handed to the IOP at once (0: at every count)
+    uint64_t m_iopPendingCycles = 0; // counted but not handed yet
 };

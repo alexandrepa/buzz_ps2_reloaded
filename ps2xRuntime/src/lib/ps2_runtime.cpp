@@ -13,6 +13,7 @@
 #include "rw/rw_hooks.h"
 #include "rw/rw_textures.h"
 #include "rw/rw_raster.h"
+#include "rw/rw_wait.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
@@ -3131,6 +3132,7 @@ namespace
         buzz::rwhooks::install(runtime); // PS2X_RWGPU=2 (chantier 1, voie V5)
         buzz::rwtextures::install(runtime); // PS2X_RWTEXSTAT=1 (chantier 1, voie V6)
         buzz::rwraster::install(runtime); // PS2X_RWRASTER=1 (chantier 1, voie V14)
+        buzz::rwwait::install(runtime); // PS2X_WAIT_BLOCK=1 (chantier 1, voie V17)
         std::fprintf(stderr, "[buzz] game overrides applied (video ring%s)\n", !ntsc || std::atoi(ntsc) != 0 ? ", NTSC 60 Hz" : "");
     }
 }

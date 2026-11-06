@@ -398,6 +398,7 @@ add_library(ps2_runtime STATIC
     src/lib/rw/rw_hooks.cpp
     src/lib/rw/rw_textures.cpp
     src/lib/rw/rw_raster.cpp
+    src/lib/rw/rw_wait.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/games_database.cpp
