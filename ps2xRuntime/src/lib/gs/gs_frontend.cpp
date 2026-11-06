@@ -957,6 +957,19 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
+    // buzz-native: a group of packets sent as one XGKICK (gs_rw_object.h, PS2X_RWXD): each in turn
+    if (rwobj::isGroup(data, sizeBytes))
+    {
+        for (uint32_t at = 32u; at < sizeBytes;)
+        {
+            const uint32_t bytes = rwobj::gifPacketBytes(data + at, sizeBytes - at);
+            if (!bytes)
+                break;
+            processGIFPacket(data + at, bytes);
+            at += bytes;
+        }
+        return;
+    }
     if (g_gsCaptureArmed.load(std::memory_order_relaxed))
     {
         // a token (PS2X_RWGPU=2) recorded as the object it stands for: replayable without the guest meshes

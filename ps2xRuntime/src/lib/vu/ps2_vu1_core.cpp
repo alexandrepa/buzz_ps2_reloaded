@@ -10,6 +10,11 @@ namespace buzz { std::atomic<uint64_t> g_vu1Pairs{0}; std::atomic<uint64_t> g_vu
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+
+// rw_native.cpp: the VU1 runs runRwNative declined, counted by entry (voie V16)
+void rwNativeLeftOnVu(const uint8_t *vuCode, uint32_t codeSize, uint32_t startPC, bool continuation, uint32_t itop, uint64_t ns);
+// rw_native.cpp: where the VU1 had stopped before an MSCAL (a G3xd marker resumes its batches there)
+extern thread_local uint32_t g_rwNativeStopPc;
 #include "ps2_vu1_jit.h"
 
 #include <algorithm>
@@ -1880,6 +1885,7 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
                              uint32_t maxCycles)
 {
     resetScheduler();
+    g_rwNativeStopPc = m_state.pc;
     m_state.pc = startPC & microAddressMask();
     m_state.ebit = false;
     m_state.haltAfterDelaySlot = false;
@@ -1923,7 +1929,11 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
         m_buzzTrace = std::fopen(name, "wb");
     }
     FILE *snap = snapshotBegin(vuCode, codeSize, vuData, dataSize, startPC, top, itop, maxCycles, false);
+    const auto leftStart = std::chrono::steady_clock::now();
     runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+    if (m_unit == Unit::VU1)
+        rwNativeLeftOnVu(vuCode, codeSize, startPC & microAddressMask(), false, itop,
+                         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - leftStart).count()));
     snapshotEnd(snap, vuData, dataSize);
     if (dump)
     {
@@ -1948,8 +1958,13 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     m_state.stoppedByT = false;
     if (runRwNative(vuCode, codeSize, vuData, dataSize, gs, memory, m_state.pc, top, itop, maxCycles))
         return;
+    const uint32_t resumePc = m_state.pc;
     FILE *snap = snapshotBegin(vuCode, codeSize, vuData, dataSize, m_state.pc, top, itop, maxCycles, true);
+    const auto leftStart = std::chrono::steady_clock::now();
     runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+    if (m_unit == Unit::VU1)
+        rwNativeLeftOnVu(vuCode, codeSize, resumePc, true, itop,
+                         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - leftStart).count()));
     snapshotEnd(snap, vuData, dataSize);
 }
 

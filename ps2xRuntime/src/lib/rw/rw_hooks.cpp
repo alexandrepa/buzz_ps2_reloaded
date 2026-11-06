@@ -44,10 +44,13 @@ namespace
     std::unordered_map<uint64_t, uint32_t> g_seen; // (resource entry, chain) -> mesh, 0: not decoded
     std::atomic<uint64_t> g_found{0}, g_missed{0};
     uint32_t g_meshes = 0, g_failed = 0;
+    uint32_t g_bridgePc = 0; // the bridge callback being run (reports)
     bool g_skin = false; // PS2X_RWSKIN=1: Skin layout meshes too (skinned tokens), never marked
+    bool g_xd = false;   // PS2X_RWXD=1: Xd layout meshes too (G3xd tokens, rw_native)
 
     // PS2X_RWGPU=3
     constexpr uint32_t kMeshBridge = 0x003be358u, kMatfxBridge = 0x003963a8u, kUvaBridge = 0x00396cd0u; // rw_trace_format.h
+    constexpr uint32_t kXdBridge = 0x0039be30u; // RpPDS_G3x_Gem_MeshPS2AllBridgeCallBack: the G3xd meshes (PS2X_RWXD)
     int g_tokenMode = 0; // 1: markers, 2: verify (the call stays)
     // instance data (DMA chain) -> its mesh when the bridges that call it are GenericPER ones, 0 for good once a Uva
     // bridge calls it too (its Matfx pass reads the UVs the Uva pass animated in VU memory); under g_mutex
@@ -104,6 +107,7 @@ namespace
     // the mesh of the resource entry (decoded the first time), 0 if not in the Generic layout (or Skin, PS2X_RWSKIN=1);
     // chain: its instance data; skinned: in the Skin layout
     std::unordered_map<uint32_t, bool> g_skinned; // mesh -> Skin layout (EE thread)
+    std::unordered_map<uint32_t, bool> g_xdMeshes; // mesh -> Xd layout (EE thread)
     uint32_t registerEntry(const Mem &m, uint32_t entry, uint32_t &chain, bool &skinned)
     {
         skinned = false;
@@ -118,14 +122,19 @@ namespace
         }
         static thread_local buzz::rwmesh::Mesh decoded;
         const bool ok = g_bytes < kBudget && buzz::rwmesh::decode([&](uint32_t a, uint32_t n) { return m.at(a, n); }, chain, decoded) &&
-                        (decoded.layout == buzz::rwmesh::Layout::Generic || (g_skin && decoded.layout == buzz::rwmesh::Layout::Skin));
+                        (decoded.layout == buzz::rwmesh::Layout::Generic || (g_skin && decoded.layout == buzz::rwmesh::Layout::Skin) ||
+                         (g_xd && decoded.layout == buzz::rwmesh::Layout::Xd));
         if (!ok)
         {
             g_seen[key] = 0;
             ++g_failed;
+            if (g_failed <= 16u)
+                std::fprintf(stderr, "[rwhooks] mesh not decoded (bridge %08x, chain %08x): %s\n", g_bridgePc, chain,
+                             buzz::rwmesh::g_refused[0] ? buzz::rwmesh::g_refused : "chain");
+            buzz::rwmesh::g_refused[0] = 0;
             return 0;
         }
-        skinned = decoded.layout == buzz::rwmesh::Layout::Skin;
+        skinned = decoded.layout == buzz::rwmesh::Layout::Skin || decoded.layout == buzz::rwmesh::Layout::Xd;
         ++g_meshes;
         std::unique_lock<std::shared_mutex> lock(g_mutex);
         std::vector<rwobj::MeshBatch> batches;
@@ -141,7 +150,7 @@ namespace
             }
             const uint32_t id = static_cast<uint32_t>(g_entries.size());
             g_byXyz.emplace(rwobj::xyzHash(reinterpret_cast<const uint8_t *>(e.verts.data()), b.count, sizeof(rwobj::RwObjectVertex)), id);
-            rwobj::MeshBatch mb{id, b.count, {3.4e38f, 3.4e38f, 3.4e38f}, {-3.4e38f, -3.4e38f, -3.4e38f}};
+            rwobj::MeshBatch mb{id, b.count, {3.4e38f, 3.4e38f, 3.4e38f}, {-3.4e38f, -3.4e38f, -3.4e38f}, b.mscal};
             for (const rwobj::RwObjectVertex &v : e.verts)
                 for (int i = 0; i < 3; ++i)
                     mb.lo[i] = std::min(mb.lo[i], v.pos[i]), mb.hi[i] = std::max(mb.hi[i], v.pos[i]);
@@ -152,6 +161,10 @@ namespace
         g_seen[key] = mesh;
         if (skinned)
             g_skinned[mesh] = true;
+        if (decoded.layout == buzz::rwmesh::Layout::Xd)
+        {
+            g_xdMeshes[mesh] = true;
+        }
         return mesh;
     }
 
@@ -229,6 +242,7 @@ namespace
         const PS2Runtime::RecompiledFunction original = it->second;
         const Mem m{rdram, g_rt->memory().getScratchpad()};
         const uint32_t pipeData = getRegU32(ctx, 4);
+        g_bridgePc = pc;
         uint32_t mesh = 0, chain = 0;
         bool skinned = false;
         if (const uint32_t ref = m.r32(pipeData + 0x30))
@@ -240,7 +254,10 @@ namespace
             original(rdram, ctx, runtime);
             return;
         }
+        // PS2X_RWXD=1: a G3xd mesh's instance data is marked too (rw_native resumes its program at each batch)
+        const bool xdMarked = g_xd && pc == kXdBridge && mesh && g_xdMeshes.count(mesh);
         const TokenReason why = pc == kUvaBridge                            ? TUva
+                                : xdMarked                                       ? TMarked
                                 : (pc != kMeshBridge && pc != kMatfxBridge) || skinned ? TBridge
                                 : !mesh                                          ? TUnknown
                                                                                  : TMarked;
@@ -280,7 +297,8 @@ namespace buzz::rwhooks
         rwobj::g_findMesh = &findMesh;
         rwobj::g_mesh = &mesh;
         g_skin = std::getenv("PS2X_RWSKIN") && std::atoi(std::getenv("PS2X_RWSKIN")) != 0;
-        if (g_skin)
+        g_xd = std::getenv("PS2X_RWXD") && std::atoi(std::getenv("PS2X_RWXD")) != 0;
+        if (g_skin || g_xd)
             rwobj::g_meshSkin = &meshSkin;
         if (std::atoi(env) >= 3)
         {

@@ -20,7 +20,8 @@
 // the skinning, blended here (or in rw/rw_render.cpp's shader) by the weights of g_meshSkin. An environment map pass
 // (FEnv, G3_GemGenericPER's second pass, PS2X_RWGEM=1) adds one RwObjectEnv after the lights and bones; a batch that
 // crosses a w plane (FNear, PS2X_RWNEAR=1) one RwObjectPlanes after that; G3_UvaPER's UV transform (FUva,
-// PS2X_RWUVA=1) one RwObjectUva after that.
+// PS2X_RWUVA=1) one RwObjectUva after that; a G3xd pass (FXd, A4DSkinGenericPER / A4DSkinGemPER, PS2X_RWXD=1) one
+// RwObjectXd after that.
 // The frontend recognises it by the tag and the magic, and draws the batch as the packet would (gs_frontend.cpp): the
 // vertex stage below (on the CPU) or g_vertexStage (the GPU one of rw/rw_render.cpp, tools/rwcap/rwrender).
 namespace rwobj
@@ -40,6 +41,10 @@ namespace rwobj
         FNear = 64u, // with FClip: some vertices are outside the w planes (near, far) of the clip volume, as the VU1's
                      // test |a * w + b| <= w (RwObjectPlanes): the GPU (gl_ClipDistance) or triangles() cuts them in w
         FUva = 128u, // G3_UvaPER's UV pass: uv = row 2 + row 0 * u + row 1 * v (RwObjectUva) on the mesh's UVs
+        FXd = 256u,  // a G3xd pass (rw_native's xdGenericPass2 / xdGemPass2): with FSkin, the palette of rows 721 + offset
+                     // and the bone count of xdSkin(); A4D lighting (RwObjectXd), z from rows 2 and 3, XYZF's F and the
+                     // strip's ADC from the position's raw w (pos[3] of the vertex, rw_mesh's Xd layout)
+        FXdEnv = 512u, // with FXd: A4DSkinGemPER's environment map pass (RwObjectXd's env rows)
     };
     enum LightType : uint32_t
     {
@@ -94,6 +99,22 @@ namespace rwobj
     {
         float row[3][4];
     };
+    // FXd: the A4D lighting of the G3xd passes, in 1/128 steps of the colour (the VU1 keeps it in floats biased by
+    // 65536, whose low 8 bits the GS takes): colour = min(base + sum over the 4 lights of floor(-light * min(N.L, 0)),
+    // cap), N.L of light l = rows[0][l] * n.x + rows[1][l] * n.y + rows[2][l] * n.z; byte = colour & 255. FXdEnv: U =
+    // n.envU.xyz - envU.w, V = n.envV.xyz - envV.w, ST = (U, V) * q, colour = min(floor(envK + base colour * envA), cap)
+    struct alignas(16) RwObjectXd
+    {
+        float base[4];      // vf20 - 65536, times 128
+        float light[4][4];  // per light, its colour row (q996 + l, times c.z) times 128
+        float cap[4];       // vf19 - 65536, times 128
+        float rows[3][4];   // q1004..q1006
+        float envU[4], envV[4];
+        float envK[4];
+        float envA;
+        uint32_t maxBones;  // xdSkin's bone count (row 724's flags)
+        uint32_t pad[2];
+    };
     static_assert(sizeof(RwObjectHeader) == 144u && sizeof(RwObjectLight) == 48u && sizeof(RwObjectVertex) == 64u, "layout");
 
     inline uint32_t packetBytes(uint32_t nVerts, uint32_t nLights, uint16_t flags = 0, uint32_t bones = 0)
@@ -103,6 +124,7 @@ namespace rwobj
                ((flags & FEnv) ? static_cast<uint32_t>(sizeof(RwObjectEnv)) : 0u) +
                ((flags & FNear) ? static_cast<uint32_t>(sizeof(RwObjectPlanes)) : 0u) +
                ((flags & FUva) ? static_cast<uint32_t>(sizeof(RwObjectUva)) : 0u) +
+               ((flags & FXd) ? static_cast<uint32_t>(sizeof(RwObjectXd)) : 0u) +
                ((flags & FMesh) ? 0u : nVerts * static_cast<uint32_t>(sizeof(RwObjectVertex)));
     }
 
@@ -122,6 +144,7 @@ namespace rwobj
     {
         uint32_t source, nVerts;
         float lo[3], hi[3];
+        uint32_t mscal = ~0u; // the batch starts the program (MSCAL / MSCALF at this address, the G3xd setup), else ~0u
     };
     constexpr uint32_t kTokenMscal = 0x8000u, kTokenVerify = 0x4000u;
     inline const MeshBatch *(*g_meshBatches)(uint32_t mesh, uint32_t &count) = nullptr; // vertices: g_mesh
@@ -147,6 +170,41 @@ namespace rwobj
         std::memcpy(packet, &lo, 8);
         std::memcpy(packet + 8, &hi, 8);
     }
+    // a group of GIF packets sent as one (rw_native's A4DSkinGemPER tokens, one XGKICK of the VU1 program: registers,
+    // base pass, registers, environment map pass): a NOP carrier of one qword "RWGR", then the packets, each ending
+    // at its EOP; the frontend processes them in turn. groupBytes: of n packets of bytes[i]
+    constexpr uint32_t kGroupMagic = 0x52475752u; // "RWGR"
+    inline void writeGroupHeader(uint8_t *packet)
+    {
+        writeCarrierTag(packet, 32u);
+        const uint32_t q[4] = {kGroupMagic, 0u, 0u, 0u};
+        std::memcpy(packet + 16, q, 16);
+    }
+    inline bool isGroup(const uint8_t *packet, uint32_t bytes)
+    {
+        if (bytes < 48u)
+            return false;
+        uint64_t lo, hi;
+        uint32_t magic;
+        std::memcpy(&lo, packet, 8), std::memcpy(&hi, packet + 8, 8), std::memcpy(&magic, packet + 16, 4);
+        return lo == (1ull | (1ull << 15) | (1ull << 60)) && hi == 0xFull && magic == kGroupMagic;
+    }
+    // bytes of the GIF packet at data (its tags up to EOP), at most max; 0 if malformed
+    inline uint32_t gifPacketBytes(const uint8_t *data, uint32_t max)
+    {
+        uint32_t at = 0;
+        while (at + 16u <= max)
+        {
+            uint64_t lo;
+            std::memcpy(&lo, data + at, 8);
+            const uint32_t nloop = static_cast<uint32_t>(lo & 0x7FFFu), flg = static_cast<uint32_t>((lo >> 58) & 3u);
+            const uint32_t nreg = ((lo >> 60) & 0xFu) ? static_cast<uint32_t>((lo >> 60) & 0xFu) : 16u;
+            at += 16u * (1u + (flg == 0u ? nloop * nreg : flg == 1u ? (nloop * nreg + 1u) / 2u : nloop));
+            if ((lo >> 15) & 1u)
+                return at <= max ? at : 0u;
+        }
+        return 0u;
+    }
     inline const RwObjectHeader *match(const uint8_t *packet, uint32_t bytes)
     {
         if (bytes < 16u + sizeof(RwObjectHeader))
@@ -169,7 +227,8 @@ namespace rwobj
         if (h.flags & FMesh)
             return g_mesh ? reinterpret_cast<const uint8_t *>(g_mesh(h.source, h.nVerts)) : nullptr;
         return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) + ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) +
-               ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u) + ((h.flags & FUva) ? sizeof(RwObjectUva) : 0u);
+               ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u) + ((h.flags & FUva) ? sizeof(RwObjectUva) : 0u) +
+               ((h.flags & FXd) ? sizeof(RwObjectXd) : 0u);
     }
     inline const RwObjectBone *bones(const uint8_t *packet, const RwObjectHeader &h)
     {
@@ -201,6 +260,88 @@ namespace rwobj
                                                      ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
                                                      ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) + ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u));
     }
+    // FXd: the G3xd pass's constants (nullptr without the flag)
+    inline const RwObjectXd *xd(const uint8_t *packet, const RwObjectHeader &h)
+    {
+        if (!(h.flags & FXd))
+            return nullptr;
+        return reinterpret_cast<const RwObjectXd *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) +
+                                                    ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
+                                                    ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) + ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u) +
+                                                    ((h.flags & FUva) ? sizeof(RwObjectUva) : 0u));
+    }
+    // the bone count the G3xd skinning pass (rw_native's skinPass) uses for a vertex: maxBones for the batch's first,
+    // else the highest bone after the first whose offset (low 16 bits of its weight) is not 0, at most maxBones
+    inline int xdBones(const float w[4], uint32_t maxBones, bool first)
+    {
+        if (first)
+            return static_cast<int>(maxBones);
+        for (int b = static_cast<int>(maxBones); b > 1; --b)
+        {
+            uint32_t raw;
+            std::memcpy(&raw, &w[b - 1], 4);
+            if (raw & 0xFFFFu)
+                return b;
+        }
+        return 1;
+    }
+    // the G3xd skinning of a vertex (rw_native's skinPass, same order of operations): one bone as is, else the
+    // rows of its bones blended by their weights from the last to the first
+    inline void xdSkin(const RwObjectBone *palette, const float w[4], uint32_t maxBones, bool first, RwObjectVertex &v)
+    {
+        const int nb = xdBones(w, maxBones, first);
+        const auto bone = [&](int b) -> const RwObjectBone &
+        {
+            uint32_t raw;
+            std::memcpy(&raw, &w[b], 4);
+            return palette[(raw & 0x3FFu) >> 2];
+        };
+        float rows[4][3];
+        for (int r = 0; r < 4; ++r)
+            for (int i = 0; i < 3; ++i)
+            {
+                if (nb == 1)
+                {
+                    rows[r][i] = bone(0).row[r][i];
+                    continue;
+                }
+                float acc = bone(nb - 1).row[r][i] * w[nb - 1];
+                for (int b = nb - 2; b >= 1; --b)
+                    acc = bone(b).row[r][i] * w[b] + acc;
+                rows[r][i] = bone(0).row[r][i] * w[0] + acc;
+            }
+        float p[3], n[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            p[i] = ((rows[3][i] + rows[0][i] * v.pos[0]) + rows[1][i] * v.pos[1]) + rows[2][i] * v.pos[2];
+            n[i] = (rows[0][i] * v.nrm[0] + rows[1][i] * v.nrm[1]) + rows[2][i] * v.nrm[2];
+        }
+        std::memcpy(v.pos, p, sizeof(p));
+        std::memcpy(v.nrm, n, sizeof(n));
+    }
+    // FXd: a vertex's raw w (the strip's ADC in bit 15, XYZF's F in bits 4..11)
+    inline uint32_t xdW(const RwObjectVertex &v)
+    {
+        uint32_t w;
+        std::memcpy(&w, &v.pos[3], 4);
+        return w;
+    }
+    // FXd: the colour lanes of a vertex in 1/128 steps (RwObjectXd), base pass and environment map pass
+    inline void xdColour(const RwObjectXd &x, const float n[3], float base[4], float envColour[4])
+    {
+        float dots[4];
+        for (int l = 0; l < 4; ++l)
+            dots[l] = std::min((x.rows[0][l] * n[0] + x.rows[1][l] * n[1]) + x.rows[2][l] * n[2], 0.0f);
+        for (int i = 0; i < 4; ++i)
+        {
+            float c = x.base[i];
+            for (int l = 0; l < 4; ++l)
+                c += std::floor(-x.light[l][i] * dots[l]);
+            base[i] = std::min(c, x.cap[i]);
+            envColour[i] = std::min(std::floor(x.envK[i] + base[i] * x.envA), x.cap[i]);
+        }
+    }
+
     // G3_SkinUvaPER's skinning of a vertex (rw_native's skinGeneric, same order of operations): the rows of its 4 bones
     // blended by its weights from x to w, then position = row 3 + x * row 0 + y * row 1 + z * row 2 (normal: no row 3)
     inline void skin(const RwObjectBone *palette, const float w[4], RwObjectVertex &v, bool normal)
@@ -248,12 +389,46 @@ namespace rwobj
         const RwObjectEnv *ev = env(packet, h);
         const RwObjectPlanes *wp = planes(packet, h);
         const RwObjectUva *ua = uva(packet, h);
+        const RwObjectXd *xp = xd(packet, h);
         const auto toInt = [](float v, float scale)
         {
             const double s = static_cast<double>(v) * scale;
             return s >= 2147483647.0 ? INT32_MAX : s <= -2147483648.0 ? INT32_MIN : static_cast<int32_t>(s);
         };
-        for (uint32_t k = first; k < h.nVerts; ++k)
+        for (uint32_t k = first; k < h.nVerts && xp; ++k)
+        {
+            // FXd (rw_native's xdGenericPass2 / xdGemPass2)
+            RwObjectVertex in;
+            std::memcpy(&in, at + k * sizeof(in), sizeof(in));
+            if (skinW)
+                xdSkin(bones(packet, h), skinW + 4u * k, xp->maxBones, k == 0u, in);
+            float base[4], envColour[4];
+            xdColour(*xp, in.nrm, base, envColour);
+            const bool envPass = (h.flags & FXdEnv) != 0u;
+            const float *c = envPass ? envColour : base;
+            float v[4];
+            for (int i = 0; i < 4; ++i)
+                v[i] = ((h.m[3][i] + h.m[0][i] * in.pos[0]) + h.m[1][i] * in.pos[1]) + h.m[2][i] * in.pos[2];
+            v[2] = h.m[3][2] + h.m[2][2] * in.pos[2];
+            const float q = v[3] != 0.0f ? 1.0f / v[3] : 3.4e38f;
+            GSVertex &o = verts[k - first];
+            o.x = static_cast<float>(static_cast<uint16_t>(toInt(v[0] * q + h.off[0], 16.0f))) / 16.0f;
+            o.y = static_cast<float>(static_cast<uint16_t>(toInt(v[1] * q + h.off[1], 16.0f))) / 16.0f;
+            o.z = static_cast<double>((static_cast<uint32_t>(toInt(v[2] * q + h.off[2], 16.0f)) >> 4) & 0xFFFFFFu);
+            o.fog = static_cast<uint8_t>((xdW(in) >> 4) & 0xFFu);
+            o.r = static_cast<uint8_t>(toInt(c[0], 1.0f)), o.g = static_cast<uint8_t>(toInt(c[1], 1.0f));
+            o.b = static_cast<uint8_t>(toInt(c[2], 1.0f)), o.a = static_cast<uint8_t>(toInt(c[3], 1.0f));
+            if (envPass)
+            {
+                const float u = ((in.nrm[0] * xp->envU[0] + in.nrm[2] * xp->envU[2]) + in.nrm[1] * xp->envU[1]) - xp->envU[3];
+                const float t = ((in.nrm[0] * xp->envV[0] + in.nrm[1] * xp->envV[1]) + in.nrm[2] * xp->envV[2]) - xp->envV[3];
+                o.s = u * q, o.t = t * q;
+            }
+            else
+                o.s = in.uv[0] * q, o.t = in.uv[1] * q;
+            o.q = q;
+        }
+        for (uint32_t k = first; k < h.nVerts && !xp; ++k)
         {
             RwObjectVertex in;
             std::memcpy(&in, at + k * sizeof(in), sizeof(in));
@@ -361,6 +536,7 @@ namespace rwobj
         RwObjectHeader e = h;
         e.flags = static_cast<uint16_t>(h.flags & ~(FMesh | FSkin));
         e.source = e.bones = 0;
+        const RwObjectXd *xp = xd(packet, h);
         const uint32_t bytes = packetBytes(h.nVerts, h.nLights, e.flags);
         out.resize(bytes);
         writeCarrierTag(out.data(), bytes);
@@ -372,11 +548,19 @@ namespace rwobj
             std::memcpy(const_cast<RwObjectPlanes *>(planes(out.data(), e)), wp, sizeof(RwObjectPlanes));
         if (const RwObjectUva *ua = uva(packet, h))
             std::memcpy(const_cast<RwObjectUva *>(uva(out.data(), e)), ua, sizeof(RwObjectUva));
+        if (xp)
+            std::memcpy(const_cast<RwObjectXd *>(xd(out.data(), e)), xp, sizeof(RwObjectXd));
         auto *o = reinterpret_cast<RwObjectVertex *>(const_cast<uint8_t *>(vertexData(out.data(), e)));
         const bool lit = (h.flags & FLit) != 0u;
         for (uint32_t k = 0; k < h.nVerts; ++k)
         {
             o[k] = v[k];
+            if (xp)
+            {
+                if (skinW)
+                    xdSkin(bones(packet, h), skinW + 4u * k, xp->maxBones, k == 0u, o[k]);
+                continue;
+            }
             if (skinW)
                 skin(bones(packet, h), skinW + 4u * k, o[k], lit);
             if (!lit)
@@ -479,8 +663,12 @@ namespace rwobj
             const float w = 1.0f / v.q;
             return !wp || std::fabs(wp->a * w + wp->b) <= w;
         };
+        // FXd: no triangle ends at a vertex with the ADC (vertices() gives every vertex: n is the batch's)
+        const auto *xv = (h.flags & FXd) && packet && n == h.nVerts ? reinterpret_cast<const RwObjectVertex *>(vertexData(packet, h)) : nullptr;
         for (uint32_t k = 2; k < n; k += type == GS_PRIM_TRIANGLE ? 3u : 1u)
         {
+            if (xv && (xdW(xv[k]) & 0x8000u))
+                continue;
             const GSVertex &a = verts[type == GS_PRIM_TRIFAN ? 0u : k - 2u], &b = verts[k - 1u], &c = verts[k];
             if ((h.flags & FNear) && !(inW(a) && inW(b) && inW(c)))
             {

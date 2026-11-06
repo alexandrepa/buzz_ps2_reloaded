@@ -23,6 +23,7 @@
 #include "runtime/gs/gs_rw_object.h"
 
 #include "runtime/ps2_simd.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -33,6 +34,9 @@
 #include <limits>
 #include <unordered_map>
 #include <vector>
+
+// ps2_vu1_core.cpp sets it in execute(), before the MSCAL replaces the pc (defined below)
+extern thread_local uint32_t g_rwNativeStopPc;
 
 namespace
 {
@@ -270,6 +274,9 @@ namespace
         }
     } g_skinStats;
 
+    void xdReport();
+    bool xdWanted();
+    void xdTokenReport();
     void report()
     {
         // PS2X_RWNATIVE_REPORT=seconds between the count lines (default 10, 0: after every batch)
@@ -297,6 +304,9 @@ namespace
                      static_cast<unsigned long long>(g_stats.xdPass2.load()), static_cast<unsigned long long>(g_stats.xdMismatched.load()));
         if (g_skinStats.tokens.load() || g_skinStats.unknown.load())
             g_skinStats.print();
+        xdReport();
+        if (xdWanted())
+            xdTokenReport();
         std::fprintf(stderr, "[rwnative] GemGenericPER drawn=%llu culled=%llu fallback=%llu verified=%llu mismatched=%llu\n",
                      static_cast<unsigned long long>(g_stats.gemDrawn.load()), static_cast<unsigned long long>(g_stats.gemCulled.load()),
                      static_cast<unsigned long long>(g_stats.gemFallback.load()), static_cast<unsigned long long>(g_stats.gemVerified.load()),
@@ -773,6 +783,53 @@ namespace
         return 1;
     }
 
+    // V16: the G3xd batches by second pass (0 A4DSkinGenericPER, 1 A4DSkinGemPER, 2 neither) and by path (0 native,
+    // 1 no native pass, 2 fog vi11, 3 generic culling vi12, 4 Gem culling: native), batches and vertices; those with an
+    // ADC in a position's w; the highest palette row and bone count seen
+    struct XdStats
+    {
+        std::atomic<uint64_t> batches[3][5]{}, verts[3][5]{}, adc{0}, adcVerts{0}, maxRow{0}, bones[5]{};
+    } g_xdStats;
+    void xdCount(const uint8_t *d, uint32_t top, uint32_t itop, int kind, int path)
+    {
+        g_xdStats.batches[kind][path].fetch_add(1, std::memory_order_relaxed);
+        g_xdStats.verts[kind][path].fetch_add(itop, std::memory_order_relaxed);
+        bool adc = false;
+        uint32_t maxRow = 0;
+        for (uint32_t k = 0; k < itop; ++k)
+        {
+            const uint32_t v = (top + 4u * k) & 0x3FFu;
+            uint32_t w, idx[4];
+            std::memcpy(&w, d + v * 16u + 12u, 4);
+            std::memcpy(idx, d + ((v + 3u) & 0x3FFu) * 16u, 16);
+            adc = adc || (w & 0x8000u) != 0u;
+            for (int b = 0; b < 4; ++b)
+                maxRow = std::max(maxRow, idx[b] & 0xFFFFu);
+        }
+        if (adc)
+            g_xdStats.adc.fetch_add(1, std::memory_order_relaxed), g_xdStats.adcVerts.fetch_add(itop, std::memory_order_relaxed);
+        if (maxRow > g_xdStats.maxRow.load(std::memory_order_relaxed))
+            g_xdStats.maxRow.store(maxRow, std::memory_order_relaxed);
+        const uint32_t *flags = reinterpret_cast<const uint32_t *>(d + 724u * 16u);
+        g_xdStats.bones[(flags[3] & 0xFFFFu) ? 4 : (flags[2] & 0xFFFFu) ? 3 : (flags[1] & 0xFFFFu) ? 2 : 1].fetch_add(1, std::memory_order_relaxed);
+    }
+    void xdReport()
+    {
+        char line[640];
+        int n = 0;
+        const char *kinds[3] = {"generic", "gem", "other"}, *paths[5] = {"native", "nopass", "fog", "cull", "gemcull"};
+        for (int k = 0; k < 3; ++k)
+            for (int p = 0; p < 5; ++p)
+                if (const uint64_t b = g_xdStats.batches[k][p].load())
+                    n += std::snprintf(line + n, sizeof(line) - n, " %s/%s=%llu/%llu", kinds[k], paths[p], static_cast<unsigned long long>(b),
+                                       static_cast<unsigned long long>(g_xdStats.verts[k][p].load()));
+        std::fprintf(stderr, "[rwnative] xd batches (kind/path=batches/vertices):%s | with ADC %llu/%llu | max row %llu | max bones 1..4: %llu %llu %llu %llu\n", line,
+                     static_cast<unsigned long long>(g_xdStats.adc.load()), static_cast<unsigned long long>(g_xdStats.adcVerts.load()),
+                     static_cast<unsigned long long>(g_xdStats.maxRow.load()), static_cast<unsigned long long>(g_xdStats.bones[1].load()),
+                     static_cast<unsigned long long>(g_xdStats.bones[2].load()), static_cast<unsigned long long>(g_xdStats.bones[3].load()),
+                     static_cast<unsigned long long>(g_xdStats.bones[4].load()));
+    }
+
     // outPos / outNrm: the xyz the pass writes over qwords 0 and 2 of each vertex
     void skinPass(const uint8_t *d, uint32_t top, uint32_t itop, V *outPos, V *outNrm)
     {
@@ -1037,6 +1094,356 @@ namespace
         float f[4];
         _mm_storeu_ps(f, v);
         std::memcpy(d + (q & 0x3FFu) * 16u, f, 12);
+    }
+}
+
+namespace
+{
+    // PS2X_RWXD=1 (voie V16): the whole G3xd batches (A4DSkinGenericPER, A4DSkinGemPER without fog) of a guest mesh in
+    // the Xd layout (rw/rw_mesh.h) as skinned tokens (gs_rw_object.h, FXd): the bone palette of rows 721 + offset, the
+    // A4D lighting constants and the projection registers vf28..vf31, vf2 the setup left; skinning, lighting and
+    // projection in the vertex stage (rw/rw_render.cpp, or rwobj::vertices on the CPU). A4DSkinGemPER's batch is
+    // two objects, each after the A+D registers of its pass (the setup's header in the packet buffer, q982..q984).
+    bool xdWanted()
+    {
+        static const bool s_on = std::getenv("PS2X_RWXD") && std::atoi(std::getenv("PS2X_RWXD")) != 0;
+        return s_on;
+    }
+
+    // why a G3xd batch is not a token
+    enum XdTokenReason { XdToken, XdUnknown, XdDiffer, XdPalette, XdTag, XdCull, XdKick, XdWrap, XdCulled, XdProgram, kXdReasons };
+    const char *kXdReasonNames[kXdReasons] = {"tokens", "unknown-mesh", "fields-differ", "palette", "tag", "straddling", "kick", "wrap", "culled", "program"};
+    struct XdTokenStats
+    {
+        std::atomic<uint64_t> batches[kXdReasons]{}, verts[kXdReasons]{}, verified{0}, verifyBad{0}, markers{0}, markerRun{0};
+        double verifyMax = 0;
+    } g_xdTokens;
+    void xdTokenCount(XdTokenReason r, uint32_t n)
+    {
+        g_xdTokens.batches[r].fetch_add(1, std::memory_order_relaxed);
+        g_xdTokens.verts[r].fetch_add(n, std::memory_order_relaxed);
+    }
+    void xdTokenReport()
+    {
+        char line[512];
+        int n = 0;
+        for (int i = 0; i < kXdReasons; ++i)
+            n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu/%llu", kXdReasonNames[i], static_cast<unsigned long long>(g_xdTokens.batches[i].load()),
+                               static_cast<unsigned long long>(g_xdTokens.verts[i].load()));
+        std::fprintf(stderr, "[rwnative] PS2X_RWXD (batches/vertices):%s | markers %llu, batches run from them %llu | verify: %llu ok, %llu differ, max error %g\n", line,
+                     static_cast<unsigned long long>(g_xdTokens.markers.load()), static_cast<unsigned long long>(g_xdTokens.markerRun.load()),
+                     static_cast<unsigned long long>(g_xdTokens.verified.load()), static_cast<unsigned long long>(g_xdTokens.verifyBad.load()),
+                     g_xdTokens.verifyMax);
+    }
+
+    // the A+D registers at qword q (a PACKED tag with NLOOP * NREG = 2, then its 2 qwords) as a GIF packet with EOP
+    bool xdRegisters(const uint8_t *d, uint32_t q, std::vector<uint8_t> &out)
+    {
+        if (q + 3u > 1024u)
+            return false;
+        uint64_t lo;
+        std::memcpy(&lo, d + q * 16u, 8);
+        const uint32_t nloop = static_cast<uint32_t>(lo & 0x7FFFu), flg = static_cast<uint32_t>((lo >> 58) & 3u);
+        const uint32_t nreg = static_cast<uint32_t>((lo >> 60) & 0xFu) ? static_cast<uint32_t>((lo >> 60) & 0xFu) : 16u;
+        if (flg != 0u || nloop * nreg != 2u)
+            return false;
+        out.assign(d + q * 16u, d + q * 16u + 48u);
+        lo |= 1ull << 15;
+        std::memcpy(out.data(), &lo, 8);
+        return true;
+    }
+
+    // the token of a G3xd batch of n vertices of mesh source with bones palette entries, its strip tag at qword tagQ
+    // (NLOOP set to n, EOP): the lighting as xdGenericPass2 / xdGemPass2 compute it (VU rounding mode set by the
+    // caller); env: A4DSkinGemPER's environment map pass. False if the tag does not set PRIM.
+    bool xdToken(const uint8_t *d, uint32_t source, uint32_t n, uint32_t bones, uint32_t tagQ, const V *m, V vf2, bool env,
+                 std::vector<uint8_t> &o)
+    {
+        uint64_t tag[2];
+        std::memcpy(tag, d + tagQ * 16u, 16);
+        if (!((tag[0] >> 46) & 1u))
+            return false;
+        tag[0] = (tag[0] & ~0xFFFFull) | 0x8000u | (n & 0x7FFFu);
+        const uint16_t flags = static_cast<uint16_t>(rwobj::FMesh | rwobj::FSkin | rwobj::FXd | (env ? rwobj::FXdEnv : 0u));
+        const uint32_t bytes = rwobj::packetBytes(n, 0u, flags, bones);
+        o.assign(bytes, 0u);
+        rwobj::writeCarrierTag(o.data(), bytes);
+        rwobj::RwObjectHeader h{};
+        h.magic = rwobj::kMagic;
+        h.version = rwobj::kVersion;
+        h.nVerts = n;
+        h.flags = flags;
+        h.source = source;
+        h.bones = bones;
+        h.tagLo = tag[0], h.tagHi = tag[1];
+        for (int r = 0; r < 4; ++r)
+            _mm_storeu_ps(h.m[r], m[r]);
+        _mm_storeu_ps(h.off, vf2);
+        std::memcpy(o.data() + 16u, &h, sizeof(h));
+        std::memcpy(o.data() + 16u + sizeof(h), d + 721u * 16u, bones * sizeof(rwobj::RwObjectBone));
+        rwobj::RwObjectXd x{};
+        // the constants of the lighting (0xb28.., 0xbf0..: the same in both programs)
+        const V one = _mm_set1_ps(1.0f);
+        const V vf18 = mul(ld(d, 1020u), _mm_set1_ps(0.0078125f));
+        const V vf19in = ld(d, 1019u);
+        const V vf16 = mul(vf19in, bc(vf18, 0)), vf17 = mul(vf19in, bc(vf18, 2));
+        const V bias = _mm_set1_ps(65536.0f);
+        const V cap = madd(vf19in, _mm_set1_ps(2.0f), bias);
+        const V base = madd(setLane(ld(d, 995u), 3, 2.0f), vf16, bias);
+        for (int i = 0; i < 4; ++i)
+        {
+            x.base[i] = static_cast<float>((static_cast<double>(lane(base, i)) - 65536.0) * 128.0);
+            x.cap[i] = static_cast<float>((static_cast<double>(lane(cap, i)) - 65536.0) * 128.0);
+        }
+        for (int l = 0; l < 4; ++l)
+            _mm_storeu_ps(x.light[l], mul(mul(setLane(ld(d, 996u + static_cast<uint32_t>(l)), 3, 0.0f), vf17), _mm_set1_ps(128.0f)));
+        for (int r = 0; r < 3; ++r)
+            _mm_storeu_ps(x.rows[r], ld(d, 1004u + static_cast<uint32_t>(r)));
+        if (env)
+        {
+            const V vf13 = ld(d, 990u), q989 = ld(d, 989u), zero = _mm_setzero_ps();
+            const V vf14 = _mm_blend_ps(q989, mul(q989, bc(vf13, 3)), 0x7);
+            V vf15 = _mm_blend_ps(ld(d, 988u), mul(ld(d, 988u), bc(vf13, 2)), 0x7);
+            vf15 = setLane(vf15, 3, lane(sub(one, bc(vf14, 3)), 0));
+            const V u0 = mul(add(zero, bc(vf13, 0)), bc(vf13, 2)), v0 = mul(add(zero, bc(vf13, 1)), bc(vf13, 3));
+            const V blendAcc = mul(madd(zero, zero, bias), bc(vf15, 3));
+            _mm_storeu_ps(x.envU, setLane(vf15, 3, lane(u0, 0)));
+            _mm_storeu_ps(x.envV, setLane(vf14, 3, lane(v0, 0)));
+            x.envA = lane(vf14, 3);
+            for (int i = 0; i < 4; ++i)
+                x.envK[i] = static_cast<float>(128.0 * (65536.0 * static_cast<double>(x.envA) + static_cast<double>(lane(blendAcc, i)) - 65536.0));
+        }
+        const uint32_t *flagsRow = reinterpret_cast<const uint32_t *>(d + 724u * 16u);
+        x.maxBones = (flagsRow[3] & 0xFFFFu) ? 4u : (flagsRow[2] & 0xFFFFu) ? 3u : (flagsRow[1] & 0xFFFFu) ? 2u : 1u;
+        std::memcpy(const_cast<rwobj::RwObjectXd *>(rwobj::xd(o.data(), h)), &x, sizeof(x));
+        (void)one;
+        return true;
+    }
+
+    // the guest mesh of a G3xd batch in VU memory at top (4 qwords per vertex), with the same fields, and the size of
+    // its palette (rows 721 + offset); XdToken if found
+    XdTokenReason xdFind(const uint8_t *d, uint32_t top, uint32_t n, uint32_t &source, uint32_t &bones)
+    {
+        source = bones = 0;
+        if (top + 4u * n > 721u)
+            return XdWrap;
+        const uint8_t *in = d + top * 16u;
+        const uint32_t id = rwobj::g_findMesh ? rwobj::g_findMesh(rwobj::xyzHash(in, n, 64u), n) : 0u;
+        const rwobj::RwObjectVertex *mv = id ? rwobj::g_mesh(id, n) : nullptr;
+        const float *mw = id && rwobj::g_meshSkin ? rwobj::g_meshSkin(id, n) : nullptr;
+        if (!mv || !mw)
+            return XdUnknown;
+        uint32_t maxRow = 0, low = 0;
+        for (uint32_t k = 0; k < n; ++k)
+        {
+            const uint8_t *v = in + 64u * k;
+            int32_t nrm[3];
+            std::memcpy(nrm, v + 32, 12);
+            bool same = !std::memcmp(v + 12, &mv[k].pos[3], 4) && !std::memcmp(v + 16, mv[k].uv, 8) && !std::memcmp(v + 48, mw + 4u * k, 16);
+            for (int i = 0; i < 3; ++i)
+                same = same && static_cast<float>(nrm[i]) * 0.0078125f == mv[k].nrm[i];
+            if (!same)
+                return XdDiffer;
+            uint32_t raw[4];
+            std::memcpy(raw, v + 48, 16);
+            for (int b = 0; b < 4; ++b)
+                maxRow = std::max(maxRow, raw[b] & 0x3FFu), low |= raw[b] & 3u;
+        }
+        if (low || maxRow / 4u >= rwobj::kMaxBones || 721u + maxRow + 4u > 1024u)
+            return XdPalette;
+        source = id;
+        bones = maxRow / 4u + 1u;
+        return XdToken;
+    }
+
+    // a G3xd mesh batch's extent (centre, half size) and the palette entries its weights name, once per source
+    struct XdExtent
+    {
+        double centre[3], half[3];
+        std::vector<uint8_t> bones;
+        uint32_t palette = 0; // entries up to the highest named; 0: a weight's offset is not a multiple of 4
+    };
+    const XdExtent *xdExtent(uint32_t source, uint32_t n)
+    {
+        static thread_local std::unordered_map<uint32_t, XdExtent> s_extents;
+        if (const auto it = s_extents.find(source); it != s_extents.end())
+            return &it->second;
+        const rwobj::RwObjectVertex *mv = rwobj::g_mesh ? rwobj::g_mesh(source, n) : nullptr;
+        const float *mw = rwobj::g_meshSkin ? rwobj::g_meshSkin(source, n) : nullptr;
+        if (!mv || !mw)
+            return nullptr;
+        XdExtent &e = s_extents[source];
+        double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+        bool used[rwobj::kMaxBones] = {};
+        uint32_t maxRow = 0, low = 0;
+        for (uint32_t k = 0; k < n; ++k)
+        {
+            for (int i = 0; i < 3; ++i)
+                lo[i] = std::min(lo[i], static_cast<double>(mv[k].pos[i])), hi[i] = std::max(hi[i], static_cast<double>(mv[k].pos[i]));
+            for (int b = 0; b < 4; ++b)
+            {
+                uint32_t raw;
+                std::memcpy(&raw, mw + 4u * k + b, 4);
+                used[std::min<uint32_t>((raw & 0x3FFu) >> 2, rwobj::kMaxBones - 1u)] = true;
+                maxRow = std::max(maxRow, raw & 0x3FFu), low |= raw & 3u;
+            }
+        }
+        for (int i = 0; i < 3; ++i)
+            e.centre[i] = 0.5 * (lo[i] + hi[i]), e.half[i] = 0.5 * (hi[i] - lo[i]);
+        for (uint32_t b = 0; b < rwobj::kMaxBones; ++b)
+            if (used[b])
+                e.bones.push_back(static_cast<uint8_t>(b));
+        e.palette = !low && maxRow / 4u < rwobj::kMaxBones && 721u + maxRow + 4u <= 1024u ? maxRow / 4u + 1u : 0u;
+        return &e;
+    }
+
+    // the culling variant (vi12) of a G3xd batch judged on its skinned extent: XdToken when every vertex is inside the
+    // clip matrix's volume of xdGemPass2 (no triangle culled), XdCulled when all are beyond one plane, else XdCull. The
+    // mesh's box through each bone it names (a vertex is a blend of those, its weights summing to 1 within the rounding
+    // of their low bits: 2 % of the position as margin)
+    XdTokenReason xdCullTest(const uint8_t *d, const V *m, const XdExtent &e)
+    {
+        const V one = _mm_set1_ps(1.0f), zero = _mm_setzero_ps();
+        const V q1021 = ld(d, 1021u), q1022 = ld(d, 1022u);
+        const V s16 = _mm_setr_ps(lane(q1021, 1), lane(q1022, 1), 0.0f, 0.0f);
+        double cm[4][4];
+        for (int r = 0; r < 4; ++r)
+        {
+            V row = setLane(m[r], 3, lane(mul(bc(m[r], 3), one), 0));
+            const float z = r == 3 ? lane(madd(bc(q1022, 2), bc(m[3], 3), add(zero, bc(q1021, 2))), 0) : lane(mul(bc(q1022, 2), bc(m[r], 3)), 0);
+            row = setLane(row, 2, z);
+            row = _mm_blend_ps(row, mul(m[r], s16), 0x3);
+            for (int i = 0; i < 4; ++i)
+                cm[r][i] = lane(row, i);
+        }
+        bool inside = true;
+        uint32_t allOut = 0x3Fu;
+        for (const uint8_t b : e.bones)
+        {
+            const float *bone = reinterpret_cast<const float *>(d + (721u + 4u * b) * 16u); // rows x, y, z, translation
+            double c[3], h[3];
+            for (int i = 0; i < 3; ++i)
+            {
+                c[i] = bone[12 + i] + bone[i] * e.centre[0] + bone[4 + i] * e.centre[1] + bone[8 + i] * e.centre[2];
+                h[i] = std::fabs(bone[i]) * e.half[0] + std::fabs(bone[4 + i]) * e.half[1] + std::fabs(bone[8 + i]) * e.half[2];
+            }
+            // per lane l, w - c.l and w + c.l are linear on the box: their least value on it
+            const auto linear = [&](int l, double sign, double &centre, double &spread)
+            {
+                double coef[3];
+                for (int r = 0; r < 3; ++r)
+                    coef[r] = cm[r][3] + sign * cm[r][l];
+                centre = cm[3][3] + sign * cm[3][l] + coef[0] * c[0] + coef[1] * c[1] + coef[2] * c[2];
+                spread = 0.0;
+                for (int r = 0; r < 3; ++r) // the box, and 2 % of the position for the weights' rounding
+                    spread += std::fabs(coef[r]) * (h[r] + 0.02 * (std::fabs(c[r]) + h[r]));
+            };
+            uint32_t out = 0;
+            for (int l = 0; l < 3; ++l)
+            {
+                double below, belowSpread, above, aboveSpread; // w - c.l, w + c.l
+                linear(l, -1.0, below, belowSpread);
+                linear(l, 1.0, above, aboveSpread);
+                if (below - belowSpread < 0.0 || above - aboveSpread < 0.0)
+                    inside = false;
+                if (below + belowSpread < 0.0)
+                    out |= 1u << (2 * l); // c.l > w everywhere
+                if (above + aboveSpread < 0.0)
+                    out |= 2u << (2 * l);
+            }
+            allOut &= out;
+        }
+        return inside ? XdToken : allOut ? XdCulled : XdCull;
+    }
+
+    // PS2X_RWXD_VERIFY=1: a token's vertices (CPU stage) against the packet the native pass wrote (first: qword of the
+    // first vertex, ST.w aside); the largest difference in 1/16 pixels, z, colour, fog and ST (relative)
+    void xdVerify(const std::vector<uint8_t> &token, const uint8_t *packet, uint32_t first)
+    {
+        static thread_local std::vector<GSVertex> verts;
+        const auto *h = reinterpret_cast<const rwobj::RwObjectHeader *>(token.data() + 16u);
+        rwobj::vertices(token.data(), *h, verts);
+        double err = verts.size() == h->nVerts ? 0.0 : 1e9;
+        for (uint32_t k = 0; k < verts.size() && err < 1e9; ++k)
+        {
+            const uint8_t *o = packet + 16u * (first + 3u * k);
+            float st[4];
+            uint32_t rgba[4], xyzf[4];
+            std::memcpy(st, o, 16), std::memcpy(rgba, o + 16, 16), std::memcpy(xyzf, o + 32, 16);
+            const GSVertex &v = verts[k];
+            const double q = st[2];
+            const double before = err;
+            static std::atomic<uint64_t> s_bits[4]; // vertices whose S, T, Q bits differ, of all
+            s_bits[0].fetch_add(std::memcmp(&v.s, &st[0], 4) != 0), s_bits[1].fetch_add(std::memcmp(&v.t, &st[1], 4) != 0);
+            s_bits[2].fetch_add(std::memcmp(&v.q, &st[2], 4) != 0);
+            if (s_bits[3].fetch_add(1) % 4000u == 3999u)
+                std::fprintf(stderr, "[rwnative] xd verify: S, T, Q bits differ in %llu %llu %llu of %llu vertices\n",
+                             static_cast<unsigned long long>(s_bits[0].load()), static_cast<unsigned long long>(s_bits[1].load()),
+                             static_cast<unsigned long long>(s_bits[2].load()), static_cast<unsigned long long>(s_bits[3].load()));
+            err = std::max({err, std::fabs(v.x * 16.0 - (xyzf[0] & 0xFFFFu)), std::fabs(v.y * 16.0 - (xyzf[1] & 0xFFFFu)),
+                            std::fabs(v.z - ((xyzf[2] >> 4) & 0xFFFFFFu)),
+                            static_cast<double>(std::abs(v.r - static_cast<int>(rgba[0] & 0xFFu)) + std::abs(v.g - static_cast<int>(rgba[1] & 0xFFu)) +
+                                                std::abs(v.b - static_cast<int>(rgba[2] & 0xFFu)) + std::abs(v.a - static_cast<int>(rgba[3] & 0xFFu))),
+                            static_cast<double>(std::abs(v.fog - static_cast<int>((xyzf[3] >> 4) & 0xFFu))),
+                            1e3 * std::fabs(v.s - st[0]) / std::max(1e-3, std::fabs(static_cast<double>(st[0]))),
+                            1e3 * std::fabs(v.t - st[1]) / std::max(1e-3, std::fabs(static_cast<double>(st[1]))),
+                            1e3 * std::fabs(v.q - q) / std::max(1e-6, std::fabs(q))});
+            static std::atomic<int> s_shown{0};
+            if (err > 1.0 && before <= 1.0 && s_shown.fetch_add(1) < 6)
+                std::fprintf(stderr, "[rwnative] xd verify v%u env=%d: token %.4f %.4f %.0f rgba %u %u %u %u fog %u st %g %g %g | packet %.4f %.4f %u rgba %u %u %u %u fog %u st %g %g %g\n",
+                             k, (h->flags & rwobj::FXdEnv) != 0u, v.x, v.y, v.z, v.r, v.g, v.b, v.a, v.fog, v.s, v.t, v.q, (xyzf[0] & 0xFFFFu) / 16.0,
+                             (xyzf[1] & 0xFFFFu) / 16.0, (xyzf[2] >> 4) & 0xFFFFFFu, rgba[0] & 0xFFu, rgba[1] & 0xFFu, rgba[2] & 0xFFu,
+                             rgba[3] & 0xFFu, (xyzf[3] >> 4) & 0xFFu, st[0], st[1], st[2]);
+        }
+        g_xdTokens.verifyMax = std::max(g_xdTokens.verifyMax, err);
+        (err > 1.0 ? g_xdTokens.verifyBad : g_xdTokens.verified).fetch_add(1, std::memory_order_relaxed);
+        if (err > 1.0 && g_xdTokens.verifyBad.load() <= 6)
+            std::fprintf(stderr, "[rwnative] XD TOKEN MISMATCH itop=%u env=%d err=%g\n", h->nVerts, (h->flags & rwobj::FXdEnv) != 0u, err);
+    }
+
+    // a G3xd batch's GIF output, one packet as the VU1's single XGKICK (the replays of tools/rwcap substitute them one
+    // for one): A4DSkinGemPER's registers and passes as a group (culled: the registers only), A4DSkinGenericPER's
+    // token (culled: a packet that does nothing)
+    void xdSubmit(PS2Memory *memory, bool gem, bool culled, const std::vector<uint8_t> *regs, const std::vector<uint8_t> *tokens)
+    {
+        if (gem)
+        {
+            static thread_local std::vector<uint8_t> group;
+            group.resize(32u);
+            rwobj::writeGroupHeader(group.data());
+            for (const std::vector<uint8_t> *part : {&regs[0], &tokens[0], &regs[1], &tokens[1]})
+                if (!culled || part == &regs[0] || part == &regs[1])
+                    group.insert(group.end(), part->begin(), part->end());
+            memory->submitGifPacket(GifPathId::Path1, group.data(), static_cast<uint32_t>(group.size()));
+        }
+        else if (!culled)
+            memory->submitGifPacket(GifPathId::Path1, tokens[0].data(), static_cast<uint32_t>(tokens[0].size()));
+        else
+        {
+            uint8_t nop[32] = {};
+            rwobj::writeCarrierTag(nop, sizeof(nop));
+            memory->submitGifPacket(GifPathId::Path1, nop, sizeof(nop));
+        }
+    }
+
+    // the input of a G3xd batch at top (4 qwords per vertex, as the instance data's unpacks leave them) from its mesh
+    bool xdWriteInput(uint8_t *d, uint32_t top, uint32_t source, uint32_t n)
+    {
+        const rwobj::RwObjectVertex *mv = rwobj::g_mesh ? rwobj::g_mesh(source, n) : nullptr;
+        const float *mw = rwobj::g_meshSkin ? rwobj::g_meshSkin(source, n) : nullptr;
+        if (!mv || !mw || top + 4u * n > 1024u)
+            return false;
+        for (uint32_t k = 0; k < n; ++k)
+        {
+            uint8_t *v = d + (top + 4u * k) * 16u;
+            std::memcpy(v, mv[k].pos, 16);
+            std::memcpy(v + 16, mv[k].uv, 8);
+            const int32_t nrm[4] = {static_cast<int32_t>(mv[k].nrm[0] * 128.0f), static_cast<int32_t>(mv[k].nrm[1] * 128.0f),
+                                    static_cast<int32_t>(mv[k].nrm[2] * 128.0f), 0};
+            std::memcpy(v + 32, nrm, 16);
+            std::memcpy(v + 48, mw + 4u * k, 16);
+        }
+        return true;
     }
 }
 
@@ -1769,6 +2176,115 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         for (const Expected &e : g_expected) // batches planned by the previous marker that no batch run checked
             (e.plan == TokenPlan::Run ? g_tokenStats.verifyStaleRun : g_tokenStats.verifyStale).fetch_add(1);
         g_expected.clear();
+        // PS2X_RWXD=1: a G3xd mesh (rw_hooks marks its instance data): its batches resume the program where it stopped
+        // (the JR vi15 to the skinning pass), as tokens, nothing when culled, else run from the registry's vertices
+        if (xdWanted() && rwobj::g_meshSkin && count && rwobj::g_meshSkin(batches[0].source, batches[0].nVerts))
+        {
+            g_xdTokens.markers.fetch_add(1, std::memory_order_relaxed);
+            if (verify)
+            {
+                tokenReport();
+                return true; // the instance data follows
+            }
+            uint32_t jr = g_rwNativeStopPc; // where the next batch resumes: as the VU1 or the last token left it
+            static CodeRef s_skinBlock{kSkinPassHash, kSkinPassSize, kSkinPassSkip, {}};
+            static CodeRef s_genericPass2{kXdGenericPass2Hash, kXdGenericPass2Size, ~0u, {}};
+            static CodeRef s_gemPass2{kXdGemPass2Hash, kXdGemPass2Size, ~0u, {}};
+            static thread_local CodeRefCache s_skinCache, s_genericCache, s_gemCache;
+            static thread_local std::vector<uint8_t> xdTok[2], xdRegs[2];
+            for (uint32_t k = 0; k < count; ++k)
+            {
+                const uint32_t n = batches[k].nVerts, source = batches[k].source;
+                if (batches[k].mscal != ~0u)
+                {
+                    // the batch that starts the program (its setup): run by the VU1 from the registry's vertices
+                    if (!xdWriteInput(vuData, 0u, source, n))
+                    {
+                        g_tokenStats.lost.fetch_add(1);
+                        continue;
+                    }
+                    execute(vuCode, codeSize, vuData, dataSize, gs, memory, batches[k].mscal, 0u, n, maxCycles);
+                    jr = m_state.pc;
+                    g_xdTokens.markerRun.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const uint64_t generation = memory->getVU1CodeGeneration();
+                const uint32_t start = (static_cast<uint32_t>(m_state.vi[15]) & 0xFFFFu) * 8u;
+                const bool atJr = jr + 8u <= codeSize && *reinterpret_cast<const uint32_t *>(vuCode + jr) == 0x48007800u &&
+                                  *reinterpret_cast<const uint32_t *>(vuCode + jr + 4u) == 0x000002ffu &&
+                                  s_skinCache.lookup(s_skinBlock, generation, start, vuCode, codeSize);
+                const bool generic = atJr && s_genericCache.lookup(s_genericPass2, generation, start + kSkinPassSize, vuCode, codeSize);
+                const bool gemPass = atJr && !generic && s_gemCache.lookup(s_gemPass2, generation, start + kSkinPassSize, vuCode, codeSize);
+                const uint32_t xdOut = static_cast<uint32_t>(m_state.vi[14]) & 0xFFFFu, xdOther = static_cast<uint32_t>(m_state.vi[13]) & 0xFFFFu;
+                const uint32_t qwords = gemPass ? 8u + 6u * n : 1u + 3u * n;
+                const bool cullVariant = m_state.vi[12] != 0;
+                const XdExtent *extent = xdExtent(source, n);
+                XdTokenReason why = !(generic || gemPass) || m_state.vi[11] != 0 || xdOut + qwords > 1024u || n == 0u ? XdProgram
+                                    : !extent || !extent->palette                                                    ? XdPalette
+                                                                                                                     : XdToken;
+                const V mats[4] = {_mm_loadu_ps(m_state.vf[28]), _mm_loadu_ps(m_state.vf[29]), _mm_loadu_ps(m_state.vf[30]),
+                                   _mm_loadu_ps(m_state.vf[31])};
+                const V vf2 = _mm_loadu_ps(m_state.vf[2]);
+                const unsigned previousCsr = _mm_getcsr();
+                _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u); // round to zero, FTZ, DAZ
+                const auto planStart = std::chrono::steady_clock::now();
+                if (why == XdToken && cullVariant)
+                    why = xdCullTest(vuData, mats, *extent);
+                if ((why == XdToken || why == XdCulled) && gemPass && !(xdRegisters(vuData, xdOut, xdRegs[0]) && xdRegisters(vuData, 982u, xdRegs[1])))
+                    why = XdTag;
+                if (why == XdToken && !(gemPass ? xdToken(vuData, source, n, extent->palette, xdOut + 3u, mats, vf2, false, xdTok[0]) &&
+                                                      xdToken(vuData, source, n, extent->palette, 987u, mats, vf2, true, xdTok[1])
+                                                : xdToken(vuData, source, n, extent->palette, 1018u, mats, vf2, false, xdTok[0])))
+                    why = XdTag;
+                _mm_setcsr(previousCsr);
+                g_tokenStats.planNs.fetch_add(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - planStart).count()));
+                if (why == XdToken || why == XdCulled)
+                {
+                    m_activeVuData = vuData;
+                    m_activeVuDataSize = dataSize;
+                    m_activeGs = &gs;
+                    m_activeMemory = memory;
+                    if (m_xgkick.active)
+                        advanceXgkickTo(m_xgkick.progressCycle + (1ull << 20));
+                    if (m_xgkick.active)
+                        why = XdKick;
+                }
+                xdTokenCount(why, n);
+                if (why == XdToken || why == XdCulled)
+                {
+                    xdSubmit(memory, gemPass, why == XdCulled, xdRegs, xdTok);
+                    m_cycle += 28u * n + 40u * n;
+                    m_state.cycles = m_cycle;
+                    m_state.vi[13] = static_cast<int32_t>(xdOut);
+                    m_state.vi[14] = static_cast<int32_t>(xdOther);
+                    m_state.vi[15] = static_cast<int32_t>(start / 8u);
+                    m_state.pc = jr;
+                    m_state.ebit = false;
+                    m_state.haltAfterDelaySlot = false;
+                    m_state.branchPending = false;
+                    g_tokenStats.tokens.fetch_add(1, std::memory_order_relaxed);
+                    g_tokenStats.tokenVerts.fetch_add(n, std::memory_order_relaxed);
+                    continue;
+                }
+                // run: the batch's input below the packet buffers, then the MSCNT it stands for
+                const uint32_t top = 0u;
+                if (4u * n + 1u > std::min(xdOut, xdOther) || !xdWriteInput(vuData, top, source, n))
+                {
+                    g_tokenStats.lost.fetch_add(1);
+                    continue;
+                }
+                m_state.pc = jr;
+                const auto runStart = std::chrono::steady_clock::now();
+                resume(vuCode, codeSize, vuData, dataSize, gs, memory, top, n, maxCycles);
+                jr = m_state.pc;
+                g_tokenStats.runNs.fetch_add(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - runStart).count()));
+                g_xdTokens.markerRun.fetch_add(1, std::memory_order_relaxed);
+            }
+            tokenReport();
+            return true;
+        }
         const Program *prog = residentProgram(vuCode, codeSize, memory);
         static thread_local std::vector<uint8_t> token, envToken;
         static thread_local SideEffects tfx;
@@ -1899,7 +2415,6 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         const unsigned previousCsr = _mm_getcsr();
         _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u); // round to zero, FTZ, DAZ
         const auto xdTimeStart = std::chrono::steady_clock::now();
-        skinPass(vuData, t, n, pos, nrm);
         // A4DSkinGenericPER's second pass too, for batches without fog or culling, continued after a setup
         static CodeRef s_genericPass2{kXdGenericPass2Hash, kXdGenericPass2Size, ~0u, {}};
         static CodeRef s_gemPass2{kXdGemPass2Hash, kXdGemPass2Size, ~0u, {}};
@@ -1914,8 +2429,85 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         const bool pass2 = s_xdPass2 && (s_pass2Match || s_pass2Gem) && m_state.vi[11] == 0 && (m_state.vi[12] == 0 || xdCull) &&
                            xdOut + xdQwords <= dataSize / 16u;
         uint32_t xdClip = m_workingClip;
+        xdCount(vuData, t, n, s_pass2Match ? 0 : s_pass2Gem ? 1 : 2,
+                !s_xdPass2 || !(s_pass2Match || s_pass2Gem) ? 1 : m_state.vi[11] != 0 ? 2 : (m_state.vi[12] != 0 && !xdCull) ? 3 : xdCull ? 4 : 0);
         static thread_local uint8_t xdPacket[16u * (8u + 6u * 0x400u)];
         static thread_local float envUv[0x400][2];
+        // the culling variant of A4DSkinGenericPER is not native: as a token when its extent is inside (PS2X_RWXD)
+        const bool xdTokenable = pass2 || (s_xdPass2 && s_pass2Match && m_state.vi[11] == 0 && xdOut + xdQwords <= dataSize / 16u);
+        if (xdTokenable && xdWanted() && m != 2)
+        {
+            // PS2X_RWXD=1: the batch of a guest mesh as tokens, nothing computed here
+            uint32_t source = 0, bones = 0;
+            const bool cullVariant = m_state.vi[12] != 0;
+            XdTokenReason why = xdFind(vuData, t, n, source, bones);
+            const V mats[4] = {_mm_loadu_ps(m_state.vf[28]), _mm_loadu_ps(m_state.vf[29]), _mm_loadu_ps(m_state.vf[30]),
+                               _mm_loadu_ps(m_state.vf[31])};
+            if (why == XdToken && cullVariant)
+            {
+                const XdExtent *extent = xdExtent(source, n);
+                why = extent ? xdCullTest(vuData, mats, *extent) : XdCull;
+            }
+            static thread_local std::vector<uint8_t> xdTok[2], xdRegs[2];
+            const V vf2 = _mm_loadu_ps(m_state.vf[2]);
+            if (why == XdCulled && s_pass2Gem && !(xdRegisters(vuData, xdOut, xdRegs[0]) && xdRegisters(vuData, 982u, xdRegs[1])))
+                why = XdTag;
+            if (why == XdToken &&
+                !(s_pass2Gem ? xdRegisters(vuData, xdOut, xdRegs[0]) && xdRegisters(vuData, 982u, xdRegs[1]) &&
+                                   xdToken(vuData, source, n, bones, xdOut + 3u, mats, vf2, false, xdTok[0]) &&
+                                   xdToken(vuData, source, n, bones, 987u, mats, vf2, true, xdTok[1])
+                             : xdToken(vuData, source, n, bones, 1018u, mats, vf2, false, xdTok[0])))
+                why = XdTag;
+            if (why == XdToken || why == XdCulled)
+            {
+                m_activeVuData = vuData;
+                m_activeVuDataSize = dataSize;
+                m_activeGs = &gs;
+                m_activeMemory = memory;
+                if (m_xgkick.active)
+                    advanceXgkickTo(m_xgkick.progressCycle + (1ull << 20));
+                if (m_xgkick.active)
+                    why = XdKick;
+            }
+            xdTokenCount(why, n);
+            if (why == XdToken || why == XdCulled)
+            {
+                static const bool s_verify = std::getenv("PS2X_RWXD_VERIFY") && std::atoi(std::getenv("PS2X_RWXD_VERIFY")) != 0;
+                if (s_verify && why == XdToken && (!cullVariant || s_pass2Gem))
+                {
+                    skinPass(vuData, t, n, pos, nrm);
+                    if (s_pass2Gem)
+                    {
+                        uint32_t clip = m_workingClip;
+                        xdGemPass2(vuData, xdOut, t, n, pos, nrm, mats, vf2, xdPacket, envUv, cullVariant, clip);
+                        xdVerify(xdTok[0], xdPacket, 4u);
+                        xdVerify(xdTok[1], xdPacket, 8u + 3u * n);
+                    }
+                    else
+                    {
+                        xdGenericPass2(vuData, t, n, pos, nrm, mats, vf2, xdPacket);
+                        xdVerify(xdTok[0], xdPacket, 1u);
+                    }
+                }
+                _mm_setcsr(previousCsr);
+                xdSubmit(memory, s_pass2Gem, why == XdCulled, xdRegs, xdTok);
+                // as after the native batch's kick
+                m_cycle += 28u * n + 40u * n;
+                m_state.cycles = m_cycle;
+                m_state.vi[13] = static_cast<int32_t>(xdOut);
+                m_state.vi[14] = static_cast<int32_t>(xdOther);
+                m_state.vi[15] = static_cast<int32_t>(start / 8u);
+                m_state.pc = startPC;
+                m_state.ebit = false;
+                m_state.haltAfterDelaySlot = false;
+                m_state.branchPending = false;
+                g_progStats[kSkinProgIndex].ns.fetch_add(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - xdTimeStart).count()));
+                report();
+                return true;
+            }
+        }
+        skinPass(vuData, t, n, pos, nrm);
         if (pass2)
         {
             const V mats[4] = {_mm_loadu_ps(m_state.vf[28]), _mm_loadu_ps(m_state.vf[29]), _mm_loadu_ps(m_state.vf[30]),
@@ -2683,4 +3275,47 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
         g_progStats[progIdx].verts.fetch_add(n);
     report();
     return true;
+}
+
+// where the VU1 had stopped before the last MSCAL (ps2_vu1_core.cpp's execute): a G3xd marker resumes there
+thread_local uint32_t g_rwNativeStopPc = 0;
+
+// [rwnative] left on the VuWorker (voie V16): the programs the VU1 still runs (interpreter or JIT) after
+// runRwNative declined them, by entry (start address, MSCNT continuation, FNV-1a of the 64 bytes of code there):
+// runs, vertices (ITOP) and time. ps2_vu1_core.cpp calls it after each VU1 run; printed with the other counts.
+void rwNativeLeftOnVu(const uint8_t *vuCode, uint32_t codeSize, uint32_t startPC, bool continuation, uint32_t itop, uint64_t ns)
+{
+    struct Entry
+    {
+        uint32_t pc = 0;
+        bool continuation = false;
+        uint64_t hash = 0, runs = 0, verts = 0, ns = 0;
+    };
+    static thread_local std::unordered_map<uint64_t, Entry> s_entries;
+    static thread_local auto s_last = std::chrono::steady_clock::now();
+    uint64_t hash = 0xCBF29CE484222325ull;
+    for (uint32_t i = 0; i < 64u && startPC + i < codeSize; ++i)
+        hash = (hash ^ vuCode[startPC + i]) * 0x100000001B3ull;
+    Entry &e = s_entries[hash ^ (static_cast<uint64_t>(startPC) << 1) ^ (continuation ? 1u : 0u)];
+    e.pc = startPC, e.continuation = continuation, e.hash = hash;
+    ++e.runs, e.verts += itop & 0x3FFu, e.ns += ns;
+    static const int s_every = std::getenv("PS2X_RWNATIVE_REPORT") ? std::atoi(std::getenv("PS2X_RWNATIVE_REPORT")) : 10;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - s_last < std::chrono::seconds(s_every))
+        return;
+    s_last = now;
+    std::vector<const Entry *> top;
+    uint64_t runs = 0, verts = 0, total = 0;
+    for (const auto &[key, x] : s_entries)
+        top.push_back(&x), runs += x.runs, verts += x.verts, total += x.ns;
+    std::sort(top.begin(), top.end(), [](const Entry *a, const Entry *b) { return a->ns > b->ns; });
+    char line[1024];
+    int n = 0;
+    for (size_t i = 0; i < top.size() && i < 12u; ++i)
+        n += std::snprintf(line + n, sizeof(line) - n, " %s%04x/%04llx:%llu/%llu/%llums", top[i]->continuation ? "+" : "", top[i]->pc,
+                           static_cast<unsigned long long>(top[i]->hash & 0xFFFFu), static_cast<unsigned long long>(top[i]->runs),
+                           static_cast<unsigned long long>(top[i]->verts), static_cast<unsigned long long>(top[i]->ns / 1000000ull));
+    std::fprintf(stderr, "[rwnative] left on the VuWorker: %llu runs, %llu vertices, %llu ms; by entry (+: MSCNT, pc/hash:runs/vertices/ms):%s\n",
+                 static_cast<unsigned long long>(runs), static_cast<unsigned long long>(verts),
+                 static_cast<unsigned long long>(total / 1000000ull), line);
 }
