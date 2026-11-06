@@ -70,6 +70,7 @@ namespace buzz::rwrender
     X(void, BufferData, (GLenum, GLsizeiptr, const void *, GLenum))                                               \
     X(void, BufferSubData, (GLenum, GLintptr, GLsizeiptr, const void *))                                          \
     X(void, BindBufferBase, (GLenum, GLuint, GLuint))                                                             \
+    X(void, BindBufferRange, (GLenum, GLuint, GLuint, GLintptr, GLsizeiptr))                                      \
     X(void *, MapBufferRange, (GLenum, GLintptr, GLsizeiptr, GLbitfield))                                         \
     X(GLboolean, UnmapBuffer, (GLenum))                                                                           \
     X(void, GenVertexArrays, (GLsizei, GLuint *))                                                                 \
@@ -349,7 +350,13 @@ void main() { oColor = vec4(0.0); }
         std::unordered_map<uint64_t, Mesh> meshes;
         uint64_t meshBytes = 0;
         std::vector<float> staging;
-        GLuint palette = 0; // uniform buffer of the bone palette (kPaletteBinding)
+        // uniform buffer of the bone palette (kPaletteBinding): a ring of slots written unsynchronised, orphaned when it
+        // wraps (a BufferData per skinned draw cost the driver ~2 points with PS2X_RWXD), the last bones reused as is
+        static constexpr GLsizeiptr kPaletteRing = 1 << 20;
+        GLuint palette = 0;
+        GLint paletteAlign = 256;
+        GLintptr paletteHead = 0, paletteLast = -1;
+        std::vector<uint8_t> paletteBones; // the bones of the slot at paletteLast
         float paletteData[3u * rwobj::kMaxBones][4] = {};
         Stats stats;
 
@@ -412,8 +419,11 @@ void main() { oColor = vec4(0.0); }
             {
                 gl.GenBuffers(1, &palette);
                 gl.BindBuffer(GL_UNIFORM_BUFFER, palette);
-                gl.BufferData(GL_UNIFORM_BUFFER, sizeof(paletteData), paletteData, GL_STREAM_DRAW);
+                gl.BufferData(GL_UNIFORM_BUFFER, kPaletteRing, nullptr, GL_STREAM_DRAW);
                 gl.BindBuffer(GL_UNIFORM_BUFFER, 0);
+                gl.GetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &paletteAlign);
+                paletteAlign = std::max<GLint>(paletteAlign, 16);
+                paletteHead = 0, paletteLast = -1;
             }
             return l;
         }
@@ -681,20 +691,32 @@ void main() { oColor = vec4(0.0); }
             }
             const bool skin = (h.flags & rwobj::FSkin) != 0u;
             gl.Uniform1i(loc.skin, skin);
-            gl.BindBufferBase(GL_UNIFORM_BUFFER, kPaletteBinding, palette);
-            if (skin)
+            const rwobj::RwObjectBone *bones = skin ? rwobj::bones(packet, h) : nullptr;
+            const size_t boneBytes = bones ? h.bones * sizeof(rwobj::RwObjectBone) : 0u;
+            if (bones && (paletteLast < 0 || paletteBones.size() != boneBytes || std::memcmp(paletteBones.data(), bones, boneBytes)))
             {
                 // per bone, the x, y, z lanes of its 4 rows (the shader's uBone)
-                const rwobj::RwObjectBone *bones = rwobj::bones(packet, h);
                 for (uint32_t b = 0; b < h.bones; ++b)
                     for (int i = 0; i < 3; ++i)
                         for (int r = 0; r < 4; ++r)
                             paletteData[3u * b + i][r] = bones[b].row[r][i];
+                const GLsizeiptr slot = (static_cast<GLsizeiptr>(sizeof(paletteData)) + paletteAlign - 1) / paletteAlign * paletteAlign;
+                GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
+                if (paletteHead + slot > kPaletteRing)
+                    paletteHead = 0, access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+                const GLsizeiptr bytes = static_cast<GLsizeiptr>(h.bones * 3u * 16u);
                 gl.BindBuffer(GL_UNIFORM_BUFFER, palette);
-                gl.BufferData(GL_UNIFORM_BUFFER, sizeof(paletteData), nullptr, GL_STREAM_DRAW);
-                gl.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(h.bones * 3u * 16u), paletteData);
+                if (void *p = gl.MapBufferRange(GL_UNIFORM_BUFFER, paletteHead, bytes, access))
+                {
+                    std::memcpy(p, paletteData, static_cast<size_t>(bytes));
+                    gl.UnmapBuffer(GL_UNIFORM_BUFFER);
+                }
                 gl.BindBuffer(GL_UNIFORM_BUFFER, 0);
+                paletteLast = paletteHead;
+                paletteHead += slot;
+                paletteBones.assign(reinterpret_cast<const uint8_t *>(bones), reinterpret_cast<const uint8_t *>(bones) + boneBytes);
             }
+            gl.BindBufferRange(GL_UNIFORM_BUFFER, kPaletteBinding, palette, bones ? paletteLast : 0, sizeof(paletteData));
             gl.Uniform1i(loc.lights, static_cast<GLint>(h.nLights));
             if (!h.nLights)
                 return;

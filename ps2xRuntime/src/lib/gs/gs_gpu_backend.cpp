@@ -2952,6 +2952,30 @@ struct GSGpuBackend::Impl
         };
         if (!h.nVerts)
             return false;
+        if (h.flags & rwobj::FXd)
+        {
+            // A4D: min(base + the lights' whole steps, cap), then the environment pass min(floor(K + a * A), cap); no
+            // colour scale. A light with a negative alpha could lower it: unknown
+            const rwobj::RwObjectXd *x = rwobj::xd(packet, h);
+            if (!x)
+                return false;
+            for (int l = 0; l < 4; ++l)
+                if (!(x->light[l][3] >= 0.0f))
+                    return false;
+            float a0 = std::min(x->base[3], x->cap[3]), a1 = x->cap[3];
+            if (h.flags & rwobj::FXdEnv)
+            {
+                if (!(x->envA >= 0.0f))
+                    return false;
+                a0 = std::min(std::floor(x->envK[3] + a0 * x->envA), x->cap[3]);
+                a1 = std::min(std::floor(x->envK[3] + a1 * x->envA), x->cap[3]);
+            }
+            if (!(a0 >= 0.0f) || !(a1 < 256.0f))
+                return false;
+            lo = static_cast<uint32_t>(a0);
+            hi = static_cast<uint32_t>(a1);
+            return true;
+        }
         std::pair<float, float> base;
         if (h.flags & rwobj::FMesh)
         {
