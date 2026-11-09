@@ -169,6 +169,21 @@ namespace buzz { extern bool g_gsAsyncAllowed; }
 namespace buzz { void androidLoadEnvironment(const std::filesystem::path &filesDir); void androidInstallInput(); }
 #endif
 
+// buzz-native: the reference setting of chantier 1 is the default (a variable already set keeps its value;
+// PS2X_LEGACY=1 keeps the old VIF -> VU1 -> GIF path). Called first in main, before any of them is read.
+static void applyDefaultEnvironment()
+{
+    static const char *const kDefaults[][2] = {
+        {"PS2X_RWGPU", "3"}, {"PS2X_RWSKIN", "2"}, {"PS2X_RWCLIP", "1"}, {"PS2X_GPU_MERGE", "3"},
+        {"PS2X_RWGEM", "1"}, {"PS2X_RWNEAR", "1"}, {"PS2X_RWUVA", "1"}, {"PS2X_RWRASTER", "1"},
+        {"PS2X_WAIT_BLOCK", "1"}, {"PS2X_RWXD", "1"}, {"PS2X_RWONLY", "1"}};
+    const char *legacy = std::getenv("PS2X_LEGACY");
+    if (legacy && legacy[0] && legacy[0] != '0')
+        return;
+    for (const auto &d : kDefaults)
+        setenv(d[0], d[1], 0);
+}
+
 int main(int argc, char *argv[])
 {
     buzz::g_gsAsyncAllowed = true; // buzz-native: rasterizer thread for the game (unit tests stay synchronous)
@@ -178,6 +193,7 @@ int main(int argc, char *argv[])
     buzz::androidLoadEnvironment(std::filesystem::path(PS2X_DEFAULT_BOOT_ELF).parent_path().parent_path()); // <files>/env
 #endif
 #endif
+    applyDefaultEnvironment(); // after <files>/env on Android: its values (and PS2X_LEGACY) win
     setupTerminateLogger();
 
     try
