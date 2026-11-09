@@ -10,8 +10,9 @@
 // Batches with vertices outside the clip volume are clipped here (not as the VU1's clipper: the triangles wholly inside
 // are exact, the new vertices of the clipped ones differ; checked as images by tools/rwnative/rwclipcmp.py);
 // PS2X_RWNATIVE_CLIP=0 leaves them to the VU1. Also the skinning pass of the G3xd skin pipelines (A4DSkinGenericPER,
-// A4DSkinGemPER), after which their VU1 program goes on (PS2X_RWNATIVE_SKIN=0 leaves it to the VU1). Everything else
-// runs on the VU1. Reference model and microcode
+// A4DSkinGemPER), after which their VU1 program goes on (PS2X_RWNATIVE_SKIN=0 leaves it to the VU1). Voie V20:
+// G3_SkinGemGenericPER (PS2X_RWSKINGEM=1, runGemNative after the skinning pass) and the G3xd setups with one vertex
+// (PS2X_RWXDSETUP=1). Everything else runs on the VU1. Reference model and microcode
 // walk-through: tools/rwnative/generic_ref.py.
 // On by default; PS2X_RWNATIVE=0 disables it, 2 also runs the VU1 and compares every batch (counts printed every 10 s).
 // PS2X_RWGPU=3: an MSCAL beyond the code memory is the marker of a guest mesh whose instance data was not sent
@@ -37,6 +38,7 @@
 
 // ps2_vu1_core.cpp sets it in execute(), before the MSCAL replaces the pc (defined below)
 extern thread_local uint32_t g_rwNativeStopPc;
+void rwNativeLeftOnVu(const uint8_t *vuCode, uint32_t codeSize, uint32_t startPC, bool continuation, uint32_t itop, uint64_t ns);
 
 namespace
 {
@@ -115,7 +117,16 @@ namespace
         {"G3_UvaPER", 0x7cd53dc43390320aull, 0x2b60u, 0x2b50u, 750u, 544u, 21, true, false, false},
         {"G3_SkinUvaPER", 0x0bf5d3840ff68c34ull, 0x2d88u, 0x2d78u, 565u, 430u, 90, false, true, false},
         {"G3_GemGenericPER", 0x07c0cf309ebf2a35ull, 0x2b70u, 0x28a8u, 786u, 617u, 0, false, false, true},
+        // voie V20, PS2X_RWSKINGEM=1: GemGenericPER whose conversion passes are G3_SkinUvaPER's skinning passes (the
+        // unlit one also skins the normals, for the environment pass): code 76 instructions further from 0x1e0
+        // (variants 520 / 722), buffers 360, 473 / 436, 586 / 512; the rest as GemGenericPER (runGemNative)
+        {"G3_SkinGemGenericPER", 0xc1adbbc0f4812223ull, 0x2dd0u, 0x2b08u, 586u, 473u, 76, false, true, true},
     };
+    bool skinGemWanted()
+    {
+        static const bool s_on = std::getenv("PS2X_RWSKINGEM") && std::atoi(std::getenv("PS2X_RWSKINGEM")) != 0;
+        return s_on;
+    }
 
     int mode()
     {
@@ -240,9 +251,9 @@ namespace
     {
         std::atomic<uint64_t> drawn{0}, clipped{0}, culled{0}, fallback{0}, verts{0}, ns{0};
     };
-    constexpr int kSkinProgIndex = 4; // the G3xd skinning passes, not a kPrograms entry
-    ProgStats g_progStats[5];
-    const char *kProgStatNames[5] = {"G3_GenericPER", "G3_UvaPER", "G3_SkinUvaPER", "G3_GemGenericPER", "G3xd_skin"};
+    constexpr int kSkinProgIndex = 5; // the G3xd skinning passes, not a kPrograms entry
+    ProgStats g_progStats[6];
+    const char *kProgStatNames[6] = {"G3_GenericPER", "G3_UvaPER", "G3_SkinUvaPER", "G3_GemGenericPER", "G3_SkinGemGenericPER", "G3xd_skin"};
 
     struct SkinStats
     {
@@ -320,7 +331,7 @@ namespace
                      static_cast<unsigned long long>(g_stats.fallback.load()), reasons,
                      static_cast<unsigned long long>(g_stats.verified.load()), static_cast<unsigned long long>(g_stats.mismatched.load()),
                      verts ? static_cast<double>(g_stats.vuCycles.load()) / verts : 0.0);
-        for (int i = 0; i < 5; ++i)
+        for (int i = 0; i < 6; ++i)
         {
             const ProgStats &p = g_progStats[i];
             const uint64_t drawn = p.drawn.load(), clipped = p.clipped.load(), culled = p.culled.load(), fb = p.fallback.load();
@@ -412,7 +423,7 @@ namespace
         if (cont)
         {
             const int raw = static_cast<int>(static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3ff), 1)) & 0xFFFFu); // ILW.y
-            variant = prog.gem ? (raw == 444 ? 422 : raw == 646 ? 608 : 0) : raw - prog.variantBase;
+            variant = prog.gem ? (raw == 444 + prog.variantBase ? 422 : raw == 646 + prog.variantBase ? 608 : 0) : raw - prog.variantBase;
         }
         else
             variant = switchVariant(d); // 987: same clip test and unclipped loop as 608 (its UV load keeps W, which GIF ST ignores)
@@ -557,7 +568,7 @@ namespace
         fx.vf30 = m2;
         fx.vf31 = m3;
         fx.vf2 = off;
-        fx.variant = static_cast<uint32_t>(prog.gem ? (variant == 422 ? 444 : 646) : variant + prog.variantBase);
+        fx.variant = static_cast<uint32_t>((prog.gem ? (variant == 422 ? 444 : 646) : variant) + prog.variantBase);
 
         auto transform = [&](uint32_t k)
         {
@@ -1116,6 +1127,8 @@ namespace
     struct XdTokenStats
     {
         std::atomic<uint64_t> batches[kXdReasons]{}, verts[kXdReasons]{}, verified{0}, verifyBad{0}, markers{0}, markerRun{0};
+        std::atomic<uint64_t> leanSetups{0}; // PS2X_RWXDSETUP: setups run with one vertex, their batch planned after
+
         double verifyMax = 0;
     } g_xdTokens;
     void xdTokenCount(XdTokenReason r, uint32_t n)
@@ -1130,8 +1143,9 @@ namespace
         for (int i = 0; i < kXdReasons; ++i)
             n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu/%llu", kXdReasonNames[i], static_cast<unsigned long long>(g_xdTokens.batches[i].load()),
                                static_cast<unsigned long long>(g_xdTokens.verts[i].load()));
-        std::fprintf(stderr, "[rwnative] PS2X_RWXD (batches/vertices):%s | markers %llu, batches run from them %llu | verify: %llu ok, %llu differ, max error %g\n", line,
+        std::fprintf(stderr, "[rwnative] PS2X_RWXD (batches/vertices):%s | markers %llu, batches run from them %llu (setups with one vertex %llu) | verify: %llu ok, %llu differ, max error %g\n", line,
                      static_cast<unsigned long long>(g_xdTokens.markers.load()), static_cast<unsigned long long>(g_xdTokens.markerRun.load()),
+                     static_cast<unsigned long long>(g_xdTokens.leanSetups.load()),
                      static_cast<unsigned long long>(g_xdTokens.verified.load()), static_cast<unsigned long long>(g_xdTokens.verifyBad.load()),
                      g_xdTokens.verifyMax);
     }
@@ -1452,9 +1466,9 @@ namespace
     // G3_SkinUvaPER's skinning pass (0x1f0 lit, 0xd30 unlit): each vertex of 5 qwords (xyz, uv, rgba int, normal int,
     // weights with the bone indices in their low 16 bits) gets its 4 bones' matrices (rows 699, 696..698 + index)
     // blended by its weights, from x to w, and is written back as 4 qwords from TOP: skinned position, uv, colour as
-    // floats (times q3fb when there is no light) and, with lights, the skinned normal (int / 128). out: 4 * (itop + 1)
+    // floats (times q3fb unless litColour) and, when lit, the skinned normal (int / 128). out: 4 * (itop + 1)
     // qwords, the memory the rest of the program reads (the slot after the batch and the unlit normals as they are).
-    void skinGeneric(const uint8_t *d, uint32_t top, uint32_t itop, bool lit, uint8_t *out)
+    void skinGeneric(const uint8_t *d, uint32_t top, uint32_t itop, bool lit, uint8_t *out, bool litColour)
     {
         for (uint32_t q = 0; q < 4u * (itop + 1u); ++q)
             std::memcpy(out + q * 16u, d + ((top + q) & 0x3FFu) * 16u, 16);
@@ -1485,7 +1499,7 @@ namespace
             else
                 _mm_storeu_ps(reinterpret_cast<float *>(out + (4u * k + 1u) * 16u), add(ld(d, (v + 1u) & 0x3FFu), _mm_setzero_ps()));
             const V c = itof0(ldi(d, (v + 2u) & 0x3FFu));
-            _mm_storeu_ps(reinterpret_cast<float *>(out + (4u * k + 2u) * 16u), lit ? c : mul(c, scale));
+            _mm_storeu_ps(reinterpret_cast<float *>(out + (4u * k + 2u) * 16u), litColour ? c : mul(c, scale));
             if (lit)
             {
                 const V n = mul(itof0(ldi(d, (v + 3u) & 0x3FFu)), inv128);
@@ -1775,18 +1789,20 @@ namespace
         return level == 2 || (level == 1 && minW >= rwobj::kNearScreenMinW);
     }
 
-    bool envObject(const uint8_t *d, const std::vector<uint8_t> &base, std::vector<uint8_t> &o)
+    bool envObject(const uint8_t *d, const std::vector<uint8_t> &base, std::vector<uint8_t> &o, uint32_t partMax = 28u)
     {
         const rwobj::RwObjectHeader *b = rwobj::match(base.data(), static_cast<uint32_t>(base.size()));
         const uint32_t type = b ? static_cast<uint32_t>(b->tagLo >> 47) & 7u : 0u;
-        if (!b || !(b->flags & rwobj::FLit) || (b->flags & rwobj::FSkin) || (type != GS_PRIM_TRISTRIP && b->nVerts > 28u))
+        if (!b || !(b->flags & rwobj::FLit) || (type != GS_PRIM_TRISTRIP && b->nVerts > partMax))
             return false;
         rwobj::RwObjectHeader h = *b;
         h.flags = static_cast<uint16_t>(h.flags | rwobj::FEnv);
         const __m128i tag = _mm_insert_epi32(ldi(d, 962u), static_cast<int>(0x8000u | h.nVerts), 0);
         _mm_storeu_si128(reinterpret_cast<__m128i *>(&h.tagLo), tag);
         const uint32_t bytes = rwobj::packetBytes(h.nVerts, h.nLights, h.flags, h.bones);
-        const uint32_t head = 16u + static_cast<uint32_t>(sizeof(h)) + h.nLights * static_cast<uint32_t>(sizeof(rwobj::RwObjectLight));
+        // FSkin (G3_SkinGemGenericPER): the palette stays before the rows
+        const uint32_t head = 16u + static_cast<uint32_t>(sizeof(h)) + h.nLights * static_cast<uint32_t>(sizeof(rwobj::RwObjectLight)) +
+                              ((h.flags & rwobj::FSkin) ? h.bones * static_cast<uint32_t>(sizeof(rwobj::RwObjectBone)) : 0u);
         o.resize(bytes);
         rwobj::writeCarrierTag(o.data(), bytes);
         std::memcpy(o.data() + 16u, &h, sizeof(h));
@@ -2143,10 +2159,11 @@ namespace
             static CodeRef s_programCode[] = {{kPrograms[0].hash, kPrograms[0].span, ~0u, {}},
                                               {kPrograms[1].hash, kPrograms[1].span, ~0u, {}},
                                               {kPrograms[2].hash, kPrograms[2].span, ~0u, {}},
-                                              {kPrograms[3].hash, kPrograms[3].span, ~0u, {}}};
-            static_assert(sizeof(kPrograms) / sizeof(kPrograms[0]) == 4, "one CodeRef per program");
+                                              {kPrograms[3].hash, kPrograms[3].span, ~0u, {}},
+                                              {kPrograms[4].hash, kPrograms[4].span, ~0u, {}}};
+            static_assert(sizeof(kPrograms) / sizeof(kPrograms[0]) == 5, "one CodeRef per program");
             s_program = nullptr;
-            for (size_t i = 0; i < 4u && !s_program; ++i)
+            for (size_t i = 0; i < (skinGemWanted() ? 5u : 4u) && !s_program; ++i)
                 if (s_programCode[i].matches(vuCode, codeSize))
                     s_program = &kPrograms[i];
             s_generation = generation;
@@ -2203,10 +2220,15 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                         g_tokenStats.lost.fetch_add(1);
                         continue;
                     }
-                    execute(vuCode, codeSize, vuData, dataSize, gs, memory, batches[k].mscal, 0u, n, maxCycles);
+                    // PS2X_RWXDSETUP=1 (voie V20): the setup with the batch's first vertex only (a strip of one
+                    // vertex draws nothing), then the batch as the following ones (token, or the VU1 from where it stopped)
+                    static const bool s_lean = std::getenv("PS2X_RWXDSETUP") && std::atoi(std::getenv("PS2X_RWXDSETUP")) != 0;
+                    execute(vuCode, codeSize, vuData, dataSize, gs, memory, batches[k].mscal, 0u, s_lean ? 1u : n, maxCycles);
                     jr = m_state.pc;
                     g_xdTokens.markerRun.fetch_add(1, std::memory_order_relaxed);
-                    continue;
+                    if (!s_lean)
+                        continue;
+                    g_xdTokens.leanSetups.fetch_add(1, std::memory_order_relaxed);
                 }
                 const uint64_t generation = memory->getVU1CodeGeneration();
                 const uint32_t start = (static_cast<uint32_t>(m_state.vi[15]) & 0xFFFFu) * 8u;
@@ -2392,6 +2414,30 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     const int m = mode();
     if (m == 0 || m_unit != Unit::VU1 || codeSize != 0x4000u || dataSize != 0x4000u || !memory || m_reference)
         return false;
+    // PS2X_RWXDSETUP=1 (voie V20): the MSCAL 0 of a G3xd skin pipeline (its skinning pass at 0x288) outside markers:
+    // the setup with the first vertex only (its input kept: the pass compacts the vertices in place), then the batch
+    // from where the VU1 stopped, as an MSCNT (the skinning pass below, native)
+    static const bool s_xdLean = std::getenv("PS2X_RWXDSETUP") && std::atoi(std::getenv("PS2X_RWXDSETUP")) != 0;
+    if (s_xdLean && startPC == 0u && m_unit == Unit::VU1 && (itop & 0x3FFu) > 1u && (top & 0x3FFu) + 5u <= dataSize / 16u &&
+        codeSize == 0x4000u && memory)
+    {
+        static CodeRef s_leanSkinBlock{kSkinPassHash, kSkinPassSize, kSkinPassSkip, {}};
+        static thread_local CodeRefCache s_leanCache;
+        if (s_leanCache.lookup(s_leanSkinBlock, memory->getVU1CodeGeneration(), 0x288u, vuCode, codeSize))
+        {
+            uint8_t saved[5u * 16u];
+            std::memcpy(saved, vuData + (top & 0x3FFu) * 16u, sizeof(saved));
+            m_state.itop = 1u;
+            const auto leanStart = std::chrono::steady_clock::now();
+            runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+            rwNativeLeftOnVu(vuCode, codeSize, 0u, false, 1u,
+                             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - leanStart).count()));
+            std::memcpy(vuData + (top & 0x3FFu) * 16u, saved, sizeof(saved));
+            g_xdTokens.leanSetups.fetch_add(1, std::memory_order_relaxed);
+            resume(vuCode, codeSize, vuData, dataSize, gs, memory, top, itop, maxCycles);
+            return true;
+        }
+    }
     // an MSCNT into a G3xd skin pipeline (JR vi15 to its skinning pass): the pass runs here, the VU1 goes on after it
     int skinEntry = 0; // 1: the skinning pass, -1: it but left to the VU1, 0: another program
     if (startPC != 0u && startPC + 8u <= codeSize && !m_state.branchPending &&
@@ -2769,7 +2815,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         }
     }
     if (prog.skin && skinOk)
-        skinGeneric(vuData, top & 0x3FFu, itop & 0x3FFu, skinLit, skinned);
+        skinGeneric(vuData, top & 0x3FFu, itop & 0x3FFu, skinLit, skinned, skinLit);
     const Outcome outcome = !skinOk ? Fallback
                           : generic(prog, vuData, top & 0x3FFu, itop & 0x3FFu, packet, fx, why, continuation ? &regs : nullptr,
                                     s_clip ? &clipPacket : nullptr, prog.uvTransform ? uvs : nullptr,
@@ -3026,9 +3072,17 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
     const uint32_t t = top & 0x3FFu, n = itop & 0x3FFu;
     if (n == 0u || t + 4u * n > 0x3c3u)
         return false;
+    // G3_SkinGemGenericPER: its skinning pass first, into a copy of the vertices (5 qwords each, below buffer A)
+    const uint32_t bufferA = prog.skin ? 360u : 448u;
+    if (prog.skin && (lane(ld(vuData, 0x3fc), 3) != 0.0f || t + 5u * n + 5u > bufferA))
+        return false;
+    static thread_local uint8_t skinned[16u * (0x400u + 4u)];
 
     const unsigned previousCsr = _mm_getcsr();
     _mm_setcsr((previousCsr & ~0x6000u) | 0x6000u | 0x8040u);
+    if (prog.skin)
+        skinGeneric(vuData, t, n, true, skinned,
+                    (static_cast<uint32_t>(_mm_extract_epi32(ldi(vuData, 0x3d4), 3)) & 0xFFFFu) != 0u);
     static thread_local uint8_t packet[16u * (1u + 3u * 0x100u)];
     static thread_local SideEffects fx;
     static thread_local V col[0x400 / 4];
@@ -3048,17 +3102,31 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
     }
     const auto progTimeStart = std::chrono::steady_clock::now();
     const Outcome outcome = generic(prog, vuData, t, n, packet, fx, why, continuation ? &regs : nullptr, nullptr, nullptr,
-                                    vuData, t, col);
+                                    prog.skin ? skinned : vuData, prog.skin ? 0u : t, col);
     g_progStats[progIdx].ns.fetch_add(static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - progTimeStart).count()));
-    if (outcome == Fallback)
+    // PS2X_RWCLIP=1 (voie V20): a batch that needs clipping as objects the GPU clips (FClip; FNear when it crosses a w
+    // plane and the vertex stage can cut it), as the other programs' (the VU1 leaves the same buffers as unclipped)
+    static const bool s_gpuClip = std::getenv("PS2X_RWCLIP") && std::atoi(std::getenv("PS2X_RWCLIP")) != 0;
+    uint16_t clipObject = 0u;
+    if (outcome == Fallback && why == RClip && s_gpuClip && m != 2 && fx.judgements == n + 1u)
+    {
+        float minW = 3.4e38f;
+        for (uint32_t k = 0; (fx.orFlags & 0x30u) && k < n; ++k)
+            minW = std::min(minW, lane(fx.transformed[k], 3));
+        clipObject = !(fx.orFlags & 0x30u)   ? static_cast<uint16_t>(rwobj::FClip)
+                     : nearObjectsWanted(minW) ? static_cast<uint16_t>(rwobj::FClip | rwobj::FNear)
+                                               : 0u;
+    }
+    if (outcome == Fallback && !clipObject)
     {
         _mm_setcsr(previousCsr);
         g_stats.gemFallback.fetch_add(1);
+        g_stats.reasons[why].fetch_add(1);
         g_progStats[progIdx].fallback.fetch_add(1);
         return false;
     }
-    const bool is646 = fx.variant == 646u;
+    const bool is646 = fx.variant == 646u + static_cast<uint32_t>(prog.variantBase);
     // the three buffers
     uint32_t A, B, C;
     if (continuation)
@@ -3069,9 +3137,9 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
     }
     else
     {
-        A = 448u;
-        B = is646 ? 563u : 617u;
-        C = is646 ? 678u : 786u;
+        A = bufferA;
+        B = prog.skin ? (is646 ? 436u : 473u) : is646 ? 563u : 617u;
+        C = prog.skin ? (is646 ? 512u : 586u) : is646 ? 678u : 786u;
     }
     // the parts and their packets
     struct Part
@@ -3080,12 +3148,14 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
     };
     Part parts[2];
     int partCount = 0;
-    if (outcome == Drawn)
+    if (outcome == Drawn || clipObject)
     {
-        if (is646 && n > 28u)
+        // 646's parts: 28 vertices, the second from 26 (G3_SkinGemGenericPER's 722: 18, from 16)
+        const uint32_t partMax = prog.skin ? 18u : 28u;
+        if (is646 && n > partMax)
         {
-            parts[0] = {0u, 28u, 0u, 0u};
-            parts[1] = {26u, n - 26u, 0u, 0u};
+            parts[0] = {0u, partMax, 0u, 0u};
+            parts[1] = {partMax - 2u, n - (partMax - 2u), 0u, 0u};
             partCount = 2;
         }
         else
@@ -3118,7 +3188,7 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
         for (uint32_t j = 0; j < part.count; ++j)
         {
             const uint32_t g = part.first + j;
-            const V nrm = mul(itof0(ldi(vuData, (t + 4u * g + 3u) & 0x3FFu)), _mm_set1_ps(0.0078125f));
+            const V nrm = prog.skin ? ld(skinned, 4u * g + 3u) : mul(itof0(ldi(vuData, (t + 4u * g + 3u) & 0x3FFu)), _mm_set1_ps(0.0078125f));
             V acc = mul(q963, bc(nrm, 0));
             acc = madd(q964, bc(nrm, 1), acc);
             acc = madd(q965, bc(nrm, 2), acc);
@@ -3230,10 +3300,21 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
     const unsigned objectCsr = _mm_getcsr();
     _mm_setcsr((objectCsr & ~0x6000u) | 0x6000u | 0x8040u);
     const bool asObjects = partCount && gemObjectsWanted() && objectsWanted() && gifPacketQwords(vuData, 959u) && gifPacketQwords(vuData, 956u) &&
-                           objectPacket(prog, vuData, t, n, vuData, t, nullptr, fx, baseObject) && envObject(vuData, baseObject, envObj);
+                           objectPacket(prog, vuData, t, n, prog.skin ? skinned : vuData, prog.skin ? 0u : t, nullptr, fx, baseObject, 0u, clipObject) &&
+                           envObject(vuData, baseObject, envObj, prog.skin ? 18u : 28u);
     _mm_setcsr(objectCsr);
+    if (clipObject && !asObjects)
+    {
+        g_stats.gemFallback.fetch_add(1);
+        g_progStats[progIdx].fallback.fetch_add(1);
+        return false;
+    }
+    if (clipObject)
+        g_progStats[progIdx].clipped.fetch_add(1);
     m_cycle += 120u + 96u * n;
     m_state.cycles = m_cycle;
+    for (uint32_t q = 0; prog.skin && q < 4u * n; ++q)
+        std::memcpy(vuData + ((t + q) & 0x3FFu) * 16u, skinned + q * 16u, 16);
     if (fx.judgements != 0u)
     {
         const uint32_t shift = std::min(fx.judgements, 4u) * 6u;
@@ -3297,6 +3378,19 @@ void rwNativeLeftOnVu(const uint8_t *vuCode, uint32_t codeSize, uint32_t startPC
     for (uint32_t i = 0; i < 64u && startPC + i < codeSize; ++i)
         hash = (hash ^ vuCode[startPC + i]) * 0x100000001B3ull;
     Entry &e = s_entries[hash ^ (static_cast<uint64_t>(startPC) << 1) ^ (continuation ? 1u : 0u)];
+    // PS2X_RWLEFT_DUMP=1: the microcode of each new entry to rwleft_<pc>_<hash>.bin (tools/rwnative/rwident.py names it)
+    static const bool s_dump = std::getenv("PS2X_RWLEFT_DUMP") && std::atoi(std::getenv("PS2X_RWLEFT_DUMP")) != 0;
+    if (s_dump && e.runs == 0u)
+    {
+        char name[64];
+        std::snprintf(name, sizeof(name), "rwleft_%s%04x_%04llx.bin", continuation ? "c" : "", startPC,
+                      static_cast<unsigned long long>(hash & 0xFFFFu));
+        if (FILE *f = std::fopen(name, "wb"))
+        {
+            std::fwrite(vuCode, 1, codeSize, f);
+            std::fclose(f);
+        }
+    }
     e.pc = startPC, e.continuation = continuation, e.hash = hash;
     ++e.runs, e.verts += itop & 0x3FFu, e.ns += ns;
     static const int s_every = std::getenv("PS2X_RWNATIVE_REPORT") ? std::atoi(std::getenv("PS2X_RWNATIVE_REPORT")) : 10;
