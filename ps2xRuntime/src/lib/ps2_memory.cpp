@@ -1556,6 +1556,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
                     const int kMaxChainTags = 4096;
                     const bool rwonlyStats = buzz::rwonly::statsWanted();
+                    static const bool s_rwMpg = buzz::rwonly::mpgWanted();
                     const auto chainStart = rwonlyStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     std::vector<uint8_t> chainBuf = takeChainBuffer();
                     std::vector<std::pair<uint32_t, uint32_t>> chainSources;
@@ -1760,6 +1761,22 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                         }
 
+                        // buzz-native: a microcode upload already kept, its instructions left out (rw/rw_only.h, PS2X_RWMPG=1)
+                        if (!marked && hasPayload && transferTagData && channelBase == 0x10009000u && s_rwMpg &&
+                            !isScratchpad(dataAddr) && !g_vuCaptureArmed.load(std::memory_order_relaxed))
+                        {
+                            uint32_t mpg;
+                            std::memcpy(&mpg, tp + 12, 4u);
+                            const uint32_t bytes = static_cast<uint32_t>(tagQwc) * 16u;
+                            const uint32_t src = translateAddress(dataAddr);
+                            if (((mpg >> 24) & 0x7Fu) == 0x4Au && src + bytes <= PS2_RAM_SIZE &&
+                                buzz::rwonly::mpgMarker(src, mpg, m_rdram + src, bytes, markerCodes[1]))
+                            {
+                                std::memcpy(&markerCodes[0], tp + 8, 4u);
+                                marked = true;
+                                hasPayload = false;
+                            }
+                        }
                         if (marked)
                             appendChainBytes(chainBuf, reinterpret_cast<const uint8_t *>(markerCodes), 8u);
                         else if (transferTagData)

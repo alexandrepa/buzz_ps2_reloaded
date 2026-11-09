@@ -570,6 +570,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             pos += 16;
             continue;
         }
+        else if (opcode == VIF_MPG && (imm & 0x8000u) != 0u)
+        {
+            // buzz-native: microcode kept by the game thread (rw/rw_only.h, PS2X_RWMPG=1), no data follows
+            uint32_t count = 0u;
+            const buzz::rwonly::MpgUpload *up = buzz::rwonly::mpgUploads(imm & 0x7FFFu, count);
+            for (uint32_t k = 0; up && m_vu1Code && k < count; ++k)
+            {
+                if (up[k].dest >= PS2_VU1_CODE_SIZE)
+                    continue;
+                const uint32_t copyBytes = std::min<uint32_t>(up[k].bytes, PS2_VU1_CODE_SIZE - up[k].dest);
+                if (std::memcmp(m_vu1Code + up[k].dest, up[k].code, copyBytes) != 0)
+                {
+                    std::memcpy(m_vu1Code + up[k].dest, up[k].code, copyBytes);
+                    markVU1CodeModified();
+                }
+            }
+            continue;
+        }
         else if (opcode == VIF_MPG)
         {
             uint32_t destAddr = (uint32_t)imm * 8u;
