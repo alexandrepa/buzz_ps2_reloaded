@@ -165,18 +165,30 @@ namespace
 }
 
 namespace buzz { extern bool g_gsAsyncAllowed; }
+
 #if defined(__ANDROID__)
 namespace buzz { void androidLoadEnvironment(const std::filesystem::path &filesDir); void androidInstallInput(); }
 #endif
 
 // buzz-native: the reference setting of chantier 1 is the default (a variable already set keeps its value;
-// PS2X_LEGACY=1 keeps the old VIF -> VU1 -> GIF path). Called first in main, before any of them is read.
+// PS2X_LEGACY=1 keeps the old VIF -> VU1 -> GIF path). A constructor of priority 101 runs before the static
+// initializers of the other files, some of which read these variables (rw_only.cpp: PS2X_RWONLY).
+static void applyDefaultEnvironment();
+__attribute__((constructor(101))) static void applyDefaultEnvironmentEarly()
+{
+#if defined(__ANDROID__) && defined(PS2X_DEFAULT_BOOT_ELF)
+    // <files>/env first (its values and PS2X_LEGACY win; main loads it again, once stderr goes to logcat)
+    buzz::androidLoadEnvironment(std::filesystem::path(PS2X_DEFAULT_BOOT_ELF).parent_path().parent_path());
+#endif
+    applyDefaultEnvironment();
+}
 static void applyDefaultEnvironment()
 {
     static const char *const kDefaults[][2] = {
         {"PS2X_RWGPU", "3"}, {"PS2X_RWSKIN", "2"}, {"PS2X_RWCLIP", "1"}, {"PS2X_GPU_MERGE", "3"},
         {"PS2X_RWGEM", "1"}, {"PS2X_RWNEAR", "1"}, {"PS2X_RWUVA", "1"}, {"PS2X_RWRASTER", "1"},
-        {"PS2X_WAIT_BLOCK", "1"}, {"PS2X_RWXD", "1"}, {"PS2X_RWONLY", "1"}};
+        {"PS2X_WAIT_BLOCK", "1"}, {"PS2X_RWXD", "1"}, {"PS2X_RWONLY", "1"},
+        {"PS2X_GPU_LEAN", "1"}, {"PS2X_RWMPG", "1"}};
     const char *legacy = std::getenv("PS2X_LEGACY");
     if (legacy && legacy[0] && legacy[0] != '0')
         return;
@@ -193,7 +205,6 @@ int main(int argc, char *argv[])
     buzz::androidLoadEnvironment(std::filesystem::path(PS2X_DEFAULT_BOOT_ELF).parent_path().parent_path()); // <files>/env
 #endif
 #endif
-    applyDefaultEnvironment(); // after <files>/env on Android: its values (and PS2X_LEGACY) win
     setupTerminateLogger();
 
     try
