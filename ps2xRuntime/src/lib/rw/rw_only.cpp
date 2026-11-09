@@ -10,6 +10,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <climits>
+#include <memory>
+#include <unordered_map>
+#include <vector>
 
 namespace buzz::rwonly
 {
@@ -147,6 +150,93 @@ namespace buzz::rwonly
             }
             std::fprintf(stderr, "\n");
         }
+    }
+
+    bool mpgWanted()
+    {
+        static const bool wanted = std::getenv("PS2X_RWMPG") && std::atoi(std::getenv("PS2X_RWMPG")) != 0;
+        return wanted;
+    }
+
+    namespace
+    {
+        struct MpgCopy
+        {
+            uint32_t bytes;
+            std::unique_ptr<uint8_t[]> data;
+            std::vector<MpgUpload> uploads; // into data
+        };
+        constexpr uint32_t kMpgIds = 0x8000u;
+        // never freed: a chain still queued may name any of them; a new version of a source takes a new id
+        std::atomic<MpgCopy *> g_mpgCopies[kMpgIds];
+        uint32_t g_mpgNext = 0u;                          // game thread
+        std::unordered_map<uint64_t, uint32_t> g_mpgIds; // (source, MPG code) -> latest id, game thread
+
+        // the MPG of the tag, then the data's codes: only MPG (with their instructions), NOP and FLUSH, to its end
+        bool parseMpgs(uint32_t mpgCode, const uint8_t *data, uint32_t bytes, std::vector<MpgUpload> &out)
+        {
+            uint32_t code = mpgCode, pos = 0u;
+            for (;;)
+            {
+                const uint32_t op = (code >> 24) & 0x7Fu;
+                if (op == 0x4Au)
+                {
+                    const uint32_t n = (((code >> 16) & 0xFFu) ? ((code >> 16) & 0xFFu) : 256u) * 8u;
+                    if ((code & 0x8000u) || pos + n > bytes)
+                        return false;
+                    out.push_back({(code & 0x7FFu) * 8u, n, data + pos});
+                    pos += n;
+                }
+                else if (op != 0x00u && op != 0x10u && op != 0x11u && op != 0x13u)
+                    return false;
+                if (pos == bytes)
+                    return true;
+                if (pos + 4u > bytes)
+                    return false;
+                std::memcpy(&code, data + pos, 4u);
+                pos += 4u;
+            }
+        }
+    }
+
+    bool mpgMarker(uint32_t srcAddr, uint32_t mpgCode, const uint8_t *data, uint32_t bytes, uint32_t &marker)
+    {
+        const uint64_t key = (static_cast<uint64_t>(srcAddr) << 32) | mpgCode;
+        const auto it = g_mpgIds.find(key);
+        if (it != g_mpgIds.end())
+        {
+            const MpgCopy *c = g_mpgCopies[it->second].load(std::memory_order_relaxed);
+            if (!c)
+                return false; // refused: not microcode alone
+            if (c->bytes == bytes && std::memcmp(c->data.get(), data, bytes) == 0)
+            {
+                marker = (mpgCode & 0x80000000u) | (0x4Au << 24) | 0x8000u | it->second;
+                return true;
+            }
+        }
+        if (g_mpgNext >= kMpgIds)
+            return false; // microcode rewritten too often: copied as before
+        const uint32_t id = g_mpgNext++;
+        g_mpgIds[key] = id;
+        std::vector<MpgUpload> uploads;
+        if (!parseMpgs(mpgCode, data, bytes, uploads))
+            return false; // the id stays empty: this source is copied from now on
+        auto *c = new MpgCopy{bytes, std::make_unique<uint8_t[]>(bytes), std::move(uploads)};
+        std::memcpy(c->data.get(), data, bytes);
+        for (MpgUpload &u : c->uploads)
+            u.code = c->data.get() + (u.code - data);
+        g_mpgCopies[id].store(c, std::memory_order_release); // the chain's hand-over to the VU worker also orders it
+        marker = (mpgCode & 0x80000000u) | (0x4Au << 24) | 0x8000u | id;
+        return true;
+    }
+
+    const MpgUpload *mpgUploads(uint32_t id, uint32_t &count)
+    {
+        const MpgCopy *c = id < kMpgIds ? g_mpgCopies[id].load(std::memory_order_acquire) : nullptr;
+        if (!c)
+            return nullptr;
+        count = static_cast<uint32_t>(c->uploads.size());
+        return c->uploads.data();
     }
 
     void notePacket(const uint8_t *data, uint32_t size)

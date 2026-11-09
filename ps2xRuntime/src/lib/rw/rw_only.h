@@ -35,4 +35,19 @@ namespace buzz::rwonly
         g_stats.vifCodes[opcode & 0x7Fu].fetch_add(1u, std::memory_order_relaxed);
         g_stats.vifBytes[opcode & 0x7Fu].fetch_add(bytes, std::memory_order_relaxed);
     }
+
+    // PS2X_RWMPG=1 (voie V22): a VIF1 chain's microcode (a DMA tag whose second VIFcode is an MPG and whose data holds
+    // only MPG instructions, NOP and FLUSH codes: RenderWare's pipeline code, RET of 677 qwords) is not copied into the
+    // chain: the game thread keeps an immutable copy per (source, MPG code) and version, the chain carries MPG with
+    // imm 0x8000 | id and no data, and the VU worker loads the kept uploads (same compare as an MPG)
+    bool mpgWanted();
+    // game thread: the MPG code of the tag and the tag's data in RDRAM; true and the marker code when the data stays out
+    bool mpgMarker(uint32_t srcAddr, uint32_t mpgCode, const uint8_t *data, uint32_t bytes, uint32_t &marker);
+    struct MpgUpload
+    {
+        uint32_t dest, bytes; // in the VU1 micro memory
+        const uint8_t *code;
+    };
+    // VU worker: the kept uploads of a marker's id, null if unknown
+    const MpgUpload *mpgUploads(uint32_t id, uint32_t &count);
 }
