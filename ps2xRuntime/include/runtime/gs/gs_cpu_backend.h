@@ -47,6 +47,10 @@ public:
     // buzz-native: VRAM written from outside (pages copied by the GPU backend): the texture read caches are stale
     void VramWritten();
     const uint16_t *ClutData() const { return m_clut.data(); }
+    // buzz-native (PS2X_GPU_LEAN): a stamp of the content of VRAM pages [first, end) (0: unknown), given by the GPU
+    // backend; CLUT loads from unchanged pages then reuse their entries
+    using VramStampFunc = uint64_t (*)(void *, uint32_t, uint32_t);
+    void SetVramStamp(VramStampFunc fn, void *ctx) { m_vramStamp = fn; m_vramStampCtx = ctx; }
 
     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override;
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
@@ -134,6 +138,8 @@ private:
     std::array<WriteVramFunc, kPsmHandlerCount> m_writeVramFuncs{};
     std::array<uint16_t, 512> m_clut{};
     std::array<uint32_t, 2> m_clutCbp{};
+    VramStampFunc m_vramStamp = nullptr;
+    void *m_vramStampCtx = nullptr;
     GSMem::TexturePageCache m_texturePageCache;
 
     GSTransferCommand m_transfer{};

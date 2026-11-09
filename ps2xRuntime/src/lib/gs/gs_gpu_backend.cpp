@@ -117,6 +117,7 @@ namespace
     X(PFNGLGENBUFFERSPROC, GenBuffers)                                                                            \
     X(PFNGLBINDBUFFERPROC, BindBuffer)                                                                            \
     X(PFNGLBUFFERDATAPROC, BufferData)                                                                            \
+    X(PFNGLBUFFERSUBDATAPROC, BufferSubData)                                                                      \
     X(PFNGLGENVERTEXARRAYSPROC, GenVertexArrays)                                                                  \
     X(PFNGLBINDVERTEXARRAYPROC, BindVertexArray)                                                                  \
     X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer)                                                          \
@@ -489,6 +490,18 @@ void main()
         return h;
     }
 
+    // four independent lanes (PS2X_GPU_LEAN: the VRAM pages hashed at each texture lookup after an upload), about
+    // four times hashBytes's throughput
+    uint64_t hashPage(const uint8_t *data, size_t size)
+    {
+        uint64_t h[4] = {0x9E3779B97F4A7C15ull ^ size, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull};
+        const uint64_t *words = reinterpret_cast<const uint64_t *>(data);
+        for (size_t i = 0; i + 4u <= size / 8u; i += 4u)
+            for (size_t l = 0; l < 4u; ++l)
+                h[l] = (h[l] ^ words[i + l]) * 0x100000001B3ull + (h[l] >> 29);
+        return h[0] ^ (h[1] * 0x9E3779B97F4A7C15ull) ^ (h[2] * 0xC2B2AE3D27D4EB4Full) ^ (h[3] * 0x165667B19E3779F9ull);
+    }
+
     std::atomic<uint32_t> g_unsupported[16];
     const char *kUnsupported[16] = {"points/lines", "DATE", "partial FBMSK", "blend mode", "16-bit render target",
                                     "COLCLAMP=0", "Ad blend factor", "PABE with this blend", "", "", "", "", "", "", "", ""};
@@ -758,6 +771,21 @@ struct GSGpuBackend::Impl
     // Two runs: an additive pass right after its opaque base token (Gem: same mesh and placement) waits in run 1, drawn
     // after run 0, and the opaque tokens that follow join run 0 before it: they commute (see opaqueToken)
     const bool mergeRuns = mergeLevel >= 3;
+    // PS2X_GPU_LEAN=1: CPU of the GPU thread (chantier 1, V21): CLUT loads from cached source addresses and reused
+    // while their pages keep their content (gs_cpu_backend.cpp), the CLUT's hash only after a load, page hashes on four
+    // lanes, texture rows for every format, vertices in a ring, redundant fixed-function state skipped (GlShadow), at
+    // most one idle flush per 2 ms
+    const bool lean = []
+    {
+        const char *env = std::getenv("PS2X_GPU_LEAN");
+        return env && std::atoi(env) > 0;
+    }();
+    bool clutHashValid = false;
+    size_t ringSize = 0, ringHead = 0; // vertex ring (PS2X_GPU_LEAN)
+    uint64_t texResolves = 0, texForced = 0, wakes = 0, idleFlushes = 0;
+    std::chrono::steady_clock::time_point lastIdleFlush{};
+    uint64_t vertexBytes = 0;
+    uint64_t clutHashValue = 0;
     struct PendingRun
     {
         bool pending = false;
@@ -1010,6 +1038,7 @@ struct GSGpuBackend::Impl
         {
             bindNative(width, rows);
             gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, nativeFbo);
+            shadow.valid = false; // PS2X_GPU_LEAN: the draws set their state again
             gl.Disable(GL_SCISSOR_TEST);
             gl.BlitFramebuffer(0, static_cast<GLint>(y0 * scaleY), static_cast<GLint>(width * scale),
                                static_cast<GLint>((y0 + rows) * scaleY), 0, 0, static_cast<GLint>(width),
@@ -1038,6 +1067,7 @@ struct GSGpuBackend::Impl
         currentTexture = 0;
         bindFramebuffer(tex, 0);
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER, nativeFbo);
+        shadow.valid = false; // PS2X_GPU_LEAN: the draws set their state again
         gl.Disable(GL_SCISSOR_TEST);
         gl.BlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(rows), 0, static_cast<GLint>(y0 * scaleY),
                            static_cast<GLint>(width * scale), static_cast<GLint>((y0 + rows) * scaleY), GL_COLOR_BUFFER_BIT,
@@ -1210,6 +1240,7 @@ struct GSGpuBackend::Impl
                 continue;
             }
             const auto start = std::chrono::steady_clock::now();
+            ++wakes;
             for (Command &command : work)
                 process(command);
             giveBackSpares(work);
@@ -1230,7 +1261,15 @@ struct GSGpuBackend::Impl
                 if (!merge || std::getenv("PS2X_GPU_MERGE_IDLE"))
                     flushBatch(BrIdle); // merging: the open batches wait for the next flush (every read path flushes)
                 collectTimers(timerNext);
-                gl.Flush();
+                // PS2X_GPU_LEAN: at most one flush per 2 ms (the worker wakes many times per frame; each flush also
+                // wakes Mesa's threads); the presentation flushes its fence itself
+                const auto now = std::chrono::steady_clock::now();
+                if (!lean || now - lastIdleFlush >= std::chrono::milliseconds(2))
+                {
+                    gl.Flush();
+                    lastIdleFlush = now;
+                    ++idleFlushes;
+                }
             }
             static const bool s_stats = std::getenv("PS2X_GS_GPU_STATS") != nullptr;
             if (s_stats)
@@ -1242,12 +1281,13 @@ struct GSGpuBackend::Impl
                 const double sec = std::chrono::duration<double>(now - s_last).count();
                 if (sec >= 2.0)
                 {
-                    std::fprintf(stderr, "[gs-gpu] per s: prims=%.0f draws=%.0f decodes=%.0f decodedTexels=%.0f writebacks=%.0f rtUploads=%.0f feedback=%.0f textures=%zu texMB=%.1f evicted=%llu gpuPresents=%.0f busy=%.0f%%\n",
+                    std::fprintf(stderr, "[gs-gpu] per s: prims=%.0f draws=%.0f decodes=%.0f decodedTexels=%.0f writebacks=%.0f rtUploads=%.0f feedback=%.0f textures=%zu texMB=%.1f evicted=%llu gpuPresents=%.0f busy=%.0f%% vtxKB=%.0f texResolves=%.0f texForced=%.0f wakes=%.0f flushes=%.0f\n",
                                  prims.exchange(0) / sec, drawCalls.exchange(0) / sec, decodes.exchange(0) / sec,
                                  decodedTexels.exchange(0) / sec, writeBacks.exchange(0) / sec, rtUploads.exchange(0) / sec,
                                  feedbackCopies.exchange(0) / sec, textures.size(), textureBytes / 1048576.0,
                                  static_cast<unsigned long long>(evictedTextures), static_cast<double>(gpuPresents) / sec,
-                                 100.0 * s_busy / 1e9 / sec);
+                                 100.0 * s_busy / 1e9 / sec, vertexBytes / 1024.0 / sec, texResolves / sec, texForced / sec, wakes / sec, idleFlushes / sec);
+                    vertexBytes = texResolves = texForced = wakes = idleFlushes = 0;
                     const uint64_t frames = gpuPresents;
                     gpuPresents = 0;
                     std::string causes = " weaves=" + std::to_string(weaves);
@@ -1275,7 +1315,7 @@ struct GSGpuBackend::Impl
     {
         switch (command.kind)
         {
-        case Command::Kind::LoadClut: cpu.LoadClut(command.tex0, command.texclut); break;
+        case Command::Kind::LoadClut: cpu.LoadClut(command.tex0, command.texclut); clutHashValid = false; break;
         case Command::Kind::BeginTransfer:
             transfer = command.transfer;
             rasterRecording = -1;
@@ -1470,6 +1510,7 @@ struct GSGpuBackend::Impl
             break;
         case Command::Kind::LoadClut:
             cpu.LoadClut(command.tex0, command.texclut);
+            clutHashValid = false;
             if (textureCaptureLeft)
                 if (FILE *f = std::fopen((textureCapturePrefix + "-transfers.log").c_str(), "a"))
                 {
@@ -1785,12 +1826,26 @@ struct GSGpuBackend::Impl
         rt.vramY1 = std::max(rt.vramY1, std::min(rt.height, ((end-base+perRow-1u)/perRow)*ph));
         rt.vramNewer = true;
     }
+    // PS2X_GPU_LEAN: the CPU backend's CLUT loads reuse their entries while their source pages keep this stamp
+    static uint64_t pagesStamp(void *ctx, uint32_t first, uint32_t end)
+    {
+        Impl &self = *static_cast<Impl *>(ctx);
+        if (!self.glReady || first >= end || end > 512u)
+            return 0u;
+        uint64_t stamp = 0x84222325CBF29CE4ull;
+        for (uint32_t page = first; page < end; ++page)
+        {
+            self.refreshPage(page);
+            stamp = (stamp ^ self.pageHash[page]) * 0x100000001B3ull + page;
+        }
+        return stamp | 1u;
+    }
     void refreshPage(uint32_t page)
     {
         if (!pageDirty[page])
             return;
         pageDirty[page] = 0u;
-        const uint64_t h = hashBytes(vram + page * 8192u, 8192u);
+        const uint64_t h = lean ? hashPage(vram + page * 8192u, 8192u) : hashBytes(vram + page * 8192u, 8192u);
         if (h != pageHash[page])
         {
             pageHash[page] = h;
@@ -2153,7 +2208,12 @@ struct GSGpuBackend::Impl
             const bool clut16 = tex.cpsm == GS_PSM_CT16 || tex.cpsm == GS_PSM_CT16S;
             const uint16_t *clut = cpu.ClutData();
             // the whole CLUT buffer: entries used depend on CSA/CSM (cheap to hash, 1 KiB)
-            k.clutHash = hashBytes(reinterpret_cast<const uint8_t *>(clut), 1024u) ^ (four ? 1u : 0u) ^ (clut16 ? 2u : 0u);
+            if (!lean || !clutHashValid)
+            {
+                clutHashValue = lean ? hashPage(reinterpret_cast<const uint8_t *>(clut), 1024u) : hashBytes(reinterpret_cast<const uint8_t *>(clut), 1024u);
+                clutHashValid = true;
+            }
+            k.clutHash = clutHashValue ^ (four ? 1u : 0u) ^ (clut16 ? 2u : 0u);
         }
         const bool usesTexa = tex.psm == GS_PSM_CT24 || tex.psm == GS_PSM_CT16 || tex.psm == GS_PSM_CT16S ||
                               (indexed && tex.cpsm != GS_PSM_CT32);
@@ -2386,10 +2446,13 @@ struct GSGpuBackend::Impl
                               textureBytes + (4ull << (std::min<uint32_t>(ctx.tex0.tw, 10u) + std::min<uint32_t>(ctx.tex0.th, 10u))) > textureBudget))
                 flushBatch(BrSync);
             sampledRows(state, verts, used, sampleY0, sampleY1);
-            if (texturesDirty || !haveKey || !key.tme || (feedbackTexture && lastTexName == feedbackTexture) ||
-                std::memcmp(&lastTex0, &ctx.tex0, sizeof(lastTex0)) != 0 ||
-                std::memcmp(&lastTexa, &state.texa, sizeof(lastTexa)) != 0)
+            const bool forced = !haveKey || !key.tme || (feedbackTexture && lastTexName == feedbackTexture) ||
+                                std::memcmp(&lastTex0, &ctx.tex0, sizeof(lastTex0)) != 0 ||
+                                std::memcmp(&lastTexa, &state.texa, sizeof(lastTexa)) != 0;
+            if (texturesDirty || forced)
             {
+                ++texResolves;
+                texForced += forced;
                 lastTexName = resolveTexture(state, lastLimitW, lastLimitH);
                 lastTexScale = 0u; // decoded textures are native, render targets (and their copies) upscaled
                 if (lastTexName == feedbackTexture)
@@ -2681,13 +2744,78 @@ struct GSGpuBackend::Impl
     uint32_t lastLimitW = 1, lastLimitH = 1, lastTexScale = 0; // texScale: 1 when the texture is upscaled
 
     // GS blend (A - B) * C + D onto dual-source blending; false when not expressible
+    // PS2X_GPU_LEAN: the fixed-function state the draws set, to skip the calls that would not change it (each one is
+    // marshalled by Mesa's glthread). Only executeDraw and setBlend use it; the other functions that set this state
+    // (target row copies, ES depth read, presentation) forget it, rw_render does not touch it
+    struct GlShadow
+    {
+        bool valid = false;
+        GLint viewport[4]{}, scissor[4]{};
+        GLenum depthFunc = 0, blendSrc = 0, blendDst = 0, blendEq = 0;
+        GLboolean colorMask[4]{}, depthMask = 0;
+        int blend = -1; // -1 unknown
+        float blendAlpha = -1.0f;
+    } shadow;
+    void shadowViewport(GLint w, GLint h)
+    {
+        if (!lean || !shadow.valid || shadow.viewport[2] != w || shadow.viewport[3] != h)
+            gl.Viewport(0, 0, w, h);
+        shadow.viewport[2] = w, shadow.viewport[3] = h;
+    }
+    void shadowScissor(GLint x, GLint y, GLint w, GLint h)
+    {
+        if (!lean || !shadow.valid || shadow.scissor[0] != x || shadow.scissor[1] != y || shadow.scissor[2] != w || shadow.scissor[3] != h)
+            gl.Scissor(x, y, w, h);
+        shadow.scissor[0] = x, shadow.scissor[1] = y, shadow.scissor[2] = w, shadow.scissor[3] = h;
+    }
+    void shadowDepthFunc(GLenum f)
+    {
+        if (!lean || !shadow.valid || shadow.depthFunc != f)
+            gl.DepthFunc(f);
+        shadow.depthFunc = f;
+    }
+    void shadowMasks(GLboolean r, GLboolean g, GLboolean b, GLboolean a, GLboolean depth)
+    {
+        if (!lean || !shadow.valid || shadow.colorMask[0] != r || shadow.colorMask[1] != g || shadow.colorMask[2] != b ||
+            shadow.colorMask[3] != a)
+            gl.ColorMask(r, g, b, a);
+        if (!lean || !shadow.valid || shadow.depthMask != depth)
+            gl.DepthMask(depth);
+        shadow.colorMask[0] = r, shadow.colorMask[1] = g, shadow.colorMask[2] = b, shadow.colorMask[3] = a;
+        shadow.depthMask = depth;
+    }
+    void shadowBlend(bool on, GLenum src = 0, GLenum dst = 0, GLenum eq = 0)
+    {
+        const bool known = lean && shadow.valid;
+        if (!on)
+        {
+            if (!known || shadow.blend != 0)
+                gl.Disable(GL_BLEND);
+            shadow.blend = 0;
+            return;
+        }
+        if (!known || shadow.blend != 1)
+            gl.Enable(GL_BLEND);
+        if (!known || shadow.blend != 1 || shadow.blendSrc != src || shadow.blendDst != dst)
+            gl.BlendFuncSeparate(src, dst, GL_ONE, GL_ZERO);
+        if (!known || shadow.blend != 1 || shadow.blendEq != eq)
+            gl.BlendEquationSeparate(eq, GL_FUNC_ADD);
+        shadow.blend = 1, shadow.blendSrc = src, shadow.blendDst = dst, shadow.blendEq = eq;
+    }
+    void shadowBlendAlpha(float a)
+    {
+        if (!lean || !shadow.valid || shadow.blendAlpha != a)
+            gl.BlendColor(0.0f, 0.0f, 0.0f, a);
+        shadow.blendAlpha = a;
+    }
+
     bool setBlend(const DrawKey &k)
     {
         if (!k.abe)
         {
             if (!dual)
                 setI(cu->factorInAlpha, 0);
-            gl.Disable(GL_BLEND);
+            shadowBlend(false);
             return true;
         }
         const uint32_t A = k.alpha & 3u, B = (k.alpha >> 2) & 3u, C = (k.alpha >> 4) & 3u, D = (k.alpha >> 6) & 3u;
@@ -2704,7 +2832,7 @@ struct GSGpuBackend::Impl
             X = fix ? GL_CONSTANT_ALPHA : GL_SRC_ALPHA;
             IX = fix ? GL_ONE_MINUS_CONSTANT_ALPHA : GL_ONE_MINUS_SRC_ALPHA;
             if (fix)
-                gl.BlendColor(0.0f, 0.0f, 0.0f, std::min(1.0f, static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f));
+                shadowBlendAlpha(std::min(1.0f, static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f));
             setI(cu->factorInAlpha, fix ? 0 : 1);
         }
         bool ok = true;
@@ -2758,9 +2886,7 @@ struct GSGpuBackend::Impl
         }
         if (k.pabe && !(A == 0u && B == 1u && D == 1u))
             unsupported(7);
-        gl.Enable(GL_BLEND);
-        gl.BlendFuncSeparate(src, dst, GL_ONE, GL_ZERO);
-        gl.BlendEquationSeparate(eq, GL_FUNC_ADD);
+        shadowBlend(true, src, dst, eq);
         return true;
     }
 
@@ -2965,9 +3091,13 @@ struct GSGpuBackend::Impl
         const GLuint sampledTexture = k.tme && k.texName == rt.tex ?
             (destinationCopy ? destinationCopy : snapshotFeedback(rt)) : k.texName;
         bindFramebuffer(rt.tex, dt.tex);
-        gl.Viewport(0, 0, rt.width * scale, rt.height * scaleY);
-        gl.Enable(GL_SCISSOR_TEST);
-        gl.Scissor(k.sx0 * scale, k.sy0 * scaleY, std::max(0, static_cast<int>(k.sx1) - static_cast<int>(k.sx0) + 1) * scale,
+        shadowViewport(rt.width * scale, rt.height * scaleY);
+        if (!lean || !shadow.valid)
+        {
+            gl.Enable(GL_SCISSOR_TEST);
+            gl.Enable(GL_DEPTH_TEST);
+        }
+        shadowScissor(k.sx0 * scale, k.sy0 * scaleY, std::max(0, static_cast<int>(k.sx1) - static_cast<int>(k.sx0) + 1) * scale,
                    std::max(0, static_cast<int>(k.sy1) - static_cast<int>(k.sy0) + 1) * scaleY);
         const bool runDraw = object && object->run >= 0 && objects->runSize(object->run) > 1u;
         cu = runDraw ? &ur : object ? &uo : &u;
@@ -3025,12 +3155,12 @@ struct GSGpuBackend::Impl
         GLboolean wa = rt.psm == GS_PSM_CT24 ? GL_FALSE : channel(24);
 
         const uint32_t ztst = static_cast<uint32_t>((k.test >> 17) & 3u);
-        gl.Enable(GL_DEPTH_TEST);
-        gl.DepthFunc(ztst == 0u ? GL_NEVER : ztst == 1u ? GL_ALWAYS : ztst == 2u ? GL_GEQUAL : GL_GREATER);
+        shadowDepthFunc(ztst == 0u ? GL_NEVER : ztst == 1u ? GL_ALWAYS : ztst == 2u ? GL_GEQUAL : GL_GREATER);
         const bool zwrite = !k.zmask;
 
         GLenum mode = GL_TRIANGLES;
         GLsizei count = static_cast<GLsizei>(vertices.size());
+        GLint firstVertex = 0;
         if (object)
         {
             const float target[4] = {object->originX, object->originY, 2.0f / static_cast<float>(rt.width), 2.0f / static_cast<float>(rt.height)};
@@ -3051,7 +3181,23 @@ struct GSGpuBackend::Impl
         else
         {
             gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
-            gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(Vertex)), vertices.data(), GL_STREAM_DRAW);
+            const size_t bytes = vertices.size() * sizeof(Vertex);
+            vertexBytes += bytes;
+            if (lean)
+            {
+                // PS2X_GPU_LEAN: the batches follow each other in a ring, orphaned when full, instead of a new store each
+                if (ringHead + bytes > ringSize)
+                {
+                    ringSize = std::max<size_t>(ringSize ? ringSize : (4u << 20), bytes);
+                    gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(ringSize), nullptr, GL_STREAM_DRAW);
+                    ringHead = 0;
+                }
+                gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(ringHead), static_cast<GLsizeiptr>(bytes), vertices.data());
+                firstVertex = static_cast<GLint>(ringHead / sizeof(Vertex));
+                ringHead += bytes;
+            }
+            else
+                gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), vertices.data(), GL_STREAM_DRAW);
             gl.BindVertexArray(vao);
         }
 
@@ -3063,12 +3209,12 @@ struct GSGpuBackend::Impl
         const auto pass = [&](int atPass, GLboolean r, GLboolean g, GLboolean b, GLboolean a, bool depth)
         {
             setI(cu->atPass, atPass);
-            gl.ColorMask(r, g, b, a);
-            gl.DepthMask(depth ? GL_TRUE : GL_FALSE);
+            shadowMasks(r, g, b, a, depth ? GL_TRUE : GL_FALSE);
+            shadow.valid = true;
             if (object)
                 objects->draw(mode, count);
             else
-                gl.DrawArrays(mode, 0, count);
+                gl.DrawArrays(mode, firstVertex, count);
             drawCalls.fetch_add(1u, std::memory_order_relaxed);
             if (atPass == 2)
                 ++breaks[object ? BrPass2Object : BrPass2];
@@ -3377,6 +3523,7 @@ struct GSGpuBackend::Impl
         gl.Viewport(0, 0, static_cast<GLint>(w), static_cast<GLint>(h));
         gl.Disable(GL_BLEND);
         gl.Disable(GL_DEPTH_TEST);
+        shadow.valid = false; // PS2X_GPU_LEAN: the draws set their state again
         gl.Disable(GL_SCISSOR_TEST);
         gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         gl.UseProgram(depthPackProgram);
@@ -3558,6 +3705,7 @@ struct GSGpuBackend::Impl
         }
         bindFramebuffer(rt->tex, 0);
         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
+        shadow.valid = false; // PS2X_GPU_LEAN: the draws set their state again
         gl.Disable(GL_SCISSOR_TEST);
         // Interlaced FRAME mode fields (half height): PS2X_GS_DEINTERLACE=0 line-doubles the field (bob, as the CPU
         // path), 1 weaves it with the previous field of the other parity (full height, still images stable), 2
@@ -3767,6 +3915,8 @@ void GSGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m->vram = vram;
     m->vramSize = vramSize;
     m->cpu.Initialize(vram, vramSize);
+    if (m->lean)
+        m->cpu.SetVramStamp(&Impl::pagesStamp, m.get());
     m->pageDirty.fill(1u);
 }
 
@@ -3775,6 +3925,7 @@ void GSGpuBackend::Reset()
     m->call([this]
             {
                 m->cpu.Reset();
+                m->clutHashValid = false;
                 m->vertices.clear();
                 m->haveKey = false;
                 for (auto &rt : m->targets)
@@ -3805,6 +3956,7 @@ bool GSGpuBackend::LoadState(const uint8_t *data, size_t size)
     m->call([&]
             {
                 ok = m->cpu.LoadState(data, size);
+                m->clutHashValid = false;
                 m->vertices.clear();
                 m->haveKey = false;
                 for (auto &rt : m->targets)

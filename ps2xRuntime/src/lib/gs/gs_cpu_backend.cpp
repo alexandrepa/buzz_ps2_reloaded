@@ -1523,6 +1523,86 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
     const bool loadCsm1Suffix = tex0.csm == 0u && thirtyTwoBit && !fourBit;
     const uint32_t firstEntry = loadCsm1Suffix ? destinationBase : 0u;
 
+    // PS2X_GPU_LEAN=1: the source byte address of each entry, computed once per palette placement (RenderWare reloads
+    // the same palettes with every draw), then read straight from VRAM
+    static const bool s_lean = std::getenv("PS2X_GPU_LEAN") && std::atoi(std::getenv("PS2X_GPU_LEAN")) > 0;
+    if (s_lean && m_vram)
+    {
+        struct Placement
+        {
+            uint64_t key = ~0ull;
+            std::array<uint32_t, 256> address;
+            uint32_t pageFirst = 0, pageEnd = 0;
+        };
+        // the entries a load wrote, reused while the pages they come from keep their content
+        struct Loaded
+        {
+            uint64_t key = ~0ull, stamp = 0;
+            std::array<uint16_t, 256> lo, hi;
+        };
+        static thread_local std::vector<Loaded> s_loaded(1024);
+        static thread_local std::vector<Placement> s_placements(1024);
+        const uint32_t width = tex0.csm == 0u ? 1u : (texclut.cbw != 0u ? static_cast<uint32_t>(texclut.cbw) : 1u);
+        const uint64_t key = static_cast<uint64_t>(tex0.cbp) | (static_cast<uint64_t>(tex0.cpsm & 0x3Fu) << 14) |
+                             (static_cast<uint64_t>(tex0.csm) << 20) | (static_cast<uint64_t>(width) << 21) |
+                             (static_cast<uint64_t>(texclut.cou) << 27) | (static_cast<uint64_t>(texclut.cov) << 33);
+        Placement &place = s_placements[((key * 0x9E3779B97F4A7C15ull) >> 40) & 1023u];
+        if (place.key != key)
+        {
+            place.key = key;
+            for (uint32_t entry = 0; entry < 256u; ++entry)
+            {
+                const uint32_t index = tex0.csm == 0u ? swizzleClutIndexCSM1(entry) : 0u;
+                const uint32_t x = tex0.csm == 0u ? (index & 0x0Fu) : (static_cast<uint32_t>(texclut.cou) << 4u) + entry;
+                const uint32_t y = tex0.csm == 0u ? (index >> 4u) : static_cast<uint32_t>(texclut.cov);
+                place.address[entry] = GSMem::ByteAddress(tex0.cpsm, tex0.cbp, width, x, y);
+            }
+            const auto [lo, hi] = std::minmax_element(place.address.begin(), place.address.end());
+            place.pageFirst = *lo / 8192u;
+            place.pageEnd = *hi / 8192u + 1u;
+        }
+        const uint64_t loadKey = key ^ (static_cast<uint64_t>(tex0.csa & 0x1Fu) << 43) ^ (fourBit ? 1ull << 48 : 0ull);
+        const uint64_t stamp = m_vramStamp ? m_vramStamp(m_vramStampCtx, place.pageFirst, place.pageEnd) : 0u;
+        Loaded &done = s_loaded[((loadKey * 0x9E3779B97F4A7C15ull) >> 40) & 1023u];
+        const uint32_t mask = sixteenBit ? 0x1FFu : 0x0FFu;
+        if (stamp != 0u && done.key == loadKey && done.stamp == stamp)
+        {
+            for (uint32_t entry = firstEntry; entry < entryCount;)
+            {
+                // runs of destinations without wrapping
+                const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & mask;
+                const uint32_t n = std::min(entryCount - entry, mask + 1u - destination);
+                std::memcpy(&m_clut[destination], &done.lo[entry], n * 2u);
+                if (!sixteenBit)
+                    std::memcpy(&m_clut[destination + 256u], &done.hi[entry], n * 2u);
+                entry += n;
+            }
+            return;
+        }
+        done.key = stamp != 0u ? loadKey : ~0ull;
+        done.stamp = stamp;
+        for (uint32_t entry = firstEntry; entry < entryCount; ++entry)
+        {
+            const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
+            const uint8_t *source = m_vram + place.address[entry];
+            if (sixteenBit)
+            {
+                std::memcpy(&m_clut[destination], source, 2u);
+                done.lo[entry] = m_clut[destination];
+            }
+            else
+            {
+                uint32_t raw;
+                std::memcpy(&raw, source, 4u);
+                if (tex0.cpsm == GS_PSM_CT24)
+                    raw &= 0x00FFFFFFu;
+                m_clut[destination] = done.lo[entry] = static_cast<uint16_t>(raw & 0xFFFFu);
+                m_clut[destination + 256u] = done.hi[entry] = static_cast<uint16_t>(raw >> 16u);
+            }
+        }
+        return;
+    }
+
     for (uint32_t entry = firstEntry; entry < entryCount; ++entry)
     {
         uint32_t sourceX = 0u;
@@ -2133,20 +2213,28 @@ void GSCpuBackend::DecodeTexture(const GSDrawState &state, uint32_t *out)
     // buzz-native: CT32, T8 and T4 read a row at a time, indexed formats through their palette computed once
     // (PS2X_DECODE_VERIFY=1 compares with the texel by texel decoding below)
     static const bool s_verify = std::getenv("PS2X_DECODE_VERIFY") != nullptr;
-    if (m_vram && (tex.psm == GS_PSM_CT32 || tex.psm == GS_PSM_T8 || tex.psm == GS_PSM_T4))
+    // PS2X_GPU_LEAN=1: CT24, CT16, CT16S, T8H, T4HL and T4HH too
+    static const bool s_lean = std::getenv("PS2X_GPU_LEAN") && std::atoi(std::getenv("PS2X_GPU_LEAN")) > 0;
+    const bool four = tex.psm == GS_PSM_T4 || tex.psm == GS_PSM_T4HL || tex.psm == GS_PSM_T4HH;
+    const bool indexed = four || tex.psm == GS_PSM_T8 || tex.psm == GS_PSM_T8H;
+    const bool color16 = tex.psm == GS_PSM_CT16 || tex.psm == GS_PSM_CT16S;
+    if (m_vram && (tex.psm == GS_PSM_CT32 || tex.psm == GS_PSM_T8 || tex.psm == GS_PSM_T4 ||
+                   (s_lean && (indexed || color16 || tex.psm == GS_PSM_CT24))))
     {
         uint32_t palette[256];
-        const bool indexed = tex.psm != GS_PSM_CT32;
-        for (uint32_t i = 0; indexed && i < (tex.psm == GS_PSM_T4 ? 16u : 256u); ++i)
+        for (uint32_t i = 0; indexed && i < (four ? 16u : 256u); ++i)
             palette[i] = LookupCLUT(state, static_cast<u8>(i), tex.cpsm, tex.csm, tex.csa, tex.psm);
         uint32_t row[1024];
         for (int v = 0; v < texH; ++v)
         {
-            GSMem::ReadTextureRow(m_vram, tex.psm, tex.tbp0, tex.tbw, static_cast<uint32_t>(v), static_cast<uint32_t>(texW), row);
+            GSMem::ReadTextureRowAny(m_vram, tex.psm, tex.tbp0, tex.tbw, static_cast<uint32_t>(v), static_cast<uint32_t>(texW), row);
             uint32_t *dst = out + static_cast<size_t>(v) * texW;
             if (indexed)
                 for (int u = 0; u < texW; ++u)
-                    dst[u] = palette[row[u]];
+                    dst[u] = palette[row[u] & 0xFFu];
+            else if (color16)
+                for (int u = 0; u < texW; ++u)
+                    dst[u] = applyTexa(state.texa, tex.psm, Rgba5551ToRgba8888(row[u]));
             else
                 for (int u = 0; u < texW; ++u)
                     dst[u] = applyTexa(state.texa, tex.psm, row[u]);

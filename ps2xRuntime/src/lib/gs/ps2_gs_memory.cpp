@@ -295,17 +295,45 @@ namespace GSMem
             const u32 n = std::min<u32>(count, static_cast<u32>(T::PageExtent().x) - xx);
             for (u32 i = 0; i < n; ++i)
             {
-                const u32 addr = base + rows[xx + i];
-                if constexpr (bits == 32u)
-                    std::memcpy(&out[i], &data[(addr * 4u) & (MEMORY_SIZE - 4u)], 4u);
-                else if constexpr (bits == 8u)
-                    out[i] = data[addr & (MEMORY_SIZE - 1u)];
+                // as PixelStorageTraits::Read, without the page lookup
+                using P = typename T::PackedT;
+                const u32 b = (base + rows[xx + i]) * bits + static_cast<u32>(T::BitOffset());
+                P v;
+                std::memcpy(&v, &data[(b / 8u) & (MEMORY_SIZE - sizeof(P))], sizeof(P));
+                if constexpr (psm == C24)
+                    out[i] = static_cast<u32>(v) & 0x00FFFFFFu;
+                else if constexpr (psm == P4 || psm == P4HL || psm == P4HH)
+                    out[i] = (static_cast<u32>(v) >> (b % 8u)) & 0x0Fu;
                 else
-                    out[i] = (data[(addr >> 1) & (MEMORY_SIZE - 1u)] >> ((addr & 1u) * 4u)) & 0x0Fu;
+                    out[i] = static_cast<u32>(v);
             }
             x += n;
             out += n;
             count -= n;
+        }
+    }
+
+    template<PixelStorageMode psm, typename Table>
+    static u32 PixelByteAddress(const Table& table, u32 bp, u32 bw, u32 x, u32 y)
+    {
+        using Traits = PixelStorageTraits<psm>;
+        const u32 bits = Traits::Address(table, bp, bw, x, y) * UnpackedBitWidth(psm) + Traits::BitOffset();
+        return (bits / 8) & (MEMORY_SIZE - sizeof(typename Traits::PackedT));
+    }
+
+    u32 ByteAddress(u32 psm, u32 bp, u32 bw, u32 x, u32 y)
+    {
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32:
+        case C24:
+            return PixelByteAddress<C32>(PageTableC32, bp, bw, x, y);
+        case C16:
+            return PixelByteAddress<C16>(PageTableC16, bp, bw, x, y);
+        case C16S:
+            return PixelByteAddress<C16S>(PageTableC16S, bp, bw, x, y);
+        default:
+            return 0u;
         }
     }
 
@@ -324,6 +352,33 @@ namespace GSMem
             return true;
         default:
             return false;
+        }
+    }
+
+    bool ReadTextureRowAny(const u8* data, u32 psm, u32 bp, u32 bw, u32 y, u32 count, u32* out)
+    {
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C24:
+            ReadRow<C24>(PageTableC32, data, bp, bw, 0u, y, count, out);
+            return true;
+        case C16:
+            ReadRow<C16>(PageTableC16, data, bp, bw, 0u, y, count, out);
+            return true;
+        case C16S:
+            ReadRow<C16S>(PageTableC16S, data, bp, bw, 0u, y, count, out);
+            return true;
+        case P8H:
+            ReadRow<P8H>(PageTableC32, data, bp, bw, 0u, y, count, out);
+            return true;
+        case P4HL:
+            ReadRow<P4HL>(PageTableC32, data, bp, bw, 0u, y, count, out);
+            return true;
+        case P4HH:
+            ReadRow<P4HH>(PageTableC32, data, bp, bw, 0u, y, count, out);
+            return true;
+        default:
+            return ReadTextureRow(data, psm, bp, bw, y, count, out);
         }
     }
 
