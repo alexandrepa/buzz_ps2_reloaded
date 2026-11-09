@@ -127,6 +127,11 @@ namespace
         static const bool s_on = std::getenv("PS2X_RWSKINGEM") && std::atoi(std::getenv("PS2X_RWSKINGEM")) != 0;
         return s_on;
     }
+    bool skinGemClipWanted()
+    {
+        static const bool s_on = std::getenv("PS2X_RWSKINGEM") && std::atoi(std::getenv("PS2X_RWSKINGEM")) >= 2;
+        return s_on;
+    }
 
     int mode()
     {
@@ -1789,11 +1794,11 @@ namespace
         return level == 2 || (level == 1 && minW >= rwobj::kNearScreenMinW);
     }
 
-    bool envObject(const uint8_t *d, const std::vector<uint8_t> &base, std::vector<uint8_t> &o, uint32_t partMax = 28u)
+    bool envObject(const uint8_t *d, const std::vector<uint8_t> &base, std::vector<uint8_t> &o, uint32_t partMax = 28u, bool skinned = false)
     {
         const rwobj::RwObjectHeader *b = rwobj::match(base.data(), static_cast<uint32_t>(base.size()));
         const uint32_t type = b ? static_cast<uint32_t>(b->tagLo >> 47) & 7u : 0u;
-        if (!b || !(b->flags & rwobj::FLit) || (type != GS_PRIM_TRISTRIP && b->nVerts > partMax))
+        if (!b || !(b->flags & rwobj::FLit) || ((b->flags & rwobj::FSkin) && !skinned) || (type != GS_PRIM_TRISTRIP && b->nVerts > partMax))
             return false;
         rwobj::RwObjectHeader h = *b;
         h.flags = static_cast<uint16_t>(h.flags | rwobj::FEnv);
@@ -3105,11 +3110,13 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
                                     prog.skin ? skinned : vuData, prog.skin ? 0u : t, col);
     g_progStats[progIdx].ns.fetch_add(static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - progTimeStart).count()));
-    // PS2X_RWCLIP=1 (voie V20): a batch that needs clipping as objects the GPU clips (FClip; FNear when it crosses a w
-    // plane and the vertex stage can cut it), as the other programs' (the VU1 leaves the same buffers as unclipped)
+    // PS2X_RWSKINGEM=2 with PS2X_RWCLIP=1 (voie V20): a SkinGem batch that needs clipping as objects the GPU clips (FClip;
+    // FNear when it crosses a w plane and the vertex stage can cut it; the VU1 leaves the same buffers as unclipped).
+    // Not exact: GemGenericPER's clipper draws otherwise (the same for GemGenericPER: 100 px > 8 on q2rw), so level 1
+    // leaves these batches to the VU1
     static const bool s_gpuClip = std::getenv("PS2X_RWCLIP") && std::atoi(std::getenv("PS2X_RWCLIP")) != 0;
     uint16_t clipObject = 0u;
-    if (outcome == Fallback && why == RClip && s_gpuClip && m != 2 && fx.judgements == n + 1u)
+    if (outcome == Fallback && why == RClip && s_gpuClip && m != 2 && prog.skin && skinGemClipWanted() && fx.judgements == n + 1u)
     {
         float minW = 3.4e38f;
         for (uint32_t k = 0; (fx.orFlags & 0x30u) && k < n; ++k)
@@ -3301,7 +3308,7 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
     _mm_setcsr((objectCsr & ~0x6000u) | 0x6000u | 0x8040u);
     const bool asObjects = partCount && gemObjectsWanted() && objectsWanted() && gifPacketQwords(vuData, 959u) && gifPacketQwords(vuData, 956u) &&
                            objectPacket(prog, vuData, t, n, prog.skin ? skinned : vuData, prog.skin ? 0u : t, nullptr, fx, baseObject, 0u, clipObject) &&
-                           envObject(vuData, baseObject, envObj, prog.skin ? 18u : 28u);
+                           envObject(vuData, baseObject, envObj, prog.skin ? 18u : 28u, prog.skin);
     _mm_setcsr(objectCsr);
     if (clipObject && !asObjects)
     {
