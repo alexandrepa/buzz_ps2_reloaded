@@ -188,7 +188,7 @@ static void applyDefaultEnvironment()
         {"PS2X_RWGPU", "3"}, {"PS2X_RWSKIN", "2"}, {"PS2X_RWCLIP", "1"}, {"PS2X_GPU_MERGE", "3"},
         {"PS2X_RWGEM", "1"}, {"PS2X_RWNEAR", "1"}, {"PS2X_RWUVA", "1"}, {"PS2X_RWRASTER", "1"},
         {"PS2X_WAIT_BLOCK", "1"}, {"PS2X_RWXD", "1"}, {"PS2X_RWONLY", "1"},
-        {"PS2X_GPU_LEAN", "1"}, {"PS2X_RWMPG", "1"}};
+        {"PS2X_GPU_LEAN", "1"}, {"PS2X_RWMPG", "1"}, {"PS2X_RWSKINGEM", "1"}, {"PS2X_RWXDSETUP", "1"}};
     const char *legacy = std::getenv("PS2X_LEGACY");
     if (legacy && legacy[0] && legacy[0] != '0')
         return;
