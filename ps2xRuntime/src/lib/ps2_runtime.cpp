@@ -13,6 +13,7 @@
 #include "rw/rw_hooks.h"
 #include "rw/rw_textures.h"
 #include "rw/rw_raster.h"
+#include "rw/rw_cpu.h"
 #include "rw/rw_wait.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
@@ -1653,6 +1654,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      GuestBranchKind kind,
                                      const char *debugName)
 {
+    if (buzz::rwcpu::g_dispatchHook) [[unlikely]]
+    {
+        bool result = false;
+        if (buzz::rwcpu::g_dispatchHook(rdram, ctx, targetPc, result))
+            return result;
+    }
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
 
@@ -2338,6 +2345,12 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
 
 uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        uint64_t lo = 0, hi = 0;
+        if (buzz::rwcpu::g_ioHook(false, 1u, vaddr, lo, hi))
+            return static_cast<uint8_t>(lo);
+    }
     try
     {
         return m_memory.read8(vaddr);
@@ -2351,6 +2364,12 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        uint64_t lo = 0, hi = 0;
+        if (buzz::rwcpu::g_ioHook(false, 2u, vaddr, lo, hi))
+            return static_cast<uint16_t>(lo);
+    }
     try
     {
         return m_memory.read16(vaddr);
@@ -2364,6 +2383,12 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        uint64_t lo = 0, hi = 0;
+        if (buzz::rwcpu::g_ioHook(false, 4u, vaddr, lo, hi))
+            return static_cast<uint32_t>(lo);
+    }
     try
     {
         return m_memory.read32(vaddr);
@@ -2377,6 +2402,12 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        uint64_t lo = 0, hi = 0;
+        if (buzz::rwcpu::g_ioHook(false, 8u, vaddr, lo, hi))
+            return static_cast<uint64_t>(lo);
+    }
     try
     {
         return m_memory.read64(vaddr);
@@ -2390,6 +2421,12 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        uint64_t lo = 0, hi = 0;
+        if (buzz::rwcpu::g_ioHook(false, 16u, vaddr, lo, hi))
+            return _mm_set_epi64x(static_cast<int64_t>(hi), static_cast<int64_t>(lo));
+    }
     try
     {
         return m_memory.read128(vaddr);
@@ -2403,6 +2440,12 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        uint64_t lo = value, hi = 0;
+        if (buzz::rwcpu::g_ioHook(true, 1u, vaddr, lo, hi))
+            return;
+    }
     ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
     try
     {
@@ -2416,6 +2459,12 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
 
 void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        uint64_t lo = value, hi = 0;
+        if (buzz::rwcpu::g_ioHook(true, 2u, vaddr, lo, hi))
+            return;
+    }
     ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
     try
     {
@@ -2429,6 +2478,12 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        uint64_t lo = value, hi = 0;
+        if (buzz::rwcpu::g_ioHook(true, 4u, vaddr, lo, hi))
+            return;
+    }
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
     {
@@ -2443,6 +2498,12 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        uint64_t lo = value, hi = 0;
+        if (buzz::rwcpu::g_ioHook(true, 8u, vaddr, lo, hi))
+            return;
+    }
     ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
     try
     {
@@ -2456,6 +2517,13 @@ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m128i value)
 {
+    if (buzz::rwcpu::g_ioHook) [[unlikely]]
+    {
+        alignas(16) uint64_t parts[2];
+        _mm_store_si128(reinterpret_cast<__m128i *>(parts), value);
+        if (buzz::rwcpu::g_ioHook(true, 16u, vaddr, parts[0], parts[1]))
+            return;
+    }
     alignas(16) uint64_t _parts[2];
     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
     ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
@@ -3012,6 +3080,8 @@ namespace
                 // PS2X_PROFILE_THREAD=<name>: only that thread's samples are resolved (CPU time, unlike _WALL)
                 const char *onlyThread = std::getenv("PS2X_PROFILE_THREAD");
                 std::unordered_map<int, bool> keep;
+                const bool wantCallers = std::getenv("PS2X_PROFILE_CALLERS") != nullptr;
+                std::map<std::pair<uintptr_t, uintptr_t>, size_t> pairs;
                 for (size_t i = 0; i < n; ++i)
                 {
                     ++perThread[g_profileTids[i]];
@@ -3029,6 +3099,15 @@ namespace
                             continue;
                     }
                     ++counts[g_profilePcs[i] - base];
+                    // PS2X_PROFILE_CALLERS=1 (voie V24): also the first stack word that points into the executable, to
+                    // charge the memory helpers (Ps2FastRead32, ...) to the guest function that called them
+                    if (wantCallers)
+                        for (int k = 0; k < 3; ++k)
+                            if (g_profileCallers[i][k] >= base + 0x17000u && g_profileCallers[i][k] < base + 0x8000000u)
+                            {
+                                ++pairs[{g_profilePcs[i] - base, g_profileCallers[i][k] - base}];
+                                break;
+                            }
                 }
                 std::ofstream out("ps2_profile.txt");
                 for (const auto &[tid, count] : perThread)
@@ -3066,6 +3145,8 @@ namespace
                 }
                 for (const auto &[pc, count] : callers)
                     out << "caller " << std::hex << pc << " " << std::dec << count << "\n";
+                for (const auto &[key, count] : pairs)
+                    out << "pair " << std::hex << key.first << " " << key.second << " " << std::dec << count << "\n";
                 if (g_profileWantStacks)
                 {
                     std::ofstream stacks("ps2_profile_stacks.txt");
@@ -3132,6 +3213,7 @@ namespace
         buzz::rwhooks::install(runtime); // PS2X_RWGPU=2 (chantier 1, voie V5)
         buzz::rwtextures::install(runtime); // PS2X_RWTEXSTAT=1 (chantier 1, voie V6)
         buzz::rwraster::install(runtime); // PS2X_RWRASTER=1 (chantier 1, voie V14)
+        buzz::rwcpu::install(runtime);    // PS2X_RWCPU=1 (chantier 1, voie V24)
         buzz::rwwait::install(runtime); // PS2X_WAIT_BLOCK=1 (chantier 1, voie V17)
         std::fprintf(stderr, "[buzz] game overrides applied (video ring%s)\n", !ntsc || std::atoi(ntsc) != 0 ? ", NTSC 60 Hz" : "");
     }
