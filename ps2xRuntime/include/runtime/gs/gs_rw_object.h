@@ -584,6 +584,8 @@ namespace rwobj
             std::memcpy(const_cast<RwObjectUva *>(uva(out.data(), e)), ua, sizeof(RwObjectUva));
         if (xp)
             std::memcpy(const_cast<RwObjectXd *>(xd(out.data(), e)), xp, sizeof(RwObjectXd));
+        if (const RwObjectXdCull *xc = xdCull(packet, h))
+            std::memcpy(const_cast<RwObjectXdCull *>(xdCull(out.data(), e)), xc, sizeof(RwObjectXdCull));
         auto *o = reinterpret_cast<RwObjectVertex *>(const_cast<uint8_t *>(vertexData(out.data(), e)));
         const bool lit = (h.flags & FLit) != 0u;
         for (uint32_t k = 0; k < h.nVerts; ++k)

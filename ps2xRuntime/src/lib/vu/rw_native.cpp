@@ -2136,7 +2136,8 @@ namespace
             // PS2X_RWVU0=1 (with PS2X_RWCLIP=1): a straddling one is a token the GPU clips (FClip), cut in w (FNear) when
             // its box crosses a w plane, as planToken does with the marker batches
             static const bool s_gpuClip = std::getenv("PS2X_RWCLIP") && std::atoi(std::getenv("PS2X_RWCLIP")) != 0 &&
-                                          std::getenv("PS2X_RWVU0") && std::atoi(std::getenv("PS2X_RWVU0")) != 0;
+                                          std::getenv("PS2X_RWVU0") && std::atoi(std::getenv("PS2X_RWVU0")) != 0 &&
+                                          !(std::getenv("PS2X_RWVU0_SKINCLIP") && std::atoi(std::getenv("PS2X_RWVU0_SKINCLIP")) == 0);
             if (orFlags != 0u && (!s_gpuClip || ((orFlags & 0x30u) && !nearObjectsWanted(minW))))
                 return TokenPlan::Run;
             if (orFlags != 0u)
