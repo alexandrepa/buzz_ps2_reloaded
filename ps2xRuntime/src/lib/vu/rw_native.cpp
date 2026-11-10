@@ -33,6 +33,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -1126,9 +1127,20 @@ namespace
         return s_on;
     }
 
+    // PS2X_RWVU0 (voie V26): a G3xd batch of the culling variant that straddles its volume goes as a token whose
+    // triangles with a vertex out of it the GPU drops (FXdCull, gl_ClipDistance) instead of being skinned here or run by
+    // the VU1: A4DSkinGemPER's and A4DSkinGenericPER's batches (PS2X_RWVU0_GENERIC=0: Gem's only)
+    bool xdCullTokens(bool gem)
+    {
+        static const bool s_on = std::getenv("PS2X_RWVU0") && std::atoi(std::getenv("PS2X_RWVU0")) != 0;
+        static const bool s_generic = !(std::getenv("PS2X_RWVU0_GENERIC") && std::atoi(std::getenv("PS2X_RWVU0_GENERIC")) == 0);
+        return s_on && (gem || s_generic) && rwobj::g_gpuNear.load(std::memory_order_relaxed) >= 1;
+    }
+
     // why a G3xd batch is not a token
-    enum XdTokenReason { XdToken, XdUnknown, XdDiffer, XdPalette, XdTag, XdCull, XdKick, XdWrap, XdCulled, XdProgram, kXdReasons };
-    const char *kXdReasonNames[kXdReasons] = {"tokens", "unknown-mesh", "fields-differ", "palette", "tag", "straddling", "kick", "wrap", "culled", "program"};
+    enum XdTokenReason { XdToken, XdUnknown, XdDiffer, XdPalette, XdTag, XdCull, XdKick, XdWrap, XdCulled, XdProgram, XdCullToken, XdInline, kXdReasons };
+    const char *kXdReasonNames[kXdReasons] = {"tokens", "unknown-mesh", "fields-differ", "palette", "tag", "straddling", "kick", "wrap", "culled", "program",
+                                              "straddling-tokens", "inline-tokens"};
     struct XdTokenStats
     {
         std::atomic<uint64_t> batches[kXdReasons]{}, verts[kXdReasons]{}, verified{0}, verifyBad{0}, markers{0}, markerRun{0};
@@ -1176,14 +1188,15 @@ namespace
     // (NLOOP set to n, EOP): the lighting as xdGenericPass2 / xdGemPass2 compute it (VU rounding mode set by the
     // caller); env: A4DSkinGemPER's environment map pass. False if the tag does not set PRIM.
     bool xdToken(const uint8_t *d, uint32_t source, uint32_t n, uint32_t bones, uint32_t tagQ, const V *m, V vf2, bool env,
-                 std::vector<uint8_t> &o)
+                 std::vector<uint8_t> &o, bool cull = false, const uint8_t *inlineIn = nullptr)
     {
         uint64_t tag[2];
         std::memcpy(tag, d + tagQ * 16u, 16);
         if (!((tag[0] >> 46) & 1u))
             return false;
         tag[0] = (tag[0] & ~0xFFFFull) | 0x8000u | (n & 0x7FFFu);
-        const uint16_t flags = static_cast<uint16_t>(rwobj::FMesh | rwobj::FSkin | rwobj::FXd | (env ? rwobj::FXdEnv : 0u));
+        const uint16_t flags = static_cast<uint16_t>((inlineIn ? rwobj::FSkinInline : rwobj::FMesh) | rwobj::FSkin | rwobj::FXd | (env ? rwobj::FXdEnv : 0u) |
+                                                     (cull ? rwobj::FXdCull : 0u));
         const uint32_t bytes = rwobj::packetBytes(n, 0u, flags, bones);
         o.assign(bytes, 0u);
         rwobj::writeCarrierTag(o.data(), bytes);
@@ -1194,6 +1207,8 @@ namespace
         h.flags = flags;
         h.source = source;
         h.bones = bones;
+        if (inlineIn) // no mesh: the vertices' hash (the backend compares placements by it)
+            h.source = static_cast<uint32_t>(rwobj::xyzHash(inlineIn, n, 64u)) | 1u;
         h.tagLo = tag[0], h.tagHi = tag[1];
         for (int r = 0; r < 4; ++r)
             _mm_storeu_ps(h.m[r], m[r]);
@@ -1235,8 +1250,56 @@ namespace
         const uint32_t *flagsRow = reinterpret_cast<const uint32_t *>(d + 724u * 16u);
         x.maxBones = (flagsRow[3] & 0xFFFFu) ? 4u : (flagsRow[2] & 0xFFFFu) ? 3u : (flagsRow[1] & 0xFFFFu) ? 2u : 1u;
         std::memcpy(const_cast<rwobj::RwObjectXd *>(rwobj::xd(o.data(), h)), &x, sizeof(x));
+        if (cull) // xdGemPass2's clip matrix: xy of the rows scaled by q1021.y, q1022.y, z = q1022.z * w + q1021.z
+        {
+            const rwobj::RwObjectXdCull c{lane(ld(d, 1021u), 1), lane(ld(d, 1022u), 1), lane(ld(d, 1022u), 2), lane(ld(d, 1021u), 2)};
+            std::memcpy(const_cast<rwobj::RwObjectXdCull *>(rwobj::xdCull(o.data(), h)), &c, sizeof(c));
+        }
+        if (inlineIn) // the batch's input (4 qwords per vertex) as the registry's Xd layout, then the weights
+        {
+            auto *ov = reinterpret_cast<rwobj::RwObjectVertex *>(const_cast<uint8_t *>(rwobj::vertexData(o.data(), h)));
+            uint8_t *ow = reinterpret_cast<uint8_t *>(ov + n);
+            for (uint32_t k = 0; k < n; ++k)
+            {
+                const uint8_t *v = inlineIn + 64u * k;
+                int32_t nrm[3];
+                std::memcpy(ov[k].pos, v, 16);
+                std::memcpy(ov[k].uv, v + 16, 8);
+                std::memcpy(nrm, v + 32, 12);
+                for (int i = 0; i < 3; ++i)
+                    ov[k].nrm[i] = static_cast<float>(nrm[i]) * 0.0078125f;
+                std::memcpy(ow + 16u * k, v + 48, 16);
+            }
+        }
         (void)one;
         return true;
+    }
+
+    // PS2X_RWVU0=2: a G3xd batch whose mesh the registry does not hold (the game rewrites its positions) goes as a token
+    // with its vertices and weights (FSkinInline; streamed to the GPU at each draw, never in a run); its palette size as
+    // xdFind's
+    bool xdInlineWanted()
+    {
+        static const bool s_on = std::getenv("PS2X_RWVU0") && std::atoi(std::getenv("PS2X_RWVU0")) >= 2;
+        return s_on;
+    }
+    XdTokenReason xdInlineBones(const uint8_t *d, uint32_t top, uint32_t n, uint32_t &bones)
+    {
+        bones = 0;
+        if (top + 4u * n > 721u || n == 0u)
+            return XdWrap;
+        uint32_t maxRow = 0, low = 0;
+        for (uint32_t k = 0; k < n; ++k)
+        {
+            uint32_t raw[4];
+            std::memcpy(raw, d + (top + 4u * k) * 16u + 48u, 16);
+            for (int b = 0; b < 4; ++b)
+                maxRow = std::max(maxRow, raw[b] & 0x3FFu), low |= raw[b] & 3u;
+        }
+        if (low || maxRow / 4u >= rwobj::kMaxBones || 721u + maxRow + 4u > 1024u)
+            return XdPalette;
+        bones = maxRow / 4u + 1u;
+        return XdToken;
     }
 
     // the guest mesh of a G3xd batch in VU memory at top (4 qwords per vertex), with the same fields, and the size of
@@ -1284,14 +1347,18 @@ namespace
     };
     const XdExtent *xdExtent(uint32_t source, uint32_t n)
     {
-        static thread_local std::unordered_map<uint32_t, XdExtent> s_extents;
-        if (const auto it = s_extents.find(source); it != s_extents.end())
-            return &it->second;
+        // by identifier (rw_hooks hands them out from 1, a few thousand at most)
+        static thread_local std::vector<std::unique_ptr<XdExtent>> s_extents;
+        if (source < s_extents.size() && s_extents[source])
+            return s_extents[source].get();
         const rwobj::RwObjectVertex *mv = rwobj::g_mesh ? rwobj::g_mesh(source, n) : nullptr;
         const float *mw = rwobj::g_meshSkin ? rwobj::g_meshSkin(source, n) : nullptr;
         if (!mv || !mw)
             return nullptr;
-        XdExtent &e = s_extents[source];
+        if (source >= s_extents.size())
+            s_extents.resize(source + 1u);
+        s_extents[source] = std::make_unique<XdExtent>();
+        XdExtent &e = *s_extents[source];
         double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
         bool used[rwobj::kMaxBones] = {};
         uint32_t maxRow = 0, low = 0;
@@ -1990,6 +2057,7 @@ namespace
     TokenPlan planSkinToken(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, bool lit, const Continuation *cont,
                             SideEffects &fx, std::vector<uint8_t> &o)
     {
+        uint16_t clipFlag = 0u;
         const int variant = cont ? static_cast<int>(static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3ff), 1)) & 0xFFFFu) - prog.variantBase
                                  : switchVariant(d);
         if ((variant != 422 && variant != 608 && variant != 987) || top + 5u * itop > 0x2b8u)
@@ -2048,6 +2116,7 @@ namespace
             const V fd = ld(d, 0x3fd), fe = ld(d, 0x3fe), one = _mm_set1_ps(1.0f);
             const V cs = _mm_setr_ps(lane(fd, 1), lane(fe, 1), lane(fe, 2), 1.0f);
             uint32_t andFlags = 63u, orFlags = 0u;
+            float minW = 3.4e38f; // on the box: w is linear, its least value at a corner
             for (int c = 0; c < 8; ++c)
             {
                 const V p = _mm_blendv_ps(blo, bhi, _mm_castsi128_ps(_mm_setr_epi32(c & 1 ? -1 : 0, c & 2 ? -1 : 0, c & 4 ? -1 : 0, 0)));
@@ -2055,6 +2124,7 @@ namespace
                 acc = _mm_blend_ps(acc, madd(m0, bc(p, 0), acc), 0xB);
                 acc = _mm_blend_ps(acc, madd(m1, bc(p, 1), acc), 0xB);
                 const V v3 = setLane(madd(m2, bc(p, 2), acc), 2, 0.0f);
+                minW = std::min(minW, lane(v3, 3));
                 V k = mul(v3, cs);
                 k = setLane(k, 2, lane(madd(bc(cs, 2), bc(v3, 3), _mm_set1_ps(lane(fd, 2))), 0));
                 const uint32_t f = clipFlags(k);
@@ -2063,10 +2133,18 @@ namespace
             }
             if (andFlags != 0u)
                 return TokenPlan::Cull;
-            if (orFlags != 0u)
+            // PS2X_RWVU0=1 (with PS2X_RWCLIP=1): a straddling one is a token the GPU clips (FClip), cut in w (FNear) when
+            // its box crosses a w plane, as planToken does with the marker batches
+            static const bool s_gpuClip = std::getenv("PS2X_RWCLIP") && std::atoi(std::getenv("PS2X_RWCLIP")) != 0 &&
+                                          std::getenv("PS2X_RWVU0") && std::atoi(std::getenv("PS2X_RWVU0")) != 0 &&
+                                          !(std::getenv("PS2X_RWVU0_SKINCLIP") && std::atoi(std::getenv("PS2X_RWVU0_SKINCLIP")) == 0);
+            if (orFlags != 0u && (!s_gpuClip || ((orFlags & 0x30u) && !nearObjectsWanted(minW))))
                 return TokenPlan::Run;
+            if (orFlags != 0u)
+                clipFlag = static_cast<uint16_t>(rwobj::FClip | ((orFlags & 0x30u) ? rwobj::FNear : 0u));
         }
-        return objectPacket(prog, d, top, itop, d, top, nullptr, fx, o) && (rwobj::match(o.data(), static_cast<uint32_t>(o.size()))->flags & rwobj::FSkin)
+        return objectPacket(prog, d, top, itop, d, top, nullptr, fx, o, 0u, clipFlag) &&
+                       (rwobj::match(o.data(), static_cast<uint32_t>(o.size()))->flags & rwobj::FSkin)
                    ? TokenPlan::Token
                    : TokenPlan::Run;
     }
@@ -2257,11 +2335,14 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 const auto planStart = std::chrono::steady_clock::now();
                 if (why == XdToken && cullVariant)
                     why = xdCullTest(vuData, mats, *extent);
+                const bool cullToken = why == XdCull && xdCullTokens(gemPass);
+                if (cullToken)
+                    why = XdToken;
                 if ((why == XdToken || why == XdCulled) && gemPass && !(xdRegisters(vuData, xdOut, xdRegs[0]) && xdRegisters(vuData, 982u, xdRegs[1])))
                     why = XdTag;
-                if (why == XdToken && !(gemPass ? xdToken(vuData, source, n, extent->palette, xdOut + 3u, mats, vf2, false, xdTok[0]) &&
-                                                      xdToken(vuData, source, n, extent->palette, 987u, mats, vf2, true, xdTok[1])
-                                                : xdToken(vuData, source, n, extent->palette, 1018u, mats, vf2, false, xdTok[0])))
+                if (why == XdToken && !(gemPass ? xdToken(vuData, source, n, extent->palette, xdOut + 3u, mats, vf2, false, xdTok[0], cullToken) &&
+                                                      xdToken(vuData, source, n, extent->palette, 987u, mats, vf2, true, xdTok[1], cullToken)
+                                                : xdToken(vuData, source, n, extent->palette, 1018u, mats, vf2, false, xdTok[0], cullToken)))
                     why = XdTag;
                 _mm_setcsr(previousCsr);
                 g_tokenStats.planNs.fetch_add(static_cast<uint64_t>(
@@ -2277,7 +2358,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                     if (m_xgkick.active)
                         why = XdKick;
                 }
-                xdTokenCount(why, n);
+                xdTokenCount(why == XdToken && cullToken ? XdCullToken : why, n);
                 if (why == XdToken || why == XdCulled)
                 {
                     xdSubmit(memory, gemPass, why == XdCulled, xdRegs, xdTok);
@@ -2494,20 +2575,34 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             XdTokenReason why = xdFind(vuData, t, n, source, bones);
             const V mats[4] = {_mm_loadu_ps(m_state.vf[28]), _mm_loadu_ps(m_state.vf[29]), _mm_loadu_ps(m_state.vf[30]),
                                _mm_loadu_ps(m_state.vf[31])};
-            if (why == XdToken && cullVariant)
+            const uint8_t *inlineIn = nullptr;
+            // PS2X_RWVU0_INLINE_ALL=1 (test): the batches of known meshes as well; 2: not those of the culling variant
+            static const int s_forceMode = std::getenv("PS2X_RWVU0_INLINE_ALL") ? std::atoi(std::getenv("PS2X_RWVU0_INLINE_ALL")) : 0;
+            static const bool s_forceInline = s_forceMode != 0;
+            if (s_forceInline && why == XdToken && !(s_forceMode == 2 && cullVariant))
+                why = XdUnknown;
+            if (why == XdUnknown && xdInlineWanted() && xdInlineBones(vuData, t, n, bones) == XdToken)
+            {
+                inlineIn = vuData + t * 16u;
+                why = cullVariant ? XdCull : XdToken; // no extent to judge: the GPU drops what the VU1 would
+            }
+            else if (why == XdToken && cullVariant)
             {
                 const XdExtent *extent = xdExtent(source, n);
                 why = extent ? xdCullTest(vuData, mats, *extent) : XdCull;
             }
+            const bool cullToken = why == XdCull && xdCullTokens(s_pass2Gem);
+            if (cullToken)
+                why = XdToken;
             static thread_local std::vector<uint8_t> xdTok[2], xdRegs[2];
             const V vf2 = _mm_loadu_ps(m_state.vf[2]);
             if (why == XdCulled && s_pass2Gem && !(xdRegisters(vuData, xdOut, xdRegs[0]) && xdRegisters(vuData, 982u, xdRegs[1])))
                 why = XdTag;
             if (why == XdToken &&
                 !(s_pass2Gem ? xdRegisters(vuData, xdOut, xdRegs[0]) && xdRegisters(vuData, 982u, xdRegs[1]) &&
-                                   xdToken(vuData, source, n, bones, xdOut + 3u, mats, vf2, false, xdTok[0]) &&
-                                   xdToken(vuData, source, n, bones, 987u, mats, vf2, true, xdTok[1])
-                             : xdToken(vuData, source, n, bones, 1018u, mats, vf2, false, xdTok[0])))
+                                   xdToken(vuData, source, n, bones, xdOut + 3u, mats, vf2, false, xdTok[0], cullToken, inlineIn) &&
+                                   xdToken(vuData, source, n, bones, 987u, mats, vf2, true, xdTok[1], cullToken, inlineIn)
+                             : xdToken(vuData, source, n, bones, 1018u, mats, vf2, false, xdTok[0], cullToken, inlineIn)))
                 why = XdTag;
             if (why == XdToken || why == XdCulled)
             {
@@ -2520,7 +2615,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 if (m_xgkick.active)
                     why = XdKick;
             }
-            xdTokenCount(why, n);
+            xdTokenCount(why == XdToken && inlineIn ? XdInline : why == XdToken && cullToken ? XdCullToken : why, n);
             if (why == XdToken || why == XdCulled)
             {
                 static const bool s_verify = std::getenv("PS2X_RWXD_VERIFY") && std::atoi(std::getenv("PS2X_RWXD_VERIFY")) != 0;
