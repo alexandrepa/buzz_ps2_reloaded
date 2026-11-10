@@ -39,7 +39,7 @@ namespace
 }
 
 void buzzWatchCheck(const uint8_t *rdram, const char *where, uint32_t info);
-namespace buzz { uint64_t g_checkpointTransfers = 0; uint64_t g_idleSkippedCycles = 0; uint64_t g_vblHandlerStarts = 0, g_vblHandlerA0Bad = 0; extern std::atomic<uint64_t> g_gsFinishCount; extern std::atomic<uint64_t> g_gsDrainNs; extern std::atomic<uint64_t> g_vu1Pairs; extern std::atomic<uint64_t> g_vu1Ns; extern std::atomic<uint64_t> g_vu1Cycles, g_vu1Runs; extern std::atomic<uint64_t> g_gsBusyNs; extern std::atomic<uint64_t> g_vuWorkerBusyNs, g_vuWorkerSpinNs, g_vuWorkerJobs, g_vuWorkerSleeps; std::atomic<uint64_t> g_eeWaitNs{0}; std::atomic<uint64_t> g_guestBlockNs{0}, g_guestBlocks{0}; std::atomic<uint32_t> g_pcTraceArm{0}; }
+namespace buzz { extern uint64_t g_recompStat[6]; extern bool g_recompStatOn; uint64_t g_checkpointTransfers = 0; uint64_t g_idleSkippedCycles = 0; uint64_t g_vblHandlerStarts = 0, g_vblHandlerA0Bad = 0; extern std::atomic<uint64_t> g_gsFinishCount; extern std::atomic<uint64_t> g_gsDrainNs; extern std::atomic<uint64_t> g_vu1Pairs; extern std::atomic<uint64_t> g_vu1Ns; extern std::atomic<uint64_t> g_vu1Cycles, g_vu1Runs; extern std::atomic<uint64_t> g_gsBusyNs; extern std::atomic<uint64_t> g_vuWorkerBusyNs, g_vuWorkerSpinNs, g_vuWorkerJobs, g_vuWorkerSleeps; std::atomic<uint64_t> g_eeWaitNs{0}; std::atomic<uint64_t> g_guestBlockNs{0}, g_guestBlocks{0}; std::atomic<uint32_t> g_pcTraceArm{0}; }
 
 namespace
 {
@@ -501,6 +501,24 @@ void EeScheduler::run()
             continue;
         }
         PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
+        if (buzz::g_recompStatOn) [[unlikely]]
+        {
+            static auto last = std::chrono::steady_clock::now();
+            static uint64_t before[6] = {};
+            if ((++buzz::g_recompStat[5] & 0xFFu) == 0u)
+            {
+                const auto now = std::chrono::steady_clock::now();
+                const double s = std::chrono::duration<double>(now - last).count();
+                if (s >= 10.0)
+                {
+                    uint64_t d[6];
+                    for (int i = 0; i < 6; ++i) { d[i] = buzz::g_recompStat[i] - before[i]; before[i] = buzz::g_recompStat[i]; }
+                    std::fprintf(stderr, "[recomp] per s: dispatch=%.0f calls=%.0f checkpoint=%.0f jumps=%.0f unwound=%.0f loop=%.0f\n",
+                                 d[0] / s, d[1] / s, d[2] / s, d[3] / s, d[4] / s, d[5] / s);
+                    last = now;
+                }
+            }
+        }
 
         if (checkpointDue(kGuestDispatchCycles))
         {

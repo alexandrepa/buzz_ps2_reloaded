@@ -1647,6 +1647,14 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
 }
 
 namespace buzz { extern uint64_t g_checkpointTransfers; }
+// buzz-native (chantier 2, étape M): PS2X_RECOMP_STAT=1 counts the control transfers of the recompiled code:
+// [0] dispatchGuestBranch, [1] of which calls, [2] refused by a due checkpoint, [3] jumps out of a fragment,
+// [4] calls that came back away from their return address (host stack unwound), [5] scheduler loop entries.
+namespace buzz
+{
+    uint64_t g_recompStat[6] = {};
+    bool g_recompStatOn = std::getenv("PS2X_RECOMP_STAT") && std::atoi(std::getenv("PS2X_RECOMP_STAT")) != 0;
+}
 
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
@@ -1664,17 +1672,24 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     }
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
+    if (buzz::g_recompStatOn) [[unlikely]]
+    {
+        ++buzz::g_recompStat[0];
+        buzz::g_recompStat[1] += isCall;
+    }
 
     // Every inter-function transfer is also a deterministic EE safe point.
     // Backward edges inside generated functions use eeCheckpointDue(), while
     // this charge bounds straight-line call chains that have no local loop.
     if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
     {
+        buzz::g_recompStat[2] += buzz::g_recompStatOn;
         return false;
     }
 
     if (!isCall)
     {
+        buzz::g_recompStat[3] += buzz::g_recompStatOn;
         if (!hasFunction(targetPc))
         {
             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
@@ -1726,6 +1741,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         ctx->pc = fallthroughPc;
     }
 
+    buzz::g_recompStat[4] += buzz::g_recompStatOn && ctx->pc != fallthroughPc;
     return ctx->pc == fallthroughPc;
 }
 
