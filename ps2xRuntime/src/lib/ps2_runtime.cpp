@@ -18,6 +18,8 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
+#include <cerrno>
+#include <time.h>
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -2787,13 +2789,27 @@ void PS2Runtime::run()
 
     uint64_t tick = 0;
     unsigned presentationRate = 60u;
+#if defined(__linux__)
+    // buzz-native: PS2X_RUNNER_LEAN=1, the presentation loop sleeps until an absolute deadline instead of raylib's
+    // WaitTime, whose busy-wait tail (5 % of each frame, glfwGetTime and vDSO) made 80 % of the main thread's CPU
+    static const bool s_runnerLean = std::getenv("PS2X_RUNNER_LEAN") && std::atoi(std::getenv("PS2X_RUNNER_LEAN")) != 0;
+    timespec presentDeadline{};
+    if (s_runnerLean)
+    {
+        SetTargetFPS(0);
+        clock_gettime(CLOCK_MONOTONIC, &presentDeadline);
+    }
+#else
+    constexpr bool s_runnerLean = false;
+#endif
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         const unsigned refreshRate = ps2_syscalls::getCrtRefreshRate();
         if (refreshRate != presentationRate)
         {
             presentationRate = refreshRate;
-            SetTargetFPS(static_cast<int>(presentationRate));
+            if (!s_runnerLean)
+                SetTargetFPS(static_cast<int>(presentationRate));
         }
         PS2_IF_AGRESSIVE_LOGS({
             tick++;
@@ -2861,6 +2877,23 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         EndDrawing();
+#if defined(__linux__)
+        if (s_runnerLean)
+        {
+            const int64_t period = 1000000000LL / std::max(1u, presentationRate);
+            int64_t next = presentDeadline.tv_sec * 1000000000LL + presentDeadline.tv_nsec + period;
+            timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            const int64_t nowNs = now.tv_sec * 1000000000LL + now.tv_nsec;
+            if (next < nowNs - period) // more than a frame late (window moved, breakpoint): restart from now
+                next = nowNs;
+            presentDeadline.tv_sec = static_cast<time_t>(next / 1000000000LL);
+            presentDeadline.tv_nsec = static_cast<long>(next % 1000000000LL);
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &presentDeadline, nullptr) == EINTR)
+            {
+            }
+        }
+#endif
 
         if (WindowShouldClose())
         {
@@ -3082,6 +3115,7 @@ namespace
                 std::unordered_map<int, bool> keep;
                 const bool wantCallers = std::getenv("PS2X_PROFILE_CALLERS") != nullptr;
                 std::map<std::pair<uintptr_t, uintptr_t>, size_t> pairs;
+                std::unordered_map<int, std::unordered_map<uintptr_t, size_t>> perTid;
                 for (size_t i = 0; i < n; ++i)
                 {
                     ++perThread[g_profileTids[i]];
@@ -3108,7 +3142,27 @@ namespace
                                 ++pairs[{g_profilePcs[i] - base, g_profileCallers[i][k] - base}];
                                 break;
                             }
+                    if (onlyThread)
+                        ++perTid[g_profileTids[i]][g_profilePcs[i] - base];
                 }
+                // several threads share the name (ps2EntryRunner): one ps2_profile.TID.txt each, same format
+                if (perTid.size() > 1)
+                    for (const auto &[tid, pcs] : perTid)
+                    {
+                        std::ofstream one("ps2_profile." + std::to_string(tid) + ".txt");
+                        one << "thread " << tid << " " << onlyThread << " " << perThread[tid] << "\n";
+                        std::unordered_map<std::string, size_t> oneLibs;
+                        for (const auto &[pc, count] : pcs)
+                        {
+                            Dl_info pcInfo{};
+                            if (dladdr(reinterpret_cast<void *>(pc + base), &pcInfo) && pcInfo.dli_fbase != info.dli_fbase && pcInfo.dli_fname)
+                                oneLibs[std::string(pcInfo.dli_fname) + ":" + (pcInfo.dli_sname ? pcInfo.dli_sname : "?")] += count;
+                            else
+                                one << std::hex << pc << " " << std::dec << count << "\n";
+                        }
+                        for (const auto &[name, count] : oneLibs)
+                            one << "lib " << count << " " << name << "\n";
+                    }
                 std::ofstream out("ps2_profile.txt");
                 for (const auto &[tid, count] : perThread)
                 {
