@@ -1117,7 +1117,14 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         if (triangles)
         {
             static thread_local std::vector<GSVertex> list;
-            list.clear();
+            // PS2X_RUNNER_LEAN=1: the triangles written into room made once per tag (each vertex closes at most
+            // one), not appended by vector::insert (a third of the GsFeeder's processGIFPacket)
+            static const bool s_lean = std::getenv("PS2X_RUNNER_LEAN") && std::atoi(std::getenv("PS2X_RUNNER_LEAN")) != 0;
+            size_t listCount = 0;
+            if (!s_lean)
+                list.clear();
+            else if (list.size() < static_cast<size_t>(nloop) * 3u) // grows only: no per-tag construction
+                list.resize(static_cast<size_t>(nloop) * 3u);
             const GSPrimType type = m_prim.type;
             for (uint32_t loop = 0; loop < nloop; ++loop)
             {
@@ -1171,7 +1178,16 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                     if (++m_vtxCount < 3)
                         continue;
                     if (((hi >> 47) & 1) == 0) // no ADC: the vertex closes a triangle
-                        list.insert(list.end(), m_vtxQueue, m_vtxQueue + 3);
+                    {
+                        if (s_lean)
+                        {
+                            GSVertex *out = list.data() + listCount;
+                            out[0] = m_vtxQueue[0], out[1] = m_vtxQueue[1], out[2] = m_vtxQueue[2];
+                            listCount += 3u;
+                        }
+                        else
+                            list.insert(list.end(), m_vtxQueue, m_vtxQueue + 3);
+                    }
                     if (type == GS_PRIM_TRISTRIP)
                         m_vtxQueue[0] = m_vtxQueue[1];
                     if (type != GS_PRIM_TRIANGLE)
@@ -1179,16 +1195,18 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                     m_vtxCount = type == GS_PRIM_TRIANGLE ? 0 : 2;
                 }
             }
-            if (!list.empty() && m_backend)
+            if (!s_lean)
+                listCount = list.size();
+            if (listCount != 0u && m_backend)
             {
                 GSPrimitiveBatch batch = buildDrawBatch(3);
                 updatePreferredDisplaySourceForDraw(batch);
 #ifndef PS2X_NO_GS_GPU
                 if (auto *gpu = dynamic_cast<GSGpuBackend *>(m_backend.get()))
-                    gpu->SubmitTriangles(batch.state, list.data(), static_cast<uint32_t>(list.size()));
+                    gpu->SubmitTriangles(batch.state, list.data(), static_cast<uint32_t>(listCount));
                 else
 #endif
-                    for (size_t i = 0; i < list.size(); i += 3)
+                    for (size_t i = 0; i < listCount; i += 3)
                     {
                         std::copy(list.begin() + i, list.begin() + i + 3, batch.vertices.begin());
                         m_backend->Submit(batch);
