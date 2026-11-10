@@ -33,6 +33,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -1345,14 +1346,18 @@ namespace
     };
     const XdExtent *xdExtent(uint32_t source, uint32_t n)
     {
-        static thread_local std::unordered_map<uint32_t, XdExtent> s_extents;
-        if (const auto it = s_extents.find(source); it != s_extents.end())
-            return &it->second;
+        // by identifier (rw_hooks hands them out from 1, a few thousand at most)
+        static thread_local std::vector<std::unique_ptr<XdExtent>> s_extents;
+        if (source < s_extents.size() && s_extents[source])
+            return s_extents[source].get();
         const rwobj::RwObjectVertex *mv = rwobj::g_mesh ? rwobj::g_mesh(source, n) : nullptr;
         const float *mw = rwobj::g_meshSkin ? rwobj::g_meshSkin(source, n) : nullptr;
         if (!mv || !mw)
             return nullptr;
-        XdExtent &e = s_extents[source];
+        if (source >= s_extents.size())
+            s_extents.resize(source + 1u);
+        s_extents[source] = std::make_unique<XdExtent>();
+        XdExtent &e = *s_extents[source];
         double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
         bool used[rwobj::kMaxBones] = {};
         uint32_t maxRow = 0, low = 0;
@@ -2051,6 +2056,7 @@ namespace
     TokenPlan planSkinToken(const Program &prog, const uint8_t *d, uint32_t top, uint32_t itop, bool lit, const Continuation *cont,
                             SideEffects &fx, std::vector<uint8_t> &o)
     {
+        uint16_t clipFlag = 0u;
         const int variant = cont ? static_cast<int>(static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 0x3ff), 1)) & 0xFFFFu) - prog.variantBase
                                  : switchVariant(d);
         if ((variant != 422 && variant != 608 && variant != 987) || top + 5u * itop > 0x2b8u)
@@ -2109,6 +2115,7 @@ namespace
             const V fd = ld(d, 0x3fd), fe = ld(d, 0x3fe), one = _mm_set1_ps(1.0f);
             const V cs = _mm_setr_ps(lane(fd, 1), lane(fe, 1), lane(fe, 2), 1.0f);
             uint32_t andFlags = 63u, orFlags = 0u;
+            float minW = 3.4e38f; // on the box: w is linear, its least value at a corner
             for (int c = 0; c < 8; ++c)
             {
                 const V p = _mm_blendv_ps(blo, bhi, _mm_castsi128_ps(_mm_setr_epi32(c & 1 ? -1 : 0, c & 2 ? -1 : 0, c & 4 ? -1 : 0, 0)));
@@ -2116,6 +2123,7 @@ namespace
                 acc = _mm_blend_ps(acc, madd(m0, bc(p, 0), acc), 0xB);
                 acc = _mm_blend_ps(acc, madd(m1, bc(p, 1), acc), 0xB);
                 const V v3 = setLane(madd(m2, bc(p, 2), acc), 2, 0.0f);
+                minW = std::min(minW, lane(v3, 3));
                 V k = mul(v3, cs);
                 k = setLane(k, 2, lane(madd(bc(cs, 2), bc(v3, 3), _mm_set1_ps(lane(fd, 2))), 0));
                 const uint32_t f = clipFlags(k);
@@ -2124,10 +2132,17 @@ namespace
             }
             if (andFlags != 0u)
                 return TokenPlan::Cull;
-            if (orFlags != 0u)
+            // PS2X_RWVU0=1 (with PS2X_RWCLIP=1): a straddling one is a token the GPU clips (FClip), cut in w (FNear) when
+            // its box crosses a w plane, as planToken does with the marker batches
+            static const bool s_gpuClip = std::getenv("PS2X_RWCLIP") && std::atoi(std::getenv("PS2X_RWCLIP")) != 0 &&
+                                          std::getenv("PS2X_RWVU0") && std::atoi(std::getenv("PS2X_RWVU0")) != 0;
+            if (orFlags != 0u && (!s_gpuClip || ((orFlags & 0x30u) && !nearObjectsWanted(minW))))
                 return TokenPlan::Run;
+            if (orFlags != 0u)
+                clipFlag = static_cast<uint16_t>(rwobj::FClip | ((orFlags & 0x30u) ? rwobj::FNear : 0u));
         }
-        return objectPacket(prog, d, top, itop, d, top, nullptr, fx, o) && (rwobj::match(o.data(), static_cast<uint32_t>(o.size()))->flags & rwobj::FSkin)
+        return objectPacket(prog, d, top, itop, d, top, nullptr, fx, o, 0u, clipFlag) &&
+                       (rwobj::match(o.data(), static_cast<uint32_t>(o.size()))->flags & rwobj::FSkin)
                    ? TokenPlan::Token
                    : TokenPlan::Run;
     }
