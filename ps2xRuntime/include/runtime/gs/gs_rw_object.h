@@ -48,6 +48,8 @@ namespace rwobj
         FXdEnv = 512u, // with FXd: A4DSkinGemPER's environment map pass (RwObjectXd's env rows)
         FXdCull = 1024u, // with FXd: the culling variant (vi12) of a batch that straddles its clip volume: no triangle
                          // with a vertex out of it (RwObjectXdCull), as the VU1's ADC; the GPU (gl_ClipDistance) or triangles()
+        FSkinInline = 2048u, // with FSkin, without FMesh: the vertices are in the packet, followed by their weights (4 words
+                             // each, as g_meshSkin's): a G3xd batch whose mesh the registry does not hold (PS2X_RWVU0=2)
     };
     enum LightType : uint32_t
     {
@@ -135,7 +137,7 @@ namespace rwobj
                ((flags & FUva) ? static_cast<uint32_t>(sizeof(RwObjectUva)) : 0u) +
                ((flags & FXd) ? static_cast<uint32_t>(sizeof(RwObjectXd)) : 0u) +
                ((flags & FXdCull) ? static_cast<uint32_t>(sizeof(RwObjectXdCull)) : 0u) +
-               ((flags & FMesh) ? 0u : nVerts * static_cast<uint32_t>(sizeof(RwObjectVertex)));
+               ((flags & FMesh) ? 0u : nVerts * static_cast<uint32_t>(sizeof(RwObjectVertex))) + ((flags & FSkinInline) ? 16u * nVerts : 0u);
     }
 
     // the guest meshes (rw/rw_hooks.cpp, PS2X_RWGPU=2): the mesh whose batch has these positions, 0 if none
@@ -236,9 +238,19 @@ namespace rwobj
     {
         if (h.flags & FMesh)
             return g_mesh ? reinterpret_cast<const uint8_t *>(g_mesh(h.source, h.nVerts)) : nullptr;
-        return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) + ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) +
+        return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) + ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
+               ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) +
                ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u) + ((h.flags & FUva) ? sizeof(RwObjectUva) : 0u) +
                ((h.flags & FXd) ? sizeof(RwObjectXd) : 0u) + ((h.flags & FXdCull) ? sizeof(RwObjectXdCull) : 0u);
+    }
+    // FSkin: the weights of the vertices (the packet's with FSkinInline, else the mesh's; nullptr when unknown)
+    inline const float *skinWeights(const uint8_t *packet, const RwObjectHeader &h)
+    {
+        if (!(h.flags & FSkin))
+            return nullptr;
+        if (h.flags & FSkinInline)
+            return (h.flags & FMesh) ? nullptr : reinterpret_cast<const float *>(vertexData(packet, h) + h.nVerts * sizeof(RwObjectVertex));
+        return g_meshSkin ? g_meshSkin(h.source, h.nVerts) : nullptr;
     }
     inline const RwObjectBone *bones(const uint8_t *packet, const RwObjectHeader &h)
     {
@@ -401,7 +413,7 @@ namespace rwobj
         if (h.nLights)
             std::memcpy(lights.data(), at, h.nLights * sizeof(RwObjectLight));
         at = vertexData(packet, h);
-        const float *skinW = (h.flags & FSkin) && g_meshSkin ? g_meshSkin(h.source, h.nVerts) : nullptr;
+        const float *skinW = skinWeights(packet, h);
         if ((h.flags & FSkin) && !skinW)
             at = nullptr;
         verts.resize(at && h.nVerts > first ? h.nVerts - first : 0u);
@@ -552,7 +564,7 @@ namespace rwobj
     inline bool expand(const uint8_t *packet, const RwObjectHeader &h, std::vector<uint8_t> &out)
     {
         const auto *v = (h.flags & FMesh) ? reinterpret_cast<const RwObjectVertex *>(vertexData(packet, h)) : nullptr;
-        const float *skinW = (h.flags & FSkin) && g_meshSkin ? g_meshSkin(h.source, h.nVerts) : nullptr;
+        const float *skinW = skinWeights(packet, h);
         if (!v || ((h.flags & FSkin) && !skinW))
             return false;
         RwObjectHeader e = h;
@@ -689,7 +701,7 @@ namespace rwobj
         const auto *xv = (h.flags & FXd) && packet && n == h.nVerts ? reinterpret_cast<const RwObjectVertex *>(vertexData(packet, h)) : nullptr;
         // FXdCull: no triangle with a vertex out of the volume (the skinned position projected again)
         const RwObjectXdCull *xc = xv ? xdCull(packet, h) : nullptr;
-        const float *xw = xc && (h.flags & FSkin) && g_meshSkin ? g_meshSkin(h.source, h.nVerts) : nullptr;
+        const float *xw = xc ? skinWeights(packet, h) : nullptr;
         std::vector<uint8_t> out(xc ? n : 0u);
         for (uint32_t k = 0; k < out.size(); ++k)
         {

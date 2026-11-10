@@ -689,7 +689,7 @@ void main() { oColor = vec4(0.0); }
         }
         GLuint vaoOf(const Mesh &m) const { return m.arena >= 0 ? arenas[m.arena].vao : m.vao; }
 
-        Mesh stream; // the vertices of objects without a lasting mesh, sent at each draw
+        Mesh stream, streamSkin; // the vertices of objects without a lasting mesh, sent at each draw (skinned: FSkinInline)
 
         // persistent: kept in a VBO of its own under its key, else streamed through one shared VBO; skin: the
         // weights of a skinned token's mesh (gs_rw_object.h, g_meshSkin), always persistent
@@ -768,22 +768,23 @@ void main() { oColor = vec4(0.0); }
             const GLsizeiptr bytes = static_cast<GLsizeiptr>(staging.size() * sizeof(float));
             if (!persistent)
             {
-                const bool fresh = !stream.vao;
+                Mesh &st = skin ? streamSkin : stream;
+                const bool fresh = !st.vao;
                 if (fresh)
                 {
-                    gl.GenVertexArrays(1, &stream.vao);
-                    gl.GenBuffers(1, &stream.vbo);
+                    gl.GenVertexArrays(1, &st.vao);
+                    gl.GenBuffers(1, &st.vbo);
                 }
-                m.vao = stream.vao, m.vbo = stream.vbo;
-                stream = m;
-                gl.BindVertexArray(stream.vao);
-                gl.BindBuffer(GL_ARRAY_BUFFER, stream.vbo);
+                m.vao = st.vao, m.vbo = st.vbo;
+                st = m;
+                gl.BindVertexArray(st.vao);
+                gl.BindBuffer(GL_ARRAY_BUFFER, st.vbo);
                 gl.BufferData(GL_ARRAY_BUFFER, bytes, staging.data(), GL_STREAM_DRAW);
                 if (fresh)
-                    attributes(false);
+                    attributes(skin != nullptr);
                 gl.BindVertexArray(0);
                 ++stats.streamed;
-                return stream;
+                return st;
             }
             m.arena = skin ? 1 : 0;
             m.first = arenaAppend(m.arena, staging.data(), count);
@@ -907,7 +908,7 @@ void main() { oColor = vec4(0.0); }
             if (!ready || h.nLights > kMaxLights || !h.nVerts)
                 return false;
             const uint8_t *verts = rwobj::vertexData(packet, h);
-            const float *skin = skinOf(h);
+            const float *skin = skinOf(packet, h);
             if (!verts || ((h.flags & rwobj::FSkin) && !skin))
                 return false;
             const Mesh &m = mesh(verts, h.nVerts, (h.flags & rwobj::FMesh) ? h.source | (1ull << 40) : source, true, skin, (h.flags & rwobj::FXd) != 0u);
@@ -966,10 +967,9 @@ void main() { oColor = vec4(0.0); }
         MeshBounds envBounds;          // prepare()'s bounds of an environment map pass (FEnv) or a UV transform (FUva)
 
         // the weights of a skinned token's mesh (nullptr: not skinned, or unknown)
-        static const float *skinOf(const rwobj::RwObjectHeader &h)
+        static const float *skinOf(const uint8_t *packet, const rwobj::RwObjectHeader &h)
         {
-            return (h.flags & rwobj::FSkin) && rwobj::g_meshSkin && h.bones && h.bones <= rwobj::kMaxBones ? rwobj::g_meshSkin(h.source, h.nVerts)
-                                                                                                         : nullptr;
+            return h.bones && h.bones <= rwobj::kMaxBones ? rwobj::skinWeights(packet, h) : nullptr;
         }
 
         // the extent of a skinned token: the mesh's (before the skinning) through every bone of the palette. A
@@ -1004,7 +1004,7 @@ void main() { oColor = vec4(0.0); }
             if (!drawProgram || h.nLights > kMaxLights || !h.nVerts || ((h.flags & (rwobj::FNear | rwobj::FXdCull)) && !clipDistance))
                 return nullptr;
             const uint8_t *verts = rwobj::vertexData(packet, h);
-            const float *skin = skinOf(h);
+            const float *skin = skinOf(packet, h);
             if (!verts || ((h.flags & rwobj::FSkin) && !skin))
                 return nullptr;
             // with the guest meshes (PS2X_RWGPU=2) only tokens keep a mesh: the others are mostly skinned, new each image
@@ -1353,7 +1353,7 @@ void main() { oColor = vec4(0.0); }
     const MeshBounds *ObjectRenderer::skinnedBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h)
     {
         const auto *v = reinterpret_cast<const rwobj::RwObjectVertex *>(rwobj::vertexData(packet, h));
-        if (!v || !Impl::skinOf(h))
+        if (!v || !Impl::skinOf(packet, h))
             return nullptr;
         MeshBounds mesh;
         for (uint32_t k = 0; k < h.nVerts; ++k)
