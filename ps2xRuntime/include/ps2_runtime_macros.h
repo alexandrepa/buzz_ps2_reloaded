@@ -552,103 +552,66 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 #define FAST_WRITE64(addr, val) Ps2FastWrite64(rdram, (uint32_t)(addr), (uint64_t)(val))
 #define FAST_WRITE128(addr, val) Ps2FastWrite128(rdram, (uint32_t)(addr), (val))
 
-#define READ8(addr) ([&]() -> uint8_t {                       \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load8(rdram, ctx, _addr)                   \
-        : FAST_READ8(_addr); }())
+// buzz-native (chantier 2, R1): the generated code is built at -O1, where neither the Ps2Fast* helpers nor
+// Ps2IsSpecialAddress were inlined (about 700 out-of-line copies each, 14 % of the GameThread's instructions).
+// An access that lies whole in the first RAM image (one test) is done in place; anything else (mirrors, wrapping,
+// I/O, scratchpad, kernel segments) takes the former path, kept out of line in the runtime (ps2_runtime.cpp).
+#if defined(__GNUC__) || defined(__clang__)
+#define PS2_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define PS2_ALWAYS_INLINE inline
+#endif
 
-#define READ16(addr) ([&]() -> uint16_t {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load16(rdram, ctx, _addr)                  \
-        : FAST_READ16(_addr); }())
+uint8_t Ps2SlowRead8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr);
+uint16_t Ps2SlowRead16(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr);
+uint32_t Ps2SlowRead32(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr);
+uint64_t Ps2SlowRead64(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr);
+__m128i Ps2SlowRead128(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr);
+void Ps2SlowWrite8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint8_t value);
+void Ps2SlowWrite16(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint16_t value);
+void Ps2SlowWrite32(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint32_t value);
+void Ps2SlowWrite64(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint64_t value);
+void Ps2SlowWrite128(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, __m128i value);
 
-#define READ32(addr) ([&]() -> uint32_t {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load32(rdram, ctx, _addr)                  \
-        : FAST_READ32(_addr); }())
+#define PS2_DEFINE_GUEST_ACCESS(BITS, TYPE)                                                                         \
+    static PS2_ALWAYS_INLINE TYPE Ps2Read##BITS(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr) \
+    {                                                                                                               \
+        if (addr <= PS2_RAM_SIZE - sizeof(TYPE)) [[likely]]                                                         \
+        {                                                                                                           \
+            TYPE value;                                                                                             \
+            std::memcpy(&value, rdram + addr, sizeof(value));                                                       \
+            return value;                                                                                           \
+        }                                                                                                           \
+        return Ps2SlowRead##BITS(rdram, ctx, runtime, addr);                                                        \
+    }                                                                                                               \
+    static PS2_ALWAYS_INLINE void Ps2Write##BITS(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,            \
+                                                 uint32_t addr, TYPE value)                                         \
+    {                                                                                                               \
+        if (addr <= PS2_RAM_SIZE - sizeof(TYPE)) [[likely]]                                                         \
+        {                                                                                                           \
+            std::memcpy(rdram + addr, &value, sizeof(value));                                                       \
+            return;                                                                                                 \
+        }                                                                                                           \
+        Ps2SlowWrite##BITS(rdram, ctx, runtime, addr, value);                                                       \
+    }
+PS2_DEFINE_GUEST_ACCESS(8, uint8_t)
+PS2_DEFINE_GUEST_ACCESS(16, uint16_t)
+PS2_DEFINE_GUEST_ACCESS(32, uint32_t)
+PS2_DEFINE_GUEST_ACCESS(64, uint64_t)
+PS2_DEFINE_GUEST_ACCESS(128, __m128i)
+#undef PS2_DEFINE_GUEST_ACCESS
 
-#define READ64(addr) ([&]() -> uint64_t {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load64(rdram, ctx, _addr)                  \
-        : FAST_READ64(_addr); }())
+#define READ8(addr) Ps2Read8(rdram, ctx, runtime, (uint32_t)(addr))
+#define READ16(addr) Ps2Read16(rdram, ctx, runtime, (uint32_t)(addr))
+#define READ32(addr) Ps2Read32(rdram, ctx, runtime, (uint32_t)(addr))
+#define READ64(addr) Ps2Read64(rdram, ctx, runtime, (uint32_t)(addr))
+#define READ128(addr) Ps2Read128(rdram, ctx, runtime, (uint32_t)(addr))
 
-#define READ128(addr) ([&]() -> __m128i {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load128(rdram, ctx, _addr)                 \
-        : FAST_READ128(_addr); }())
-
-#define WRITE8(addr, val)                                                            \
-    do                                                                               \
-    {                                                                                \
-        uint32_t _addr = (addr);                                                     \
-        if (PS2Runtime::isSpecialAddress(_addr))                                     \
-            runtime->Store8(rdram, ctx, _addr, (val));                               \
-        else                                                                         \
-        {                                                                            \
-            ps2TraceGuestWrite(rdram, _addr, 1u, (uint8_t)(val), 0u, "WRITE8", ctx); \
-            FAST_WRITE8(_addr, (val));                                               \
-        }                                                                            \
-    } while (0)
-
-#define WRITE16(addr, val)                                                             \
-    do                                                                                 \
-    {                                                                                  \
-        uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
-            runtime->Store16(rdram, ctx, _addr, (val));                                \
-        else                                                                           \
-        {                                                                              \
-            ps2TraceGuestWrite(rdram, _addr, 2u, (uint16_t)(val), 0u, "WRITE16", ctx); \
-            FAST_WRITE16(_addr, (val));                                                \
-        }                                                                              \
-    } while (0)
-
-#define WRITE32(addr, val)                                                             \
-    do                                                                                 \
-    {                                                                                  \
-        uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
-            runtime->Store32(rdram, ctx, _addr, (val));                                \
-        else                                                                           \
-        {                                                                              \
-            ps2TraceGuestWrite(rdram, _addr, 4u, (uint32_t)(val), 0u, "WRITE32", ctx); \
-            FAST_WRITE32(_addr, (val));                                                \
-        }                                                                              \
-    } while (0)
-
-#define WRITE64(addr, val)                                                             \
-    do                                                                                 \
-    {                                                                                  \
-        uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
-            runtime->Store64(rdram, ctx, _addr, (val));                                \
-        else                                                                           \
-        {                                                                              \
-            ps2TraceGuestWrite(rdram, _addr, 8u, (uint64_t)(val), 0u, "WRITE64", ctx); \
-            FAST_WRITE64(_addr, (val));                                                \
-        }                                                                              \
-    } while (0)
-
-#define WRITE128(addr, val)                                                          \
-    do                                                                               \
-    {                                                                                \
-        uint32_t _addr = (addr);                                                     \
-        __m128i _value = (val);                                                      \
-        if (PS2Runtime::isSpecialAddress(_addr))                                     \
-            runtime->Store128(rdram, ctx, _addr, _value);                            \
-        else                                                                         \
-        {                                                                            \
-            const uint64_t _lo = static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(_value)); \
-            const uint64_t _hi = static_cast<uint64_t>(PS2_EXTRACT_EPI64_1(_value)); \
-            ps2TraceGuestWrite(rdram, _addr, 16u, _lo, _hi, "WRITE128", ctx);        \
-            FAST_WRITE128(_addr, _value);                                            \
-        }                                                                            \
-    } while (0)
+#define WRITE8(addr, val) Ps2Write8(rdram, ctx, runtime, (addr), (val))
+#define WRITE16(addr, val) Ps2Write16(rdram, ctx, runtime, (addr), (val))
+#define WRITE32(addr, val) Ps2Write32(rdram, ctx, runtime, (addr), (val))
+#define WRITE64(addr, val) Ps2Write64(rdram, ctx, runtime, (addr), (val))
+#define WRITE128(addr, val) Ps2Write128(rdram, ctx, runtime, (addr), (val))
 
 // Packed Compare Greater Than (PCGT)
 #define PS2_PCGTW(a, b) _mm_cmpgt_epi32((__m128i)(a), (__m128i)(b))

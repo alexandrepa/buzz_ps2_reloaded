@@ -278,8 +278,26 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
-    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // buzz-native (chantier 2, R1): a checkpoint only counts its cycles while the EE clock stays below
+    // m_quietUntilCycle, the first cycle at which the full accounting would do anything (EE timer horizon, IOP batch,
+    // next deadline, end of the time slice); checkpointSlow then hands the cycles counted since m_syncedCycle to the
+    // timers and the IOP in one step, at the checkpoint where the step-by-step accounting would have acted.
+    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
+    {
+        m_eeCycle += cycles != 0u ? cycles : 1u;
+        if (m_eeCycle < m_quietUntilCycle.load(std::memory_order_relaxed) &&
+            !m_checkpointPending.load(std::memory_order_acquire)) [[likely]]
+        {
+            return false;
+        }
+        return checkpointSlow();
+    }
+    bool checkpointSlow() noexcept; // cycles already counted
     void accountCycles(uint32_t cycles) noexcept;
+    // Hands the cycles counted by the quiet checkpoints to the EE timers and the IOP (before anything reads them).
+    void syncCycles() noexcept;
+    // The next checkpoint takes the full path (a threshold moved earlier, or a register the accounting resets changed).
+    void endQuiet() noexcept { m_quietUntilCycle.store(0u, std::memory_order_relaxed); }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
     // buzz-native (chantier 1, voie V17, rw_wait.cpp): a guest busy-wait loop whose back edge is a checkpoint at pc.
     // Armed, the next checkpoint reached at pc on ctx, outside an interrupt, hands control back to this scheduler
@@ -431,13 +449,13 @@ private:
     bool m_timeSliceExpired = false;
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
-    uint64_t m_eeCycle = 0;
+    uint64_t &m_eeCycle; // PS2Runtime::m_eeClock, shared with the generated code's checkpoints
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
-    std::atomic<bool> m_checkpointPending{false};
+    std::atomic<bool> &m_checkpointPending;
     uint32_t m_debugPublishCountdown = 0u;
 
     mutable std::mutex m_eventMutex;
@@ -463,4 +481,7 @@ private:
     uint32_t m_spinPc = 0;
     uint64_t m_iopBatchCycles = 0;   // PS2X_WAIT_BLOCK=1: EE cycles handed to the IOP at once (0: at every count)
     uint64_t m_iopPendingCycles = 0; // counted but not handed yet
+    std::atomic<uint64_t> &m_quietUntilCycle;   // checkpointDue
+    uint64_t m_syncedCycle = 0;                 // m_eeCycle at the last syncCycles
+    void updateQuiet() noexcept;
 };

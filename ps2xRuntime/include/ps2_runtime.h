@@ -393,7 +393,22 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    // buzz-native (chantier 2, R1): inlined in the generated code (built at -O1, hence the attribute): cycles counted
+    // and two tests while the EE clock is quiet, see EeScheduler::checkpointDue, which shares m_eeClock.
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((always_inline))
+#endif
+    inline bool eeCheckpointDue(uint32_t cycles = 32u) noexcept
+    {
+        m_eeClock.cycle += cycles != 0u ? cycles : 1u;
+        if (m_eeClock.cycle < m_eeClock.quietUntilCycle.load(std::memory_order_relaxed) &&
+            !m_eeClock.checkpointPending.load(std::memory_order_acquire)) [[likely]]
+        {
+            return false;
+        }
+        return eeCheckpointSlow();
+    }
+    bool eeCheckpointSlow() noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -501,6 +516,13 @@ private:
     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
     R5900Context m_cpuContext;
     std::unique_ptr<EeScheduler> m_eeScheduler;
+    // the EE scheduler's clock, here for eeCheckpointDue (ee_scheduler.h includes this header)
+    struct EeClock
+    {
+        uint64_t cycle = 0;
+        std::atomic<uint64_t> quietUntilCycle{0};
+        std::atomic<bool> checkpointPending{false};
+    } m_eeClock;
     mutable std::mutex m_eeKernelStateMutex;
     std::unordered_map<int, std::vector<EeExitHandlerRegistration>> m_eeExitHandlers;
     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;

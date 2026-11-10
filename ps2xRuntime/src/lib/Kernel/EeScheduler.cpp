@@ -39,7 +39,7 @@ namespace
 }
 
 void buzzWatchCheck(const uint8_t *rdram, const char *where, uint32_t info);
-namespace buzz { extern uint64_t g_recompStat[6]; extern bool g_recompStatOn; uint64_t g_checkpointTransfers = 0; uint64_t g_idleSkippedCycles = 0; uint64_t g_vblHandlerStarts = 0, g_vblHandlerA0Bad = 0; extern std::atomic<uint64_t> g_gsFinishCount; extern std::atomic<uint64_t> g_gsDrainNs; extern std::atomic<uint64_t> g_vu1Pairs; extern std::atomic<uint64_t> g_vu1Ns; extern std::atomic<uint64_t> g_vu1Cycles, g_vu1Runs; extern std::atomic<uint64_t> g_gsBusyNs; extern std::atomic<uint64_t> g_vuWorkerBusyNs, g_vuWorkerSpinNs, g_vuWorkerJobs, g_vuWorkerSleeps; std::atomic<uint64_t> g_eeWaitNs{0}; std::atomic<uint64_t> g_guestBlockNs{0}, g_guestBlocks{0}; std::atomic<uint32_t> g_pcTraceArm{0}; }
+namespace buzz { extern bool g_dispatchHistoryOn; PS2Runtime::RecompiledFunction recompiledFunctionAt(uint32_t address) noexcept; extern void *g_eeClockOwner; extern void (*g_eeClockHook)(void *, bool); extern uint64_t g_recompStat[6]; extern bool g_recompStatOn; uint64_t g_checkpointTransfers = 0; uint64_t g_idleSkippedCycles = 0; uint64_t g_vblHandlerStarts = 0, g_vblHandlerA0Bad = 0; extern std::atomic<uint64_t> g_gsFinishCount; extern std::atomic<uint64_t> g_gsDrainNs; extern std::atomic<uint64_t> g_vu1Pairs; extern std::atomic<uint64_t> g_vu1Ns; extern std::atomic<uint64_t> g_vu1Cycles, g_vu1Runs; extern std::atomic<uint64_t> g_gsBusyNs; extern std::atomic<uint64_t> g_vuWorkerBusyNs, g_vuWorkerSpinNs, g_vuWorkerJobs, g_vuWorkerSleeps; std::atomic<uint64_t> g_eeWaitNs{0}; std::atomic<uint64_t> g_guestBlockNs{0}, g_guestBlocks{0}; std::atomic<uint32_t> g_pcTraceArm{0}; }
 
 namespace
 {
@@ -126,7 +126,8 @@ namespace
 }
 
 EeScheduler::EeScheduler(PS2Runtime &runtime)
-    : m_runtime(runtime)
+    : m_runtime(runtime), m_eeCycle(runtime.m_eeClock.cycle), m_checkpointPending(runtime.m_eeClock.checkpointPending),
+      m_quietUntilCycle(runtime.m_eeClock.quietUntilCycle)
 {
     // buzz-native (chantier 1, voie V17): the IOP only runs once it has PS2X_IOP_BATCH IOP cycles (default 256) to
     // run, eight EE cycles each (IopEmulator::runEeCycles keeps the rest until then); counting them here, as the EE
@@ -139,10 +140,21 @@ EeScheduler::EeScheduler(PS2Runtime &runtime)
         const long value = batch ? std::atol(batch) : 256;
         m_iopBatchCycles = 8u * static_cast<uint64_t>(value > 0 ? value : 1);
     }
+    // the EE timers and GIF_STAT live in PS2Memory, which does not know this scheduler (ps2_memory.cpp)
+    buzz::g_eeClockOwner = this;
+    buzz::g_eeClockHook = [](void *owner, bool sync)
+    {
+        EeScheduler *self = static_cast<EeScheduler *>(owner);
+        if (sync)
+            self->syncCycles();
+        self->endQuiet();
+    };
 }
 
 EeScheduler::~EeScheduler()
 {
+    if (buzz::g_eeClockOwner == this)
+        buzz::g_eeClockOwner = nullptr, buzz::g_eeClockHook = nullptr;
     requestStop();
 }
 
@@ -176,6 +188,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
+    m_syncedCycle = 0u;
+    endQuiet();
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
@@ -378,6 +392,7 @@ void EeScheduler::run()
                 const uint64_t nextEvent = m_nextDeadlineCycle.load(std::memory_order_acquire);
                 if (nextEvent != 0u)
                     target = std::min(target, nextEvent);
+                syncCycles();
                 const uint64_t timerCycles = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
                 if (timerCycles != std::numeric_limits<uint64_t>::max())
                     target = std::min(target, m_eeCycle + std::max<uint64_t>(timerCycles, 1u));
@@ -410,9 +425,9 @@ void EeScheduler::run()
         buzzWatchCheck(m_rdram, "dispatch", context.pc);
 
         // buzz-native debug: PS2X_PC_TRACE=tick logs the next 3000 dispatches (thread, depth, pc, ra) from that VBlank on
+        static uint64_t s_pcTraceFrom = std::getenv("PS2X_PC_TRACE") ? std::strtoull(std::getenv("PS2X_PC_TRACE"), nullptr, 10) : 0u;
+        static int s_pcTraced = 0;
         {
-            static uint64_t s_pcTraceFrom = std::getenv("PS2X_PC_TRACE") ? std::strtoull(std::getenv("PS2X_PC_TRACE"), nullptr, 10) : 0u;
-            static int s_pcTraced = 0;
             // the control socket's "trace" command (re)arms it at the current tick
             if (buzz::g_pcTraceArm.exchange(0u, std::memory_order_relaxed))
             {
@@ -530,6 +545,39 @@ void EeScheduler::run()
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
             function(m_rdram, &context, &m_runtime);
+            // buzz-native (chantier 2, R1): a fragment that returned to resume at another one (3 270 times per image,
+            // mostly returns after the host stack was unwound). While this loop's next turn would do nothing but
+            // dispatch context.pc on the same thread and context (no event, timer interrupt, preemption, pending
+            // invocation, snapshot or diagnostic), do just that here: same checkpoint charge, same debug records.
+            // PS2X_FAST_RESUME=0 goes back through the whole loop.
+            static const bool s_fastResume = !(std::getenv("PS2X_FAST_RESUME") && std::atoi(std::getenv("PS2X_FAST_RESUME")) == 0) &&
+                                             !std::getenv("PS2X_WATCH") && !std::getenv("PS2X_RING_AT");
+            const int runningId = running->id;
+            while (s_fastResume && !m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u &&
+                   !m_stopRequested.load(std::memory_order_acquire) && !m_rescheduleRequested &&
+                   m_currentThreadId == runningId && !running->resumeCompletion && &running->activeContext() == &context &&
+                   m_debugPublishCountdown != 0u && context.pc != 0u && context.pc != 0x33a9d8u &&
+                   m_pendingInvocations.empty() && s_pcTraceFrom == 0u &&
+                   buzz::g_pcTraceArm.load(std::memory_order_relaxed) == 0u && !buzz::g_recompStatOn)
+            {
+                const PS2Runtime::RecompiledFunction next = buzz::recompiledFunctionAt(context.pc);
+                if (next == nullptr)
+                    break;
+                --m_debugPublishCountdown;
+                publishDebugContext(context);
+                s_dispatchRing[s_dispatchPos++ & 63u] = {runningId, static_cast<uint32_t>(running->invocations.size()), context.pc,
+                                                         getRegU32(&context, 31), getRegU32(&context, 3), getRegU32(&context, 29),
+                                                         context.cop0_status,
+                                                         running->invocations.empty() ? -1 : static_cast<int>(running->invocations.back().kind)};
+                if (buzz::g_dispatchHistoryOn) [[unlikely]]
+                    (void)m_runtime.lookupFunction(context.pc);
+                const bool insideInterrupt = m_insideInterrupt;
+                m_insideInterrupt = false;
+                if (checkpointDue(kGuestDispatchCycles))
+                    break;
+                m_insideInterrupt = insideInterrupt;
+                next(m_rdram, &context, &m_runtime);
+            }
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }
@@ -587,56 +635,88 @@ void EeScheduler::postEvent(EeEvent event)
     m_eventCv.notify_one();
 }
 
-bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+bool EeScheduler::checkpointSlow() noexcept
 {
-    accountCycles(cycles);
-
-    // buzz-native: every true result makes the generated code hand control back to this scheduler (a transfer);
-    // PS2Runtime::dispatchGuestBranch counts them to tell a transfer from a native stub that left pc untouched.
-    if (m_checkpointPending.load(std::memory_order_acquire) ||
-        m_stopRequested.load(std::memory_order_acquire))
+    syncCycles();
+    const bool due = [this]() noexcept
     {
-        ++buzz::g_checkpointTransfers;
-        return true;
-    }
+        // buzz-native: every true result makes the generated code hand control back to this scheduler (a transfer);
+        // PS2Runtime::dispatchGuestBranch counts them to tell a transfer from a native stub that left pc untouched.
+        if (m_checkpointPending.load(std::memory_order_acquire) ||
+            m_stopRequested.load(std::memory_order_acquire))
+        {
+            ++buzz::g_checkpointTransfers;
+            return true;
+        }
 
-    if (m_spinCtx != nullptr && m_spinCtx->pc == m_spinPc && !m_insideInterrupt)
-    {
-        m_spinCtx = nullptr;
-        ++buzz::g_checkpointTransfers;
-        return true;
-    }
+        if (m_spinCtx != nullptr && m_spinCtx->pc == m_spinPc && !m_insideInterrupt)
+        {
+            m_spinCtx = nullptr;
+            ++buzz::g_checkpointTransfers;
+            return true;
+        }
 
-    const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
-    if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
-    {
-        m_checkpointPending.store(true, std::memory_order_release);
-        ++buzz::g_checkpointTransfers;
-        return true;
-    }
+        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
+        {
+            m_checkpointPending.store(true, std::memory_order_release);
+            ++buzz::g_checkpointTransfers;
+            return true;
+        }
 
-    if (m_eeCycle < m_sliceEndCycle)
-    {
+        if (m_eeCycle < m_sliceEndCycle)
+        {
+            return false;
+        }
+
+        const GuestThread *running = currentThread();
+        if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+        {
+            m_rescheduleRequested = true;
+            m_timeSliceExpired = true;
+            ++buzz::g_checkpointTransfers;
+            return true;
+        }
+
+        renewTimeSlice();
         return false;
-    }
+    }();
+    updateQuiet();
+    return due;
+}
 
-    const GuestThread *running = currentThread();
-    if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+// The first cycle at which a checkpoint has more to do than count: all four thresholds are absolute cycles that only
+// move later once reached, so a stale value is early at worst (one full checkpoint, which recomputes it). Whatever
+// moves one earlier calls endQuiet: a new deadline, an armed spin, a timer register access, GIF_STAT's FQC.
+void EeScheduler::updateQuiet() noexcept
+{
+    uint64_t quiet = 0u;
+    if (m_iopBatchCycles != 0u && m_spinCtx == nullptr)
     {
-        m_rescheduleRequested = true;
-        m_timeSliceExpired = true;
-        ++buzz::g_checkpointTransfers;
-        return true;
+        quiet = std::min(m_sliceEndCycle, m_eeCycle + (m_iopBatchCycles - m_iopPendingCycles));
+        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (nextEventCycle != 0u)
+            quiet = std::min(quiet, nextEventCycle);
+        // after syncCycles: the cycles left before the timers' horizon (PS2Memory::advanceEeTimers)
+        const uint64_t timerCycles = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
+        if (timerCycles != std::numeric_limits<uint64_t>::max())
+            quiet = std::min(quiet, m_eeCycle + timerCycles);
     }
-
-    renewTimeSlice();
-    return false;
+    m_quietUntilCycle.store(quiet, std::memory_order_relaxed);
 }
 
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
 {
-    const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
-    m_eeCycle += elapsed;
+    m_eeCycle += std::max<uint64_t>(1u, cycles);
+    syncCycles();
+}
+
+void EeScheduler::syncCycles() noexcept
+{
+    const uint64_t elapsed = m_eeCycle - m_syncedCycle;
+    if (elapsed == 0u)
+        return;
+    m_syncedCycle = m_eeCycle;
     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
     if (m_iopBatchCycles == 0u)
         m_runtime.advanceIopEeCycles(elapsed);
@@ -655,6 +735,7 @@ void EeScheduler::armGuestSpin(R5900Context *ctx, uint32_t pc) noexcept
 {
     m_spinCtx = ctx;
     m_spinPc = pc;
+    endQuiet();
 }
 
 // buzz-native: what the guest loop would see while spinning can only change through an interrupt handler, a deadline
@@ -685,6 +766,7 @@ bool EeScheduler::blockGuestSpin()
         deadlineCycle = next->deadlineCycle;
         hostDeadline = next->hostDeadline;
     }
+    syncCycles();
     const uint64_t timerCycles = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
     if (timerCycles != std::numeric_limits<uint64_t>::max())
     {
@@ -2568,6 +2650,7 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
 
 void EeScheduler::updateNextDeadline()
 {
+    endQuiet();
     if (m_deadlines.empty())
     {
         m_nextDeadlineCycle.store(0u, std::memory_order_release);

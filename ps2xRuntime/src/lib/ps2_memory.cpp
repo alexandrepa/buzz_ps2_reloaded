@@ -472,8 +472,19 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
     return interrupts;
 }
 
+// buzz-native (chantier 2, R1): the EE scheduler counts cycles at its quiet checkpoints without handing them to the
+// timers (EeScheduler::checkpointDue). Before a timer register is read or written it hands them over (sync), and its
+// next checkpoint takes the full path again; after GIF_STAT's FQC is set, only the latter (FQC lasts until then).
+namespace buzz
+{
+    void *g_eeClockOwner = nullptr;
+    void (*g_eeClockHook)(void *owner, bool sync) = nullptr;
+}
+
 void PS2Memory::flushEeTimers() noexcept
 {
+    if (buzz::g_eeClockHook)
+        buzz::g_eeClockHook(buzz::g_eeClockOwner, true);
     if (m_eeTimerPendingCycles != 0u)
     {
         // an interrupt cannot be due (the pending cycles stay below the horizon)
@@ -1249,6 +1260,8 @@ void buzzWatchCheck(const uint8_t *rdram, const char *where, uint32_t info)
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    if (address == 0x10003020u && buzz::g_eeClockHook) // GIF_STAT: FQC is cleared at the next cycle accounting
+        buzz::g_eeClockHook(buzz::g_eeClockOwner, false);
     if (m_vuWorker && address >= 0x10003000u && address < 0x10004000u)
         syncVuWorker(); // GIF / VIF registers belong to the VU worker while it runs
     buzzWatchCheck(m_rdram, "before io write", address);
@@ -2839,6 +2852,8 @@ void PS2Memory::processPendingTransfers()
         constexpr uint32_t kGifFqcMask = 0x1F000000u;
         uint32_t &gifStat = m_ioRegisters[kGifStat];
         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
+        if (buzz::g_eeClockHook)
+            buzz::g_eeClockHook(buzz::g_eeClockOwner, false);
     }
 
     const bool hadVif0 = !vif0.empty();

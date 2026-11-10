@@ -1438,9 +1438,23 @@ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
     }
 }
 
+// buzz-native (chantier 2, R1): the dispatch history only serves the missing-function reports; it cost a ring write
+// at each of the 870 000 calls per second. PS2X_DISPATCH_HISTORY=1 records it again.
+namespace buzz
+{
+    bool g_dispatchHistoryOn = std::getenv("PS2X_DISPATCH_HISTORY") && std::atoi(std::getenv("PS2X_DISPATCH_HISTORY")) != 0;
+    // the function generated for a guest pc, or nullptr (EeScheduler::run)
+    PS2Runtime::RecompiledFunction recompiledFunctionAt(uint32_t address) noexcept
+    {
+        uint32_t slot = 0u;
+        return generatedFunctionTableSlot(address, slot) ? g_ps2RecompiledFunctionTable[slot] : nullptr;
+    }
+}
+
 PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
 {
-    pushDispatchPc(address);
+    if (buzz::g_dispatchHistoryOn) [[unlikely]]
+        pushDispatchPc(address);
 
     uint32_t slot = 0u;
     if (generatedFunctionTableSlot(address, slot))
@@ -1687,10 +1701,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
+    // one table lookup for the whole dispatch
+    RecompiledFunction targetFn = buzz::recompiledFunctionAt(targetPc);
     if (!isCall)
     {
         buzz::g_recompStat[3] += buzz::g_recompStatOn;
-        if (!hasFunction(targetPc))
+        if (targetFn == nullptr)
         {
             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
         }
@@ -1699,7 +1715,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    if (!hasFunction(targetPc))
+    if (targetFn == nullptr) [[unlikely]]
     {
         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
 
@@ -1721,7 +1737,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    RecompiledFunction targetFn = lookupFunction(targetPc);
+    if (buzz::g_dispatchHistoryOn) [[unlikely]]
+        pushDispatchPc(targetPc);
     const uint32_t entryPc = ctx->pc;
     const uint64_t transfersBefore = buzz::g_checkpointTransfers;
     targetFn(rdram, ctx, this);
@@ -2361,6 +2378,73 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
     return top - 0x10u;
 }
 
+// buzz-native (chantier 2, R1): what READ* / WRITE* did before for every access, now only for those outside the
+// first RAM image (ps2_runtime_macros.h).
+uint8_t Ps2SlowRead8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr)
+{
+    return PS2Runtime::isSpecialAddress(addr) ? runtime->Load8(rdram, ctx, addr) : Ps2FastRead8(rdram, addr);
+}
+
+void Ps2SlowWrite8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint8_t value)
+{
+    if (PS2Runtime::isSpecialAddress(addr))
+        runtime->Store8(rdram, ctx, addr, value);
+    else
+        Ps2FastWrite8(rdram, addr, value);
+}
+
+uint16_t Ps2SlowRead16(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr)
+{
+    return PS2Runtime::isSpecialAddress(addr) ? runtime->Load16(rdram, ctx, addr) : Ps2FastRead16(rdram, addr);
+}
+
+void Ps2SlowWrite16(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint16_t value)
+{
+    if (PS2Runtime::isSpecialAddress(addr))
+        runtime->Store16(rdram, ctx, addr, value);
+    else
+        Ps2FastWrite16(rdram, addr, value);
+}
+
+uint32_t Ps2SlowRead32(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr)
+{
+    return PS2Runtime::isSpecialAddress(addr) ? runtime->Load32(rdram, ctx, addr) : Ps2FastRead32(rdram, addr);
+}
+
+void Ps2SlowWrite32(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint32_t value)
+{
+    if (PS2Runtime::isSpecialAddress(addr))
+        runtime->Store32(rdram, ctx, addr, value);
+    else
+        Ps2FastWrite32(rdram, addr, value);
+}
+
+uint64_t Ps2SlowRead64(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr)
+{
+    return PS2Runtime::isSpecialAddress(addr) ? runtime->Load64(rdram, ctx, addr) : Ps2FastRead64(rdram, addr);
+}
+
+void Ps2SlowWrite64(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, uint64_t value)
+{
+    if (PS2Runtime::isSpecialAddress(addr))
+        runtime->Store64(rdram, ctx, addr, value);
+    else
+        Ps2FastWrite64(rdram, addr, value);
+}
+
+__m128i Ps2SlowRead128(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr)
+{
+    return PS2Runtime::isSpecialAddress(addr) ? runtime->Load128(rdram, ctx, addr) : Ps2FastRead128(rdram, addr);
+}
+
+void Ps2SlowWrite128(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr, __m128i value)
+{
+    if (PS2Runtime::isSpecialAddress(addr))
+        runtime->Store128(rdram, ctx, addr, value);
+    else
+        Ps2FastWrite128(rdram, addr, value);
+}
+
 uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
     if (buzz::rwcpu::g_ioHook) [[unlikely]]
@@ -2618,9 +2702,9 @@ void PS2Runtime::postEeEvent(EeEvent event)
     m_eeScheduler->postEvent(event);
 }
 
-bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+bool PS2Runtime::eeCheckpointSlow() noexcept
 {
-    return m_eeScheduler->checkpointDue(cycles);
+    return m_eeScheduler->checkpointSlow();
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
