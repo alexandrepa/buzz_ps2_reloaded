@@ -21,7 +21,8 @@
 // (FEnv, G3_GemGenericPER's second pass, PS2X_RWGEM=1) adds one RwObjectEnv after the lights and bones; a batch that
 // crosses a w plane (FNear, PS2X_RWNEAR=1) one RwObjectPlanes after that; G3_UvaPER's UV transform (FUva,
 // PS2X_RWUVA=1) one RwObjectUva after that; a G3xd pass (FXd, A4DSkinGenericPER / A4DSkinGemPER, PS2X_RWXD=1) one
-// RwObjectXd after that.
+// RwObjectXd after that; a G3xd batch of the culling variant that straddles its volume (FXdCull, PS2X_RWVU0=1) one
+// RwObjectXdCull after that.
 // The frontend recognises it by the tag and the magic, and draws the batch as the packet would (gs_frontend.cpp): the
 // vertex stage below (on the CPU) or g_vertexStage (the GPU one of rw/rw_render.cpp, tools/rwcap/rwrender).
 namespace rwobj
@@ -45,6 +46,8 @@ namespace rwobj
                      // and the bone count of xdSkin(); A4D lighting (RwObjectXd), z from rows 2 and 3, XYZF's F and the
                      // strip's ADC from the position's raw w (pos[3] of the vertex, rw_mesh's Xd layout)
         FXdEnv = 512u, // with FXd: A4DSkinGemPER's environment map pass (RwObjectXd's env rows)
+        FXdCull = 1024u, // with FXd: the culling variant (vi12) of a batch that straddles its clip volume: no triangle
+                         // with a vertex out of it (RwObjectXdCull), as the VU1's ADC; the GPU (gl_ClipDistance) or triangles()
     };
     enum LightType : uint32_t
     {
@@ -115,6 +118,12 @@ namespace rwobj
         uint32_t maxBones;  // xdSkin's bone count (row 724's flags)
         uint32_t pad[2];
     };
+    // FXdCull: the clip volume of the G3xd culling variant on the projected position v (rows m): a vertex is out when
+    // |sx * v.x| > |v.w|, |sy * v.y| > |v.w| or |a * v.w + b| > |v.w| (q1021.y, q1022.y, q1022.z, q1021.z)
+    struct alignas(16) RwObjectXdCull
+    {
+        float sx, sy, a, b;
+    };
     static_assert(sizeof(RwObjectHeader) == 144u && sizeof(RwObjectLight) == 48u && sizeof(RwObjectVertex) == 64u, "layout");
 
     inline uint32_t packetBytes(uint32_t nVerts, uint32_t nLights, uint16_t flags = 0, uint32_t bones = 0)
@@ -125,6 +134,7 @@ namespace rwobj
                ((flags & FNear) ? static_cast<uint32_t>(sizeof(RwObjectPlanes)) : 0u) +
                ((flags & FUva) ? static_cast<uint32_t>(sizeof(RwObjectUva)) : 0u) +
                ((flags & FXd) ? static_cast<uint32_t>(sizeof(RwObjectXd)) : 0u) +
+               ((flags & FXdCull) ? static_cast<uint32_t>(sizeof(RwObjectXdCull)) : 0u) +
                ((flags & FMesh) ? 0u : nVerts * static_cast<uint32_t>(sizeof(RwObjectVertex)));
     }
 
@@ -228,7 +238,7 @@ namespace rwobj
             return g_mesh ? reinterpret_cast<const uint8_t *>(g_mesh(h.source, h.nVerts)) : nullptr;
         return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) + ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) +
                ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u) + ((h.flags & FUva) ? sizeof(RwObjectUva) : 0u) +
-               ((h.flags & FXd) ? sizeof(RwObjectXd) : 0u);
+               ((h.flags & FXd) ? sizeof(RwObjectXd) : 0u) + ((h.flags & FXdCull) ? sizeof(RwObjectXdCull) : 0u);
     }
     inline const RwObjectBone *bones(const uint8_t *packet, const RwObjectHeader &h)
     {
@@ -269,6 +279,18 @@ namespace rwobj
                                                     ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
                                                     ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) + ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u) +
                                                     ((h.flags & FUva) ? sizeof(RwObjectUva) : 0u));
+    }
+    // FXdCull: the culling variant's volume (nullptr without the flag)
+    inline const RwObjectXdCull *xdCull(const uint8_t *packet, const RwObjectHeader &h)
+    {
+        const RwObjectXd *x = (h.flags & FXdCull) ? xd(packet, h) : nullptr;
+        return x ? reinterpret_cast<const RwObjectXdCull *>(x + 1) : nullptr;
+    }
+    // FXdCull: a projected position out of the volume
+    inline bool xdOut(const RwObjectXdCull &c, const float v[4])
+    {
+        const float w = std::fabs(v[3]);
+        return std::fabs(c.sx * v[0]) > w || std::fabs(c.sy * v[1]) > w || std::fabs(c.a * v[3] + c.b) > w;
     }
     // the bone count the G3xd skinning pass (rw_native's skinPass) uses for a vertex: maxBones for the batch's first,
     // else the highest bone after the first whose offset (low 16 bits of its weight) is not 0, at most maxBones
@@ -665,9 +687,26 @@ namespace rwobj
         };
         // FXd: no triangle ends at a vertex with the ADC (vertices() gives every vertex: n is the batch's)
         const auto *xv = (h.flags & FXd) && packet && n == h.nVerts ? reinterpret_cast<const RwObjectVertex *>(vertexData(packet, h)) : nullptr;
+        // FXdCull: no triangle with a vertex out of the volume (the skinned position projected again)
+        const RwObjectXdCull *xc = xv ? xdCull(packet, h) : nullptr;
+        const float *xw = xc && (h.flags & FSkin) && g_meshSkin ? g_meshSkin(h.source, h.nVerts) : nullptr;
+        std::vector<uint8_t> out(xc ? n : 0u);
+        for (uint32_t k = 0; k < out.size(); ++k)
+        {
+            RwObjectVertex in;
+            std::memcpy(&in, &xv[k], sizeof(in));
+            if (xw)
+                xdSkin(bones(packet, h), xw + 4u * k, xd(packet, h)->maxBones, k == 0u, in);
+            float v[4];
+            for (int i = 0; i < 4; ++i)
+                v[i] = ((h.m[3][i] + h.m[0][i] * in.pos[0]) + h.m[1][i] * in.pos[1]) + h.m[2][i] * in.pos[2];
+            out[k] = xdOut(*xc, v);
+        }
         for (uint32_t k = 2; k < n; k += type == GS_PRIM_TRIANGLE ? 3u : 1u)
         {
             if (xv && (xdW(xv[k]) & 0x8000u))
+                continue;
+            if (xc && (out[k] || out[k - 1u] || out[type == GS_PRIM_TRIFAN ? 0u : k - 2u]))
                 continue;
             const GSVertex &a = verts[type == GS_PRIM_TRIFAN ? 0u : k - 2u], &b = verts[k - 1u], &c = verts[k];
             if ((h.flags & FNear) && !(inW(a) && inW(b) && inW(c)))
