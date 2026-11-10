@@ -1275,11 +1275,12 @@ namespace
         return true;
     }
 
-    // PS2X_RWVU0=1: a G3xd batch whose mesh the registry does not hold (the game rewrites its positions) goes as a token
-    // with its vertices and weights (FSkinInline); its palette size as xdFind's
+    // PS2X_RWVU0=2: a G3xd batch whose mesh the registry does not hold (the game rewrites its positions) goes as a token
+    // with its vertices and weights (FSkinInline; streamed to the GPU at each draw, never in a run); its palette size as
+    // xdFind's
     bool xdInlineWanted()
     {
-        static const bool s_on = std::getenv("PS2X_RWVU0") && std::atoi(std::getenv("PS2X_RWVU0")) != 0;
+        static const bool s_on = std::getenv("PS2X_RWVU0") && std::atoi(std::getenv("PS2X_RWVU0")) >= 2;
         return s_on;
     }
     XdTokenReason xdInlineBones(const uint8_t *d, uint32_t top, uint32_t n, uint32_t &bones)

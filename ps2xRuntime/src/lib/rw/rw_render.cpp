@@ -425,7 +425,7 @@ void main() { oColor = vec4(0.0); }
             GLuint vbo = 0, vao = 0;
             uint32_t used = 0, cap = 0; // vertices
         };
-        Arena arenas[2];
+        Arena arenas[3]; // 0, 1: persistent meshes (plain, skinned); 2: a ring of streamed skinned ones (FSkinInline)
         GlApi gl;
         bool ready = false, timer = false;
         GLuint program = 0, feedback = 0, query = 0;
@@ -687,6 +687,33 @@ void main() { oColor = vec4(0.0); }
             r.used += count;
             return first;
         }
+        // a streamed skinned mesh in the ring of arena 2 (orphaned when full: such a mesh is drawn at once, never in a run)
+        uint32_t ringAppend(const float *data, uint32_t count)
+        {
+            Arena &r = arenas[2];
+            const GLsizeiptr stride = static_cast<GLsizeiptr>(kSkinFloats * sizeof(float));
+            if (!r.vbo)
+            {
+                r.cap = 1u << 16;
+                gl.GenBuffers(1, &r.vbo);
+                gl.GenVertexArrays(1, &r.vao);
+                gl.BindVertexArray(r.vao);
+                gl.BindBuffer(GL_ARRAY_BUFFER, r.vbo);
+                gl.BufferData(GL_ARRAY_BUFFER, r.cap * stride, nullptr, GL_STREAM_DRAW);
+                attributes(true);
+                gl.BindVertexArray(0);
+            }
+            gl.BindBuffer(GL_ARRAY_BUFFER, r.vbo);
+            if (r.used + count > r.cap)
+            {
+                gl.BufferData(GL_ARRAY_BUFFER, r.cap * stride, nullptr, GL_STREAM_DRAW);
+                r.used = 0;
+            }
+            gl.BufferSubData(GL_ARRAY_BUFFER, r.used * stride, count * stride, data);
+            const uint32_t first = r.used;
+            r.used += count;
+            return first;
+        }
         GLuint vaoOf(const Mesh &m) const { return m.arena >= 0 ? arenas[m.arena].vao : m.vao; }
 
         Mesh stream, streamSkin; // the vertices of objects without a lasting mesh, sent at each draw (skinned: FSkinInline)
@@ -766,6 +793,14 @@ void main() { oColor = vec4(0.0); }
             }
             m.nVerts = count;
             const GLsizeiptr bytes = static_cast<GLsizeiptr>(staging.size() * sizeof(float));
+            if (!persistent && skin && count <= (1u << 16))
+            {
+                m.arena = 2;
+                m.first = ringAppend(staging.data(), count);
+                streamSkin = m;
+                ++stats.streamed;
+                return streamSkin;
+            }
             if (!persistent)
             {
                 Mesh &st = skin ? streamSkin : stream;
@@ -1131,7 +1166,7 @@ void main() { oColor = vec4(0.0); }
         bool runAdd(int ri, const uint8_t *packet, const rwobj::RwObjectHeader &h)
         {
             Run &run = runs[ri];
-            if (!runProgram || !current || current->arena < 0 || run.members.size() == kRunSlots || h.nLights > kMaxLights)
+            if (!runProgram || !current || current->arena < 0 || current->arena == 2 || run.members.size() == kRunSlots || h.nLights > kMaxLights)
                 return false;
             const Mesh &m = *current;
             for (const RunMember &r : run.members)
