@@ -27,9 +27,8 @@
 namespace
 {
     // the registers a recompiled body touches, as members of the same names (the macros index ctx->r, ctx->f, ...)
-    struct alignas(16) NCtx
+    struct CtxTail
     {
-        __m128i r[32];
         float f[32];
         uint32_t pc, fcr31, sa;
         uint64_t hi, lo, hi1, lo1;
@@ -45,12 +44,48 @@ namespace
         uint16_t vu0_status;
         uint32_t vu0_mac_flags, vu0_clip_flags, vu0_clip_flags2;
     };
-
-    inline void setLow64(NCtx *ctx, int reg, __m128i low)
+    struct alignas(16) NCtx : CtxTail
     {
-        if (reg != 0)
-            ctx->r[reg] = _mm_castpd_si128(_mm_move_sd(_mm_castsi128_pd(ctx->r[reg]), _mm_castsi128_pd(low)));
+        __m128i r[32];
+    };
+    // chantier 2, étape R (prototype): the low 64 bits of each register as a scalar the compiler keeps in a host
+    // integer register; the high half apart, only for the registers a body uses as 128-bit values
+    struct alignas(16) SCtx : CtxTail
+    {
+        uint64_t rl[32];
+        uint64_t rh[32];
+    };
+
+    inline uint64_t regLo(const NCtx *ctx, int reg) { return static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(ctx->r[reg])); }
+    inline uint64_t regLo(const SCtx *ctx, int reg) { return ctx->rl[reg]; }
+    // the runtime's own context too (the verification code below uses the same macros)
+    inline uint64_t regLo(const R5900Context *ctx, int reg) { return static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(ctx->r[reg])); }
+    inline __m128i regVec(const R5900Context *ctx, int reg) { return ctx->r[reg]; }
+    inline void setRegVec(R5900Context *ctx, int reg, __m128i v) { ctx->r[reg] = v; }
+    inline void setRegLo(R5900Context *ctx, int reg, uint64_t low)
+    {
+        ctx->r[reg] = _mm_castpd_si128(_mm_move_sd(_mm_castsi128_pd(ctx->r[reg]), _mm_castsi128_pd(_mm_cvtsi64_si128((int64_t)low))));
     }
+    inline void setRegLo(NCtx *ctx, int reg, uint64_t low)
+    {
+        ctx->r[reg] = _mm_castpd_si128(_mm_move_sd(_mm_castsi128_pd(ctx->r[reg]), _mm_castsi128_pd(_mm_cvtsi64_si128((int64_t)low))));
+    }
+    inline void setRegLo(SCtx *ctx, int reg, uint64_t low) { ctx->rl[reg] = low; }
+    inline __m128i regVec(const NCtx *ctx, int reg) { return ctx->r[reg]; }
+    inline __m128i regVec(const SCtx *ctx, int reg) { return _mm_set_epi64x((int64_t)ctx->rh[reg], (int64_t)ctx->rl[reg]); }
+    inline void setRegVec(NCtx *ctx, int reg, __m128i v) { ctx->r[reg] = v; }
+    inline void setRegVec(SCtx *ctx, int reg, __m128i v)
+    {
+        ctx->rl[reg] = static_cast<uint64_t>(_mm_cvtsi128_si64(v));
+        ctx->rh[reg] = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)));
+    }
+    // copies between the runtime's context and the local one (gen.py: NATIVE_FLUSH_*)
+    inline void regIn(NCtx &l, const R5900Context *c, int reg) { l.r[reg] = c->r[reg]; }
+    inline void regOut(const NCtx &l, R5900Context *c, int reg) { c->r[reg] = l.r[reg]; }
+    inline void regIn(SCtx &l, const R5900Context *c, int reg) { std::memcpy(&l.rl[reg], &c->r[reg], 8); }
+    inline void regOut(const SCtx &l, R5900Context *c, int reg) { std::memcpy(&c->r[reg], &l.rl[reg], 8); }
+    inline void regInV(SCtx &l, const R5900Context *c, int reg) { setRegVec(&l, reg, c->r[reg]); }
+    inline void regOutV(const SCtx &l, R5900Context *c, int reg) { c->r[reg] = regVec(&l, reg); }
 
     // guest memory: inline fast path, the runtime for I/O addresses. LogMem (verification) also logs what a RAM or
     // scratchpad write replaces, and the I/O accesses with their values, replayed to the recompiled run
@@ -300,21 +335,27 @@ namespace
 #undef SET_GPR_U64
 #undef SET_GPR_S64
 #undef SET_GPR_VEC
-#define GPR_U32(c, n) ((n == 0) ? 0U : static_cast<uint32_t>(PS2_EXTRACT_EPI32_0(c->r[n])))
-#define GPR_S32(c, n) ((n == 0) ? 0 : PS2_EXTRACT_EPI32_0(c->r[n]))
-#define GPR_U64(c, n) ((n == 0) ? 0ULL : static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(c->r[n])))
-#define GPR_S64(c, n) ((n == 0) ? 0LL : PS2_EXTRACT_EPI64_0(c->r[n]))
-#define GPR_VEC(c, n) ((n == 0) ? _mm_setzero_si128() : c->r[n])
-#define SET_GPR_U32(c, n, v) setLow64(c, n, _mm_cvtsi64_si128((int64_t)(int32_t)(v)))
-#define SET_GPR_ZE32(c, n, v) setLow64(c, n, _mm_cvtsi64_si128((int64_t)(uint32_t)(v)))
-#define SET_GPR_S32(c, n, v) setLow64(c, n, _mm_cvtsi64_si128((int64_t)(int32_t)(v)))
-#define SET_GPR_U64(c, n, v) setLow64(c, n, _mm_cvtsi64_si128((int64_t)(v)))
+#define GPR_U32(c, n) ((n == 0) ? 0U : static_cast<uint32_t>(regLo(c, n)))
+#define GPR_S32(c, n) ((n == 0) ? 0 : static_cast<int32_t>(regLo(c, n)))
+#define GPR_U64(c, n) ((n == 0) ? 0ULL : regLo(c, n))
+#define GPR_S64(c, n) ((n == 0) ? 0LL : static_cast<int64_t>(regLo(c, n)))
+#define GPR_VEC(c, n) ((n == 0) ? _mm_setzero_si128() : regVec(c, n))
+#define NSET_LO(c, n, v)                    \
+    do                                      \
+    {                                       \
+        if ((n) != 0)                       \
+            setRegLo(c, n, (uint64_t)(v));  \
+    } while (0)
+#define SET_GPR_U32(c, n, v) NSET_LO(c, n, (int64_t)(int32_t)(v))
+#define SET_GPR_ZE32(c, n, v) NSET_LO(c, n, (int64_t)(uint32_t)(v))
+#define SET_GPR_S32(c, n, v) NSET_LO(c, n, (int64_t)(int32_t)(v))
+#define SET_GPR_U64(c, n, v) NSET_LO(c, n, (int64_t)(v))
 #define SET_GPR_S64(c, n, v) SET_GPR_U64(c, n, v)
-#define SET_GPR_VEC(c, n, v)  \
-    do                        \
-    {                         \
-        if ((n) != 0)         \
-            c->r[n] = (v);    \
+#define SET_GPR_VEC(c, n, v)       \
+    do                             \
+    {                              \
+        if ((n) != 0)              \
+            setRegVec(c, n, (v));  \
     } while (0)
 
 #undef READ8
@@ -329,10 +370,27 @@ namespace
 #undef WRITE128
 // scratchpad reads inline too (aligned ones: an unaligned read is an address error, left to the runtime); its writes
 // stay with the runtime, which drains the finished DMAC handlers after each
+// prototype R (SCtx bodies): plain RAM below 32 MiB is one compare and a load; everything else (mirrors, scratchpad,
+// I/O, wrap at the end of RAM) goes through one cold out-of-line call, so the hot path stays a few instructions
+constexpr bool directRam(const NCtx *) { return false; }
+constexpr bool directRam(const SCtx *) { return true; }
+#define NREAD_SLOW(bits, T, _a)                                                                        \
+    (!Ps2IsSpecialAddress(_a)                                                                         \
+         ? (T)Ps2FastRead##bits(rdram, _a)                                                            \
+         : (logSpecialRead<Mem>(_a, (T)runtime->Load##bits(rdram, rctx, _a))))
 #define NREAD(bits, T, addr) ({                                                                      \
     const uint32_t _a = (uint32_t)(addr);                                                             \
     T _v;                                                                                             \
-    if (!Ps2IsSpecialAddress(_a))                                                                     \
+    if (directRam(ctx))                                                                               \
+    {                                                                                                 \
+        if (_a <= PS2_RAM_SIZE - sizeof(T)) [[likely]]                                                \
+            std::memcpy(&_v, rdram + _a, sizeof(T));                                                  \
+        else if ((_a & 0xFFFFC000u) == PS2_SCRATCHPAD_BASE && (_a & (sizeof(T) - 1u)) == 0u && g_spr) \
+            std::memcpy(&_v, g_spr + (_a & (PS2_SCRATCHPAD_SIZE - 1u)), sizeof(T));                  \
+        else                                                                                          \
+            _v = [=]() __attribute__((noinline, cold)) -> T { return NREAD_SLOW(bits, T, _a); }();    \
+    }                                                                                                 \
+    else if (!Ps2IsSpecialAddress(_a))                                                                \
         _v = (T)Ps2FastRead##bits(rdram, _a);                                                         \
     else if ((_a & 0xFFFFC000u) == PS2_SCRATCHPAD_BASE && (_a & (sizeof(T) - 1u)) == 0u && g_spr)    \
         std::memcpy(&_v, g_spr + (_a & (PS2_SCRATCHPAD_SIZE - 1u)), sizeof(T));                      \
@@ -348,7 +406,29 @@ namespace
     do                                                       \
     {                                                        \
         const uint32_t _a = (uint32_t)(addr);                \
-        if (Ps2IsSpecialAddress(_a))                         \
+        if (directRam(ctx))                                  \
+        {                                                    \
+            const T _w = (T)(val);                           \
+            if (_a <= PS2_RAM_SIZE - bytes) [[likely]]       \
+            {                                                \
+                logWrite<Mem>(rdram, _a, bytes);             \
+                std::memcpy(rdram + _a, &_w, bytes);         \
+            }                                                \
+            else                                             \
+                [=]() __attribute__((noinline, cold)) {      \
+                    if (Ps2IsSpecialAddress(_a))             \
+                    {                                        \
+                        logSpecialWrite<Mem>(_a, bytes, _w); \
+                        runtime->Store##bits(rdram, rctx, _a, _w); \
+                    }                                        \
+                    else                                     \
+                    {                                        \
+                        logWrite<Mem>(rdram, _a, bytes);     \
+                        Ps2FastWrite##bits(rdram, _a, _w);   \
+                    }                                        \
+                }();                                         \
+        }                                                    \
+        else if (Ps2IsSpecialAddress(_a))                    \
         {                                                    \
             logSpecialWrite<Mem>(_a, bytes, (T)(val));       \
             runtime->Store##bits(rdram, rctx, _a, (val));    \
@@ -408,6 +488,8 @@ namespace
         void (*fast)(uint8_t *, R5900Context *, PS2Runtime *);
         void (*logged)(uint8_t *, R5900Context *, PS2Runtime *);
         bool leaf;
+        void (*scalarFast)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;   // PS2X_RWCPU=2 (prototype R)
+        void (*scalarLogged)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;
     };
 
     // generated by tools/rwcpu/gen.py into port/output (src/runner), like the recompiled code it is made from
@@ -419,6 +501,9 @@ namespace
     constexpr size_t kCount = 0;
 #endif
     PS2Runtime::RecompiledFunction g_original[kCount] = {};
+    bool g_scalar = false; // PS2X_RWCPU=2: the scalar-register variants
+    inline auto fastOf(const NativeEntry &e) { return g_scalar && e.scalarFast ? e.scalarFast : e.fast; }
+    inline auto loggedOf(const NativeEntry &e) { return g_scalar && e.scalarLogged ? e.scalarLogged : e.logged; }
 
     struct Stats
     {
@@ -508,7 +593,7 @@ namespace
         const uint32_t ra = GPR_U32((&saved), 31);
         t_undo.clear();
         t_io.clear();
-        e.logged(rdram, ctx, runtime);
+        loggedOf(e)(rdram, ctx, runtime);
         const R5900Context native(*ctx);
         const std::vector<IoOp> io = t_io;
         std::vector<Undo> written = t_undo; // the same records, with the native values
@@ -557,7 +642,7 @@ namespace
         std::vector<CallRecord> calls;
         t_record = &calls;
         t_io.clear();
-        e.logged(rdram, ctx, runtime);
+        loggedOf(e)(rdram, ctx, runtime);
         t_record = nullptr;
         t_undo.clear();
         const std::vector<IoOp> io = t_io;
@@ -635,7 +720,7 @@ namespace
         (void)n;
         if (!verify)
         {
-            kNatives[I].fast(rdram, ctx, runtime);
+            fastOf(kNatives[I])(rdram, ctx, runtime);
             return;
         }
         t_inVerify = true;
@@ -678,7 +763,7 @@ namespace
         const uint64_t outer = t_childTicks;
         t_childTicks = 0;
         if (g_timeMode == 1)
-            kNatives[I].fast(rdram, ctx, runtime);
+            fastOf(kNatives[I])(rdram, ctx, runtime);
         else
             g_original[I](rdram, ctx, runtime);
         const uint64_t dt = RWCPU_TICKS() - t0;
@@ -710,6 +795,7 @@ namespace buzz::rwcpu
         const char *env = std::getenv("PS2X_RWCPU");
         if (!env || std::atoi(env) == 0)
             return;
+        g_scalar = std::atoi(env) >= 2;
         const bool verify = std::getenv("PS2X_RWCPU_VERIFY") && std::atoi(std::getenv("PS2X_RWCPU_VERIFY")) != 0;
         if (const char *r = std::getenv("PS2X_RWCPU_REPORT"))
             g_reportEvery = std::max(1, std::atoi(r));
@@ -737,7 +823,7 @@ namespace buzz::rwcpu
                 continue;
             }
             g_original[i] = runtime.lookupFunction(kNatives[i].addr);
-            runtime.replaceFunction(kNatives[i].addr, g_timeMode ? timers[i] : verify ? thunks[i] : kNatives[i].fast);
+            runtime.replaceFunction(kNatives[i].addr, g_timeMode ? timers[i] : verify ? thunks[i] : fastOf(kNatives[i]));
             ++installed;
             leaves += kNatives[i].leaf;
         }
