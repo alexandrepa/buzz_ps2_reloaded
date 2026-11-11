@@ -83,8 +83,7 @@ namespace
     }
     std::chrono::microseconds vblankPeriodReal()
     {
-        const unsigned rate = ps2_syscalls::getCrtRefreshRate();
-        return std::chrono::microseconds(rate == 50u ? 20000u : rate == 30u ? 33333u : 16667u); // 30: PS2X_FPS30
+        return std::chrono::microseconds(ps2_syscalls::getCrtRefreshRate() == 50u ? 20000u : 16667u);
     }
     constexpr auto kVBlankDurationReal = std::chrono::microseconds(500);
 #define kVBlankDuration scaledHost(kVBlankDurationReal)

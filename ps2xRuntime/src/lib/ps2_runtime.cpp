@@ -3351,35 +3351,33 @@ namespace
         ctx->pc = getRegU32(ctx, 31);
     }
 
-    // PS2X_FPS30=1 (chantier 2, step C; off by default): 30 images per second at the normal game speed. The game
-    // reads its display type through FUN_0023ab08 at eight sites; six of them turn it into a tick rate (60 or 50
-    // per second) or a per-frame step. The memory keeps NTSC (GS mode, video player, strings); the getter is
-    // replaced and, at those six sites, plants the 30 Hz value where the caller keeps its PAL default, then
-    // returns a type that is neither PAL (0) nor NTSC (1) so that the caller's NTSC branch is not taken.
-    // The guest VBlank is paced at 30 Hz (GsSetCrt, EeScheduler).
-    void buzzGetDisplayType30(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    // PS2X_FPS30=1 (chantier 2, step C; off by default): 30 images per second, the game keeps its 60 Hz pace.
+    // Everything in the game counts frames (fixed step of 1 / 60 s, loadings and waits in frames), so the logic
+    // must still run 60 times per second: the main loop (FUN_00105640) runs unchanged, but its two render calls,
+    // FUN_0023ab18 (clear, camera begin) and FUN_0023ac00 (scene render, camera end, flip), are skipped every
+    // other pass. The guest VBlank stays at 60 Hz; RenderWare's VBlank handler (rwDMAVSYNCHandler, 0x33a218)
+    // only flips once its VBlank count reaches _rwDMAMinVsyncCnt (gp - 0x78c4, a byte the game leaves at 0):
+    // 2 makes every rendered frame last two VBlanks, so two logic passes fit in each.
+    constexpr uint32_t kRwDmaMinVsyncCnt = 0x00517BF0u - 0x78C4u;
+    PS2Runtime::RecompiledFunction g_fps30Begin = nullptr, g_fps30End = nullptr;
+    bool g_fps30Skip = false;
+
+    void buzzFps30BeginRender(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)runtime;
-        uint32_t type = 0u;
-        std::memcpy(&type, rdram + 0x003F625Cu, sizeof(type));
-        const uint32_t ra = getRegU32(ctx, 31);
-        const uint32_t s1 = getRegU32(ctx, 17);
-        const auto setS1 = [&](uint32_t v) { ctx->r[17] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(v))); };
-        const auto store = [&](uint32_t address, uint32_t v) { std::memcpy(rdram + (address & 0x01FFFFFFu), &v, sizeof(v)); };
-        static const uint32_t rate = 30u;
-        bool planted = true;
-        switch (type == 1u ? ra : 0u)
-        {
-        case 0x0016309Cu: setS1(24u); break;            // FUN_00163068: step, 15 (PAL) / 12 (NTSC)
-        case 0x0016C878u: setS1(32u); break;            // FUN_0016c840: step, 20 (PAL) / 16 (NTSC)
-        case 0x0022FF3Cu: store(s1 + 0x28u, rate); break; // FUN_0022fec8: ticks per second of a timer object
-        case 0x002329D4u: store(s1, rate); break;         // FUN_00232968: ticks per second
-        case 0x00235294u: setS1(rate); break;             // FUN_00235258: frames in one second
-        case 0x002A2E44u: setS1(rate); break;             // FUN_002a2e28: rate handed to FUN_003b5960
-        default: planted = false; break;
-        }
-        setReturnU32(ctx, planted ? 2u : type);
-        ctx->pc = ra;
+        rdram[kRwDmaMinVsyncCnt] = 2u;
+        g_fps30Skip = !g_fps30Skip;
+        if (g_fps30Skip)
+            ctx->pc = getRegU32(ctx, 31);
+        else
+            g_fps30Begin(rdram, ctx, runtime);
+    }
+
+    void buzzFps30EndRender(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (g_fps30Skip)
+            ctx->pc = getRegU32(ctx, 31);
+        else
+            g_fps30End(rdram, ctx, runtime);
     }
 
     void applyBuzzOverrides(PS2Runtime &runtime)
@@ -3391,8 +3389,14 @@ namespace
         const char *fps30 = std::getenv("PS2X_FPS30");
         if (fps30 && std::atoi(fps30) != 0 && (!ntsc || std::atoi(ntsc) != 0))
         {
-            runtime.replaceFunction(0x0023AB08u, &buzzGetDisplayType30);
-            std::fprintf(stderr, "[buzz] PS2X_FPS30: 30 images per second (tick rates and VBlank at 30 Hz)\n");
+            g_fps30Begin = runtime.lookupFunction(0x0023AB18u);
+            g_fps30End = runtime.lookupFunction(0x0023AC00u);
+            if (g_fps30Begin && g_fps30End)
+            {
+                runtime.replaceFunction(0x0023AB18u, &buzzFps30BeginRender);
+                runtime.replaceFunction(0x0023AC00u, &buzzFps30EndRender);
+                std::fprintf(stderr, "[buzz] PS2X_FPS30: 30 images per second (logic at 60 Hz, one pass in two rendered)\n");
+            }
         }
         // Buzz's own memory manager starts right after .bss, where the runtime put its guest heap: native MPEG
         // callback blocks overwrote the game's singletons (hang after the intro). Keep runtime allocations in
