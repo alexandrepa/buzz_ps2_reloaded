@@ -31,9 +31,15 @@ namespace ps2_stubs
         uint32_t g_cdStReadTraceCount = 0u;
         CdStreamTimingState g_cdStreamTiming;
 
+        uint64_t cdFieldsPerTick()
+        {
+            static const uint64_t fieldsPerTick = std::getenv("PS2X_FPS30") && std::atoi(std::getenv("PS2X_FPS30")) != 0 ? 2u : 1u;
+            return fieldsPerTick;
+        }
         uint64_t currentCdStreamTick(PS2Runtime *runtime)
         {
-            return runtime != nullptr ? runtime->eeScheduler().currentVSyncTick() : 0u;
+            // buzz-native: the stream clock counts fields; with PS2X_FPS30 a VBlank is worth two of them
+            return runtime != nullptr ? runtime->eeScheduler().currentVSyncTick() * cdFieldsPerTick() : 0u;
         }
 
         uint32_t dvdStreamSectorsPerSecond(uint8_t spindleControl)
@@ -780,7 +786,7 @@ namespace ps2_stubs
                     const uint32_t needed = wakeSectors > buffered ? wakeSectors - buffered : 1u;
                     const uint64_t wakeTick = cdStreamWakeTickForSectors(runtime, needed);
                     runtime->eeScheduler().waitVSync(
-                        wakeTick - 1u,
+                        (wakeTick + cdFieldsPerTick() - 1u) / cdFieldsPerTick() - 1u, // fields -> VBlanks
                         -1,
                         [rdram, runtime, state](R5900Context &resumeContext)
                         {

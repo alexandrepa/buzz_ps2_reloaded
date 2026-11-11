@@ -14,6 +14,7 @@
 #include <exception>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -189,6 +190,15 @@ static void applyDefaultEnvironment()
         {"PS2X_RWGEM", "1"}, {"PS2X_RWNEAR", "1"}, {"PS2X_RWUVA", "1"}, {"PS2X_RWRASTER", "1"},
         {"PS2X_WAIT_BLOCK", "1"}, {"PS2X_RWXD", "1"}, {"PS2X_RWONLY", "1"},
         {"PS2X_GPU_LEAN", "1"}, {"PS2X_RWMPG", "1"}, {"PS2X_RWSKINGEM", "1"}, {"PS2X_RWXDSETUP", "1"}};
+    // PS2X_TARGET=low (chantier 2, step C): the profile of small targets (Android TV, Switch). Native GS resolution
+    // (640 wide) and no vertical supersampling of the progressive presentation: about a third of the GPU time of
+    // the PC default (1280x1792). Also read from <files>/env on Android; an explicit variable still wins.
+    if (const char *target = std::getenv("PS2X_TARGET"); target && std::strcmp(target, "low") == 0)
+    {
+        static const char *const kLow[][2] = {{"PS2X_GS_SCALE", "1"}, {"PS2X_GS_PROGRESSIVE", "0"}};
+        for (const auto &d : kLow)
+            setenv(d[0], d[1], 0);
+    }
     const char *legacy = std::getenv("PS2X_LEGACY");
     if (legacy && legacy[0] && legacy[0] != '0')
         return;

@@ -481,6 +481,17 @@ namespace ps2_stubs
             bool stream = false;
         };
 
+        // buzz-native: the picture clock counts fields; with PS2X_FPS30 a VBlank is worth two of them
+        uint64_t mpegFieldsPerTick()
+        {
+            static const uint64_t fieldsPerTick = std::getenv("PS2X_FPS30") && std::atoi(std::getenv("PS2X_FPS30")) != 0 ? 2u : 1u;
+            return fieldsPerTick;
+        }
+        uint64_t mpegFieldTick(PS2Runtime *runtime)
+        {
+            return runtime->eeScheduler().currentVSyncTick() * mpegFieldsPerTick();
+        }
+
         constexpr uint64_t kPictureClockOne = 1ull << 32u;
         // NTSC-style fields at ~59.94 Hz to keep MPEG timing yet (29.97 fps).
         constexpr uint64_t kDefaultPictureIntervalQ32 = 2ull * kPictureClockOne;
@@ -2488,7 +2499,7 @@ namespace ps2_stubs
 
             if (!playback.decodedFrames.empty())
             {
-                const uint64_t currentTick = runtime->eeScheduler().currentVSyncTick();
+                const uint64_t currentTick = mpegFieldTick(runtime);
                 const uint64_t currentTickQ32 = currentTick << 32u;
                 const MpegDecodedFrame &nextFrame = playback.decodedFrames.front();
                 const uint64_t frameIntervalQ32 = decodedFrameIntervalQ32(playback, nextFrame);
@@ -2510,7 +2521,7 @@ namespace ps2_stubs
                     const uint64_t eligibleTick = (presentationTargetQ32 + kPictureClockOne - 1u) >> 32u;
                     lock.unlock();
                     runtime->eeScheduler().waitVSync(
-                        eligibleTick - 1u,
+                        (eligibleTick + mpegFieldsPerTick() - 1u) / mpegFieldsPerTick() - 1u, // fields -> VBlanks
                         -1,
                         [rdram, runtime](R5900Context &resumeContext)
                         {
@@ -2629,7 +2640,7 @@ namespace ps2_stubs
                            (playback.streamEnded || (playback.decoderFailed && playback.sawInput));
         const uint64_t presentationEnd = playback.presentationEndTickQ32;
         const uint64_t currentTickQ32 = runtime != nullptr
-                                            ? (runtime->eeScheduler().currentVSyncTick() << 32u)
+                                            ? (mpegFieldTick(runtime) << 32u)
                                             : std::numeric_limits<uint64_t>::max();
         const bool presentationComplete =
             presentationEnd == std::numeric_limits<uint64_t>::max() ||

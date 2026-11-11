@@ -34,7 +34,9 @@ namespace ps2_syscalls
 
         // buzz-native: PS2X_FORCE_60HZ=1 runs a PAL mode at 60 Hz (VSync interrupts, EE cycles per field, presentation)
         static const bool force60 = std::getenv("PS2X_FORCE_60HZ") && std::atoi(std::getenv("PS2X_FORCE_60HZ")) != 0;
-        g_crtRefreshRate.store(videoMode == 3 && !force60 ? 50u : 60u, std::memory_order_relaxed);
+        // buzz-native: PS2X_FPS30=1 paces the guest VBlank of the NTSC mode at 30 Hz (the game's tick rates follow, ps2_runtime.cpp)
+        static const bool fps30 = std::getenv("PS2X_FPS30") && std::atoi(std::getenv("PS2X_FPS30")) != 0;
+        g_crtRefreshRate.store(videoMode == 3 && !force60 ? 50u : fps30 && videoMode == 2 ? 30u : 60u, std::memory_order_relaxed);
 
         if (runtime)
         {

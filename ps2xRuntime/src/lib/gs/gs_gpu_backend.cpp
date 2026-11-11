@@ -108,6 +108,9 @@ namespace
     X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer)                                                                  \
     X(PFNGLTEXPARAMETERIPROC, TexParameteri)                                                                      \
     X(PFNGLACTIVETEXTUREPROC, ActiveTexture)                                                                      \
+    X(PFNGLGENSAMPLERSPROC, GenSamplers)                                                                          \
+    X(PFNGLSAMPLERPARAMETERIPROC, SamplerParameteri)                                                              \
+    X(PFNGLBINDSAMPLERPROC, BindSampler)                                                                          \
     X(PFNGLPIXELSTOREIPROC, PixelStorei)                                                                          \
     X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers)                                                                  \
     X(PFNGLDELETEFRAMEBUFFERSPROC, DeleteFramebuffers)                                                            \
@@ -308,6 +311,10 @@ vec4 sampleTexture()
     // an RGB16 / RGB24 target is sampled like its native write-back: the centre of each texel, filtered natively
     if (uLinear == 0 && uTexa.x != 0)
         return texel(int(uv.x), int(uv.y));
+    // PS2X_GS_HWLINEAR=1: the driver's bilinear filter (a GL_LINEAR sampler bound by flushBatch), for decoded RGBA
+    // textures whose wrap modes GL has (repeat over the whole texture, clamp to its edge)
+    if (uLinear == 2)
+        return floor(texture(uTex, uv / vec2(uTexLimit)) * 255.0 + 0.5);
     if (uLinear == 0) // an upscaled render target is sampled at the fragment's own sub-texel
         return texelAt(int(uv.x), int(uv.y), min(ivec2(fract(uv) * vec2(uTexScale)), uTexScale - 1));
     if (uTexScale != ivec2(1) && uTexa.x == 0) // bilinear on the upscaled grid
@@ -400,6 +407,17 @@ void main()
 {
     vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
     gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+    // write-back of an upscaled target (readTargetRows): one chosen pixel of each scale x scale block. A minifying
+    // GL_NEAREST blit samples exactly between two source pixels and each driver breaks the tie its own way
+    // (radeonsi the lower one, llvmpipe another: 99 dB against 24 dB on the same capture).
+    const char *kPickFragmentShader = R"(uniform sampler2D uSource;
+uniform ivec4 uPick; // scale x, scale y, source offset x, y
+out vec4 oColor;
+void main()
+{
+    oColor = texelFetch(uSource, ivec2(gl_FragCoord.xy) * uPick.xy + uPick.zw, 0);
 }
 )";
     const char *kDepthPackFragmentShader = R"(uniform sampler2D uDepth;
@@ -580,6 +598,8 @@ struct GSGpuBackend::Impl
     GLint depthPackSource = -1;
     uint32_t depthPackW = 0, depthPackH = 0;
     GLuint presentProgram = 0, presentVao = 0;
+    GLuint pickProgram = 0; // readTargetRows at scale > 1
+    GLint pickSource = -1, pickParams = -1;
     // values last given to the main program's uniforms (they belong to the program object, which only the draws
     // update): a draw sets only those that change, about two thirds of the calls otherwise
     struct UniformCache
@@ -1007,6 +1027,12 @@ struct GSGpuBackend::Impl
     // 640x256 field (a 2:1 bilinear copy) that the display line-doubles: with twice the rows, the field keeps every
     // line of the frame and is presented at full height.
     const uint32_t scaleY = scale * (std::getenv("PS2X_GS_PROGRESSIVE") && std::atoi(std::getenv("PS2X_GS_PROGRESSIVE")) == 0 ? 1u : 2u);
+    // PS2X_GS_HWLINEAR=1 (off by default; chantier 2, step C): bilinear filtering by a GL_LINEAR sampler object instead
+    // of four texelFetch, when the GS state allows it (see flushBatch)
+    const bool hwLinear = std::getenv("PS2X_GS_HWLINEAR") && std::atoi(std::getenv("PS2X_GS_HWLINEAR")) != 0;
+    GLuint linearSamplers[4] = {};
+    GLuint boundSampler = 0;
+    uint64_t hwLinearDraws = 0;
     // native-size copies for write-backs and uploads when scale > 1
     GLuint nativeTex = 0, nativeFbo = 0;
     uint32_t nativeW = 0, nativeH = 0;
@@ -1040,10 +1066,37 @@ struct GSGpuBackend::Impl
             gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, nativeFbo);
             shadow.valid = false; // PS2X_GPU_LEAN: the draws set their state again
             gl.Disable(GL_SCISSOR_TEST);
-            gl.BlitFramebuffer(0, static_cast<GLint>(y0 * scaleY), static_cast<GLint>(width * scale),
-                               static_cast<GLint>((y0 + rows) * scaleY), 0, 0, static_cast<GLint>(width),
-                               static_cast<GLint>(rows), GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            gl.BindFramebuffer(GL_FRAMEBUFFER, nativeFbo);
+            static const bool s_blit = std::getenv("PS2X_GS_PICK") && std::atoi(std::getenv("PS2X_GS_PICK")) == 0;
+            if (pickProgram && !s_blit)
+            {
+                // pixel (scale - 1) / 2 of each block (the one radeonsi's blit takes: the reference captures keep
+                // their image), on every driver (PS2X_GS_PICK=0: the former nearest blit)
+                gl.BindFramebuffer(GL_FRAMEBUFFER, nativeFbo);
+                gl.Viewport(0, 0, static_cast<GLint>(width), static_cast<GLint>(rows));
+                gl.Disable(GL_BLEND);
+                gl.Disable(GL_DEPTH_TEST);
+                gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                gl.UseProgram(pickProgram);
+                gl.ActiveTexture(GL_TEXTURE0);
+                gl.BindTexture(GL_TEXTURE_2D, tex);
+                if (boundSampler)
+                    gl.BindSampler(0, boundSampler = 0);
+                currentTexture = 0;
+                gl.Uniform1i(pickSource, 0);
+                gl.Uniform4i(pickParams, static_cast<GLint>(scale), static_cast<GLint>(scaleY), static_cast<GLint>((scale - 1u) / 2u),
+                             static_cast<GLint>(y0 * scaleY + (scaleY - 1u) / 2u));
+                gl.BindVertexArray(presentVao);
+                gl.DrawArrays(GL_TRIANGLES, 0, 3);
+                gl.BindVertexArray(vao);
+                gl.BindTexture(GL_TEXTURE_2D, 0);
+            }
+            else
+            {
+                gl.BlitFramebuffer(0, static_cast<GLint>(y0 * scaleY), static_cast<GLint>(width * scale),
+                                   static_cast<GLint>((y0 + rows) * scaleY), 0, 0, static_cast<GLint>(width),
+                                   static_cast<GLint>(rows), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                gl.BindFramebuffer(GL_FRAMEBUFFER, nativeFbo);
+            }
             y0 = 0u;
         }
         gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
@@ -1107,6 +1160,8 @@ struct GSGpuBackend::Impl
         queueCv.notify_all();
         if (worker.joinable())
             worker.join();
+        if (hwLinear && std::getenv("PS2X_GS_GPU_STATS"))
+            std::fprintf(stderr, "[gs-gpu] hardware bilinear draws: %llu\n", (unsigned long long)hwLinearDraws);
         if (std::getenv("PS2X_GS_GPU_STATS"))
             std::fprintf(stderr, "[gs-gpu] texture misses: new %llu, changed pages %llu, decodes %llu\n",
                          (unsigned long long)missNew.load(), (unsigned long long)missGen.load(), (unsigned long long)decodes.load());
@@ -1471,6 +1526,27 @@ struct GSGpuBackend::Impl
             gl.EnableVertexAttribArray(i);
         if (gl.ProvokingVertex)
             gl.ProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+        if (scale != 1u || scaleY != 1u)
+        {
+            pickProgram = gl.CreateProgram();
+            gl.AttachShader(pickProgram, compile(GL_VERTEX_SHADER, kPresentVertexShader));
+            gl.AttachShader(pickProgram, compile(GL_FRAGMENT_SHADER, kPickFragmentShader));
+            gl.LinkProgram(pickProgram);
+            gl.GetProgramiv(pickProgram, GL_LINK_STATUS, &linked);
+            if (!linked)
+            {
+                std::fprintf(stderr, "[gs-gpu] pick link failed: write-backs by a nearest blit (driver dependent)\n");
+                pickProgram = 0;
+            }
+            else
+            {
+                pickSource = gl.GetUniformLocation(pickProgram, "uSource");
+                pickParams = gl.GetUniformLocation(pickProgram, "uPick");
+                if (!presentVao)
+                    gl.GenVertexArrays(1, &presentVao);
+            }
+            gl.UseProgram(program);
+        }
         if (es)
         {
             depthPackProgram = gl.CreateProgram();
@@ -3127,7 +3203,34 @@ struct GSGpuBackend::Impl
             gl.BindTexture(GL_TEXTURE_2D, sampledTexture);
             setI(cu->tfx, k.tfx);
             setI(cu->tcc, k.tcc);
-            setI(cu->linear, k.linear);
+            // hardware bilinear (PS2X_GS_HWLINEAR=1): linear filter, texels already RGBA (no TEXA decode in the
+            // shader), and per axis a wrap mode GL has: REPEAT over the whole texture or CLAMP to its last texel
+            int linearMode = static_cast<int>(k.linear);
+            GLuint sampler = 0;
+            if (hwLinear && k.linear && (k.texa & 3u) == 0u)
+            {
+                const uint32_t wms = k.clamp & 3u, wmt = (k.clamp >> 2) & 3u;
+                const bool okS = wms == 0u ? k.texW == k.limitW : wms == 1u && k.texW >= k.limitW;
+                const bool okT = wmt == 0u ? k.texH == k.limitH : wmt == 1u && k.texH >= k.limitH;
+                if (okS && okT)
+                {
+                    GLuint &name = linearSamplers[wms | (wmt << 1)];
+                    if (!name)
+                    {
+                        gl.GenSamplers(1, &name);
+                        gl.SamplerParameteri(name, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        gl.SamplerParameteri(name, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                        gl.SamplerParameteri(name, GL_TEXTURE_WRAP_S, wms == 0u ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                        gl.SamplerParameteri(name, GL_TEXTURE_WRAP_T, wmt == 0u ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                    }
+                    sampler = name;
+                    linearMode = 2;
+                    ++hwLinearDraws;
+                }
+            }
+            if (sampler != boundSampler)
+                gl.BindSampler(0, boundSampler = sampler);
+            setI(cu->linear, linearMode);
             setI2(cu->texSize, k.texW, k.texH);
             setI2(cu->texLimit, k.limitW, k.limitH);
             setI2(cu->texScale, k.texScale ? static_cast<GLint>(scale) : 1, k.texScale ? static_cast<GLint>(scaleY) : 1);
@@ -3138,7 +3241,11 @@ struct GSGpuBackend::Impl
                          static_cast<int>((k.clamp >> 24) & 0x3FFu), static_cast<int>((k.clamp >> 34) & 0x3FFu));
         }
         else
+        {
             gl.BindTexture(GL_TEXTURE_2D, 0); // no stale render-target binding for an untextured draw
+            if (boundSampler)
+                gl.BindSampler(0, boundSampler = 0);
+        }
         const uint32_t C = (k.alpha >> 4) & 3u;
         setF(cu->fix, k.abe && C == 2u ? static_cast<float>((k.alpha >> 32) & 0xFFu) / 128.0f : -1.0f);
         setBlend(k);
@@ -3644,6 +3751,8 @@ struct GSGpuBackend::Impl
 
     bool presentOnGpu(const GSPresentationRequest &request, PresentationFrame &frame)
     {
+        if (boundSampler) // the presentation samples with the texture's own parameters
+            gl.BindSampler(0, boundSampler = 0);
         static const bool disabled = std::getenv("PS2X_GS_GPU_PRESENT") && std::atoi(std::getenv("PS2X_GS_GPU_PRESENT")) == 0;
         if (disabled || g_unshared || request.cpuPixels || request.hasPreferredSource)
             return false;

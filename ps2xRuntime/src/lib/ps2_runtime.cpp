@@ -3351,12 +3351,49 @@ namespace
         ctx->pc = getRegU32(ctx, 31);
     }
 
+    // PS2X_FPS30=1 (chantier 2, step C; off by default): 30 images per second at the normal game speed. The game
+    // reads its display type through FUN_0023ab08 at eight sites; six of them turn it into a tick rate (60 or 50
+    // per second) or a per-frame step. The memory keeps NTSC (GS mode, video player, strings); the getter is
+    // replaced and, at those six sites, plants the 30 Hz value where the caller keeps its PAL default, then
+    // returns a type that is neither PAL (0) nor NTSC (1) so that the caller's NTSC branch is not taken.
+    // The guest VBlank is paced at 30 Hz (GsSetCrt, EeScheduler).
+    void buzzGetDisplayType30(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        uint32_t type = 0u;
+        std::memcpy(&type, rdram + 0x003F625Cu, sizeof(type));
+        const uint32_t ra = getRegU32(ctx, 31);
+        const uint32_t s1 = getRegU32(ctx, 17);
+        const auto setS1 = [&](uint32_t v) { ctx->r[17] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(v))); };
+        const auto store = [&](uint32_t address, uint32_t v) { std::memcpy(rdram + (address & 0x01FFFFFFu), &v, sizeof(v)); };
+        static const uint32_t rate = 30u;
+        bool planted = true;
+        switch (type == 1u ? ra : 0u)
+        {
+        case 0x0016309Cu: setS1(24u); break;            // FUN_00163068: step, 15 (PAL) / 12 (NTSC)
+        case 0x0016C878u: setS1(32u); break;            // FUN_0016c840: step, 20 (PAL) / 16 (NTSC)
+        case 0x0022FF3Cu: store(s1 + 0x28u, rate); break; // FUN_0022fec8: ticks per second of a timer object
+        case 0x002329D4u: store(s1, rate); break;         // FUN_00232968: ticks per second
+        case 0x00235294u: setS1(rate); break;             // FUN_00235258: frames in one second
+        case 0x002A2E44u: setS1(rate); break;             // FUN_002a2e28: rate handed to FUN_003b5960
+        default: planted = false; break;
+        }
+        setReturnU32(ctx, planted ? 2u : type);
+        ctx->pc = ra;
+    }
+
     void applyBuzzOverrides(PS2Runtime &runtime)
     {
         runtime.replaceFunction(0x002D1F48u, &buzzVideoRingAdvance);
         const char *ntsc = std::getenv("PS2X_NTSC");
         if (!ntsc || std::atoi(ntsc) != 0)
             runtime.replaceFunction(0x0023AAF8u, &buzzSetDisplayType);
+        const char *fps30 = std::getenv("PS2X_FPS30");
+        if (fps30 && std::atoi(fps30) != 0 && (!ntsc || std::atoi(ntsc) != 0))
+        {
+            runtime.replaceFunction(0x0023AB08u, &buzzGetDisplayType30);
+            std::fprintf(stderr, "[buzz] PS2X_FPS30: 30 images per second (tick rates and VBlank at 30 Hz)\n");
+        }
         // Buzz's own memory manager starts right after .bss, where the runtime put its guest heap: native MPEG
         // callback blocks overwrote the game's singletons (hang after the intro). Keep runtime allocations in
         // the unused EE-kernel range instead.
