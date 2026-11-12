@@ -71,6 +71,8 @@ namespace
     const char *kTokenReasonNames[TCount] = {"marked", "bridge", "uva", "unknown-mesh"};
     uint64_t g_tokenReasons[TCount] = {}; // EE thread
     std::atomic<uint64_t> g_callsMarked{0}, g_callCodes{0};
+    bool g_directVerify = false; // PS2X_RWDIRECT_VERIFY=1, see onDirect
+    std::atomic<uint64_t> g_shadowDropped{0}, g_shadowInterrupted{0};
 
     uint32_t findMesh(uint64_t hash, uint32_t nVerts)
     {
@@ -217,6 +219,9 @@ namespace
         std::fprintf(stderr, "[rwhooks] %u meshes (%u not decoded), %zu batches, %.1f MB | batches as tokens %llu, not found %llu (%.1f%%)\n",
                      g_meshes, g_failed, g_entries.size(), g_bytes / 1048576.0, static_cast<unsigned long long>(found),
                      static_cast<unsigned long long>(missed), 100.0 * found / std::max<uint64_t>(1, found + missed));
+        if (g_directVerify)
+            std::fprintf(stderr, "[rwhooks] PS2X_RWDIRECT_VERIFY: callbacks left before their end %llu, constants dropped from the queue %llu\n",
+                         static_cast<unsigned long long>(g_shadowInterrupted.load()), static_cast<unsigned long long>(g_shadowDropped.load()));
         if (g_tokenMode)
         {
             char line[256];
@@ -297,7 +302,6 @@ namespace
     constexpr uint32_t kCurrentCamera = 0x00526588u, kGifTag128 = 0x003f8e90u, kClipVect1 = 0x003f8f10u, kXMaxYMax = 0x003f8f70u;
     constexpr uint32_t kEnvConstants = 0x004ba380u; // q990 of the Gem bridge
     constexpr uint32_t kFrameLtm = 0x50u, kLightColour = 0x18u;
-    bool g_directVerify = false;
     uint8_t g_shadow[1024u * 16u]; // EE thread
     uint32_t g_shadowBones = 0, g_shadowAtomic = 0, g_boneMatrices = 0;
     struct Shadow
@@ -307,7 +311,6 @@ namespace
     };
     std::mutex g_shadowMutex;
     std::deque<Shadow> g_shadows;
-    std::atomic<uint64_t> g_shadowDropped{0};
     bool xdShadow(uint32_t mesh, std::vector<uint8_t> &rows)
     {
         std::lock_guard<std::mutex> lock(g_shadowMutex);
@@ -336,8 +339,17 @@ namespace
     void onDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t pc = ctx->pc;
-        const uint32_t a0 = getRegU32(ctx, 4), a1 = getRegU32(ctx, 5);
+        const uint32_t a0 = getRegU32(ctx, 4), a1 = getRegU32(ctx, 5), ra = getRegU32(ctx, 31);
         g_original.at(pc)(rdram, ctx, runtime);
+        if (ctx->pc != ra)
+        {
+            // the function left before its end (the dispatcher takes over inside one of its calls and resumes it by its
+            // fragments): its results are not there yet
+            g_shadowInterrupted.fetch_add(1, std::memory_order_relaxed);
+            if (pc == kXdSkinSetup)
+                g_shadowAtomic = 0;
+            return;
+        }
         const Mem m{rdram, g_rt->memory().getScratchpad()};
         if (pc == kSkinMatrixUpdating)
             g_boneMatrices = getRegU32(ctx, 2);
@@ -503,7 +515,13 @@ namespace
             if (const auto it = g_marked.find(chain); it != g_marked.end())
                 markerMesh = it->second;
         }
+        const uint32_t ra = getRegU32(ctx, 31);
         original(rdram, ctx, runtime);
+        if (markerMesh && ctx->pc != ra) // left before its end (see onDirect): no constants for this marker
+        {
+            g_shadowInterrupted.fetch_add(1, std::memory_order_relaxed);
+            g_shadowAtomic = 0;
+        }
         if (markerMesh)
             shadowBridge(m, pc, pipeData, getRegU32(ctx, 28), markerMesh, xdMarked);
     }
