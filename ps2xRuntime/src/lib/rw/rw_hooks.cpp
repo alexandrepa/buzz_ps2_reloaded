@@ -13,13 +13,16 @@
 #include "rw_trace_format.h"
 #include "ps2_runtime.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <memory>
 #include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace
 {
@@ -229,6 +232,49 @@ namespace
         }
     }
 
+    // PS2X_RWDIRECT_STAT=1 (chantier 2, étape N): inclusive time of the GameThread in the PS2All rendering (node body,
+    // object setups, bridges by callback, texture cache), per image: the ceiling of what a direct path could take away
+    struct Timed
+    {
+        const char *name;
+        PS2Runtime::RecompiledFunction original;
+        uint64_t ns = 0, calls = 0;
+    };
+    bool g_stat = false;
+    std::unordered_map<uint32_t, Timed> g_timed; // EE thread
+    uint64_t g_statFrames = 0;
+    inline uint64_t nowNs()
+    {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+    void statReport()
+    {
+        if (++g_statFrames % 600u != 0u)
+            return;
+        std::vector<const Timed *> rows;
+        for (const auto &[pc, t] : g_timed)
+            if (t.calls)
+                rows.push_back(&t);
+        std::sort(rows.begin(), rows.end(), [](const Timed *a, const Timed *b) { return a->ns > b->ns; });
+        std::fprintf(stderr, "[rwdirect-stat] inclusive per image over 600 images (us / calls):");
+        for (const Timed *t : rows)
+            std::fprintf(stderr, " %s %.1f/%.1f", t->name, t->ns / 600e3, t->calls / 600.0);
+        std::fprintf(stderr, "\n");
+        for (auto &[pc, t] : g_timed)
+            t.ns = t.calls = 0;
+    }
+    void onTimed(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t pc = ctx->pc;
+        Timed &t = g_timed.at(pc);
+        if (pc == 0x0032f3e0u) // RwCameraShowRaster: an image
+            statReport();
+        const uint64_t t0 = nowNs();
+        t.original(rdram, ctx, runtime);
+        t.ns += nowNs() - t0;
+        ++t.calls;
+    }
+
     // a PS2All bridge callback(RxPS2AllPipeData *): the mesh's resource entry, then the callback
     void onBridge(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -286,6 +332,14 @@ namespace buzz::rwhooks
         if (!env || std::atoi(env) < 2)
             return;
         g_rt = &runtime;
+        g_stat = std::getenv("PS2X_RWDIRECT_STAT") && std::atoi(std::getenv("PS2X_RWDIRECT_STAT")) != 0;
+        const auto timed = [&](uint32_t addr, const char *name)
+        {
+            if (!g_stat || !runtime.hasFunction(addr) || g_timed.count(addr))
+                return;
+            g_timed[addr] = Timed{name, runtime.lookupFunction(addr)};
+            runtime.replaceFunction(addr, &onTimed);
+        };
         for (const Hook &h : kHooks)
         {
             // Im3D: client vertices of the image, no persistent mesh
@@ -294,6 +348,18 @@ namespace buzz::rwhooks
             g_original[h.addr] = runtime.lookupFunction(h.addr); // the trace's entry when it is on: chained
             runtime.replaceFunction(h.addr, &onBridge);
         }
+        // after the bridges: a bridge's time is its entry onBridge (mesh registry included)
+        for (const Hook &h : kHooks)
+            if (h.kind == kBridge || h.kind == kSetup || h.kind == kNode || h.kind == kShow || h.kind == kUpload)
+                timed(h.addr, h.name);
+        timed(0x00397460u, "fn_397460(G3x bridge)");
+        timed(0x00354d18u, "RpSkyTexCacheAccessRaster");
+        timed(0x00355850u, "RpSkyTexCacheAccessSpeculate");
+        timed(0x0033b328u, "_rwDMAOpenVIFPkt");
+        timed(0x0031fb18u, "WorldSectorRender");
+        timed(0x00315e18u, "RpClumpRender");
+        timed(0x00315c10u, "AtomicDefaultRenderCallBack");
+        timed(0x0031f8c8u, "RpWorldRender");
         rwobj::g_findMesh = &findMesh;
         rwobj::g_mesh = &mesh;
         g_skin = std::getenv("PS2X_RWSKIN") && std::atoi(std::getenv("PS2X_RWSKIN")) != 0;
