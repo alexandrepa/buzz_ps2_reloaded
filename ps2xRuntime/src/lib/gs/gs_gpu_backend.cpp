@@ -3090,7 +3090,7 @@ struct GSGpuBackend::Impl
         if (!(h.flags & rwobj::FSkin))
             return true;
         const rwobj::RwObjectBone *a = rwobj::bones(prevPacket.data(), p), *b = rwobj::bones(packet, h);
-        return a && b && p.bones == h.bones && !std::memcmp(a, b, h.bones * sizeof(rwobj::RwObjectBone));
+        return a && b && p.bones == h.bones && (a == b || !std::memcmp(a, b, h.bones * sizeof(rwobj::RwObjectBone)));
     }
     // PS2X_GPU_MERGE >= 2: the result of a token's alpha test over its alpha range, when constant (-1: either)
     int objectKnown(const DrawKey &k, const ObjectDraw &object)

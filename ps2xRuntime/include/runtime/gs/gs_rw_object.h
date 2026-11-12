@@ -50,6 +50,8 @@ namespace rwobj
                          // with a vertex out of it (RwObjectXdCull), as the VU1's ADC; the GPU (gl_ClipDistance) or triangles()
         FSkinInline = 2048u, // with FSkin, without FMesh: the vertices are in the packet, followed by their weights (4 words
                              // each, as g_meshSkin's): a G3xd batch whose mesh the registry does not hold (PS2X_RWVU0=2)
+        FPalette = 4096u,    // with FSkin (PS2X_RWXDPAL=1): one RwObjectPaletteRef in place of the bones, which are those
+                             // of a palette registered once for the object's tokens (registerPalette)
     };
     enum LightType : uint32_t
     {
@@ -128,10 +130,43 @@ namespace rwobj
     };
     static_assert(sizeof(RwObjectHeader) == 144u && sizeof(RwObjectLight) == 48u && sizeof(RwObjectVertex) == 64u, "layout");
 
+    // PS2X_RWXDPAL=1 (chantier 2): the bone palettes the tokens with FPalette name, registered by who builds the
+    // tokens (vu/rw_native.cpp) and read where they are drawn, as the meshes of g_mesh: a ring, a palette stays until
+    // kPaletteSlots others were registered (an object's tokens share one; a few per image)
+    constexpr uint32_t kPaletteSlots = 1024u, kPaletteBones = 65u; // rows 721 to 981
+    struct RwObjectPaletteRef
+    {
+        uint32_t id, pad[3];
+    };
+    struct PaletteSlot
+    {
+        std::atomic<uint32_t> id{0u};
+        RwObjectBone bones[kPaletteBones];
+    };
+    inline PaletteSlot g_palettes[kPaletteSlots];
+    inline std::atomic<uint32_t> g_paletteNext{0u};
+    inline std::atomic<uint64_t> g_paletteMissed{0u};
+    inline uint32_t registerPalette(const void *bones, uint32_t count)
+    {
+        uint32_t id = g_paletteNext.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (id == 0u)
+            id = g_paletteNext.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        PaletteSlot &slot = g_palettes[id % kPaletteSlots];
+        slot.id.store(0u, std::memory_order_release);
+        std::memcpy(slot.bones, bones, std::min(count, kPaletteBones) * sizeof(RwObjectBone));
+        slot.id.store(id, std::memory_order_release);
+        return id;
+    }
+    // the bytes the bones of a skinned object take in its packet
+    inline uint32_t boneBytes(uint16_t flags, uint32_t bones)
+    {
+        return !(flags & FSkin) ? 0u : (flags & FPalette) ? static_cast<uint32_t>(sizeof(RwObjectPaletteRef)) : bones * static_cast<uint32_t>(sizeof(RwObjectBone));
+    }
+
     inline uint32_t packetBytes(uint32_t nVerts, uint32_t nLights, uint16_t flags = 0, uint32_t bones = 0)
     {
         return 16u + static_cast<uint32_t>(sizeof(RwObjectHeader)) + nLights * static_cast<uint32_t>(sizeof(RwObjectLight)) +
-               ((flags & FSkin) ? bones * static_cast<uint32_t>(sizeof(RwObjectBone)) : 0u) +
+               boneBytes(flags, bones) +
                ((flags & FEnv) ? static_cast<uint32_t>(sizeof(RwObjectEnv)) : 0u) +
                ((flags & FNear) ? static_cast<uint32_t>(sizeof(RwObjectPlanes)) : 0u) +
                ((flags & FUva) ? static_cast<uint32_t>(sizeof(RwObjectUva)) : 0u) +
@@ -250,7 +285,7 @@ namespace rwobj
     {
         if (h.flags & FMesh)
             return g_mesh ? reinterpret_cast<const uint8_t *>(g_mesh(h.source, h.nVerts)) : nullptr;
-        return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) + ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
+        return packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) + boneBytes(h.flags, h.bones) +
                ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) +
                ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u) + ((h.flags & FUva) ? sizeof(RwObjectUva) : 0u) +
                ((h.flags & FXd) ? sizeof(RwObjectXd) : 0u) + ((h.flags & FXdCull) ? sizeof(RwObjectXdCull) : 0u);
@@ -266,6 +301,16 @@ namespace rwobj
     }
     inline const RwObjectBone *bones(const uint8_t *packet, const RwObjectHeader &h)
     {
+        if (h.flags & FPalette) // the object's registered palette; gone from the ring (never seen): no bones
+        {
+            static const RwObjectBone s_none[kPaletteBones]{};
+            const auto *ref = reinterpret_cast<const RwObjectPaletteRef *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight));
+            const PaletteSlot &slot = g_palettes[ref->id % kPaletteSlots];
+            if (slot.id.load(std::memory_order_acquire) == ref->id)
+                return slot.bones;
+            g_paletteMissed.fetch_add(1u, std::memory_order_relaxed);
+            return s_none;
+        }
         return reinterpret_cast<const RwObjectBone *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight));
     }
     // FEnv: the environment rows (nullptr without the flag)
@@ -274,7 +319,7 @@ namespace rwobj
         if (!(h.flags & FEnv))
             return nullptr;
         return reinterpret_cast<const RwObjectEnv *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) +
-                                                     ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u));
+                                                     boneBytes(h.flags, h.bones));
     }
     // FNear: the w-plane test (nullptr without the flag)
     inline const RwObjectPlanes *planes(const uint8_t *packet, const RwObjectHeader &h)
@@ -282,7 +327,7 @@ namespace rwobj
         if (!(h.flags & FNear))
             return nullptr;
         return reinterpret_cast<const RwObjectPlanes *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) +
-                                                        ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
+                                                        boneBytes(h.flags, h.bones) +
                                                         ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u));
     }
     // FUva: the UV transform (nullptr without the flag)
@@ -291,7 +336,7 @@ namespace rwobj
         if (!(h.flags & FUva))
             return nullptr;
         return reinterpret_cast<const RwObjectUva *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) +
-                                                     ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
+                                                     boneBytes(h.flags, h.bones) +
                                                      ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) + ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u));
     }
     // FXd: the G3xd pass's constants (nullptr without the flag)
@@ -300,7 +345,7 @@ namespace rwobj
         if (!(h.flags & FXd))
             return nullptr;
         return reinterpret_cast<const RwObjectXd *>(packet + 16u + sizeof(RwObjectHeader) + h.nLights * sizeof(RwObjectLight) +
-                                                    ((h.flags & FSkin) ? h.bones * sizeof(RwObjectBone) : 0u) +
+                                                    boneBytes(h.flags, h.bones) +
                                                     ((h.flags & FEnv) ? sizeof(RwObjectEnv) : 0u) + ((h.flags & FNear) ? sizeof(RwObjectPlanes) : 0u) +
                                                     ((h.flags & FUva) ? sizeof(RwObjectUva) : 0u));
     }
@@ -580,7 +625,7 @@ namespace rwobj
         if (!v || ((h.flags & FSkin) && !skinW))
             return false;
         RwObjectHeader e = h;
-        e.flags = static_cast<uint16_t>(h.flags & ~(FMesh | FSkin));
+        e.flags = static_cast<uint16_t>(h.flags & ~(FMesh | FSkin | FPalette));
         e.source = e.bones = 0;
         const RwObjectXd *xp = xd(packet, h);
         const uint32_t bytes = packetBytes(h.nVerts, h.nLights, e.flags);

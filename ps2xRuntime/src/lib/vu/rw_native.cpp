@@ -1387,6 +1387,30 @@ namespace
 
     // PS2X_RWDIRECT_VERIFY=1 (chantier 2, étape N): at the marker of a G3xd mesh, the constants rw_hooks computed on
     // the GameThread from the RenderWare structures (rwobj::g_xdShadow) against VU memory, by group of rows
+    // PS2X_RWXDPAL=1 (chantier 2): the tokens of a G3xd object name its bone palette (rwobj::FPalette) instead of each
+    // carrying up to 65 bones (4 KiB a token, about 1 MiB of packets per character and image): registered when the
+    // rows differ from the last one's, or the batch names more entries than it holds
+    bool xdPaletteWanted()
+    {
+        static const bool s_on = std::getenv("PS2X_RWXDPAL") && std::atoi(std::getenv("PS2X_RWXDPAL")) != 0;
+        return s_on;
+    }
+    std::atomic<uint64_t> g_xdPalettes{0}, g_xdPaletteTokens{0};
+    uint32_t xdPalette(const uint8_t *rows, uint32_t bones)
+    {
+        static thread_local uint32_t s_id = 0, s_count = 0;
+        static thread_local uint8_t s_rows[rwobj::kPaletteBones * sizeof(rwobj::RwObjectBone)];
+        g_xdPaletteTokens.fetch_add(1, std::memory_order_relaxed);
+        if (!s_id || bones > s_count || std::memcmp(s_rows, rows, bones * sizeof(rwobj::RwObjectBone)) != 0)
+        {
+            std::memcpy(s_rows, rows, bones * sizeof(rwobj::RwObjectBone));
+            s_count = bones;
+            s_id = rwobj::registerPalette(rows, bones);
+            g_xdPalettes.fetch_add(1, std::memory_order_relaxed);
+        }
+        return s_id;
+    }
+
     struct XdDirectStats
     {
         std::atomic<uint64_t> same{0}, differ{0}, none{0}, drawn{0}, lost{0};
@@ -1455,6 +1479,10 @@ namespace
     }
     void xdShadowReport()
     {
+        if (xdPaletteWanted())
+            std::fprintf(stderr, "[rwnative] PS2X_RWXDPAL: tokens naming a palette %llu, palettes registered %llu, not found when drawn %llu\n",
+                         static_cast<unsigned long long>(g_xdPaletteTokens.load()), static_cast<unsigned long long>(g_xdPalettes.load()),
+                         static_cast<unsigned long long>(rwobj::g_paletteMissed.load()));
         if (!rwobj::g_xdShadow && !rwobj::g_xdDirectFetch)
             return;
         char line[512];
@@ -1481,8 +1509,9 @@ namespace
         if (!((tag[0] >> 46) & 1u))
             return false;
         tag[0] = (tag[0] & ~0xFFFFFFFFull) | 0x8000u | (n & 0x7FFFu); // bits 16..31: unused, whatever the buffer held
+        const bool shared = !inlineIn && bones <= rwobj::kPaletteBones && xdPaletteWanted();
         const uint16_t flags = static_cast<uint16_t>((inlineIn ? rwobj::FSkinInline : rwobj::FMesh) | rwobj::FSkin | rwobj::FXd | (env ? rwobj::FXdEnv : 0u) |
-                                                     (cull ? rwobj::FXdCull : 0u));
+                                                     (cull ? rwobj::FXdCull : 0u) | (shared ? rwobj::FPalette : 0u));
         const uint32_t bytes = rwobj::packetBytes(n, 0u, flags, bones);
         o.assign(bytes, 0u);
         rwobj::writeCarrierTag(o.data(), bytes);
@@ -1500,7 +1529,13 @@ namespace
             _mm_storeu_ps(h.m[r], m[r]);
         _mm_storeu_ps(h.off, vf2);
         std::memcpy(o.data() + 16u, &h, sizeof(h));
-        std::memcpy(o.data() + 16u + sizeof(h), d + 721u * 16u, bones * sizeof(rwobj::RwObjectBone));
+        if (shared)
+        {
+            const rwobj::RwObjectPaletteRef ref{xdPalette(d + 721u * 16u, bones), {}};
+            std::memcpy(o.data() + 16u + sizeof(h), &ref, sizeof(ref));
+        }
+        else
+            std::memcpy(o.data() + 16u + sizeof(h), d + 721u * 16u, bones * sizeof(rwobj::RwObjectBone));
         rwobj::RwObjectXd x{};
         // the constants of the lighting (0xb28.., 0xbf0..: the same in both programs)
         const V one = _mm_set1_ps(1.0f);

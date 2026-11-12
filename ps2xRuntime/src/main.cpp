@@ -188,8 +188,8 @@ static void applyDefaultEnvironment()
     static const char *const kDefaults[][2] = {
         {"PS2X_RWGPU", "3"}, {"PS2X_RWSKIN", "2"}, {"PS2X_RWCLIP", "1"}, {"PS2X_GPU_MERGE", "3"},
         {"PS2X_RWGEM", "1"}, {"PS2X_RWNEAR", "1"}, {"PS2X_RWUVA", "1"}, {"PS2X_RWRASTER", "1"},
-        {"PS2X_WAIT_BLOCK", "1"}, {"PS2X_RWXD", "1"}, {"PS2X_RWONLY", "1"},
-        {"PS2X_GPU_LEAN", "1"}, {"PS2X_RWMPG", "1"}, {"PS2X_RWSKINGEM", "1"}, {"PS2X_RWXDSETUP", "1"}};
+        {"PS2X_WAIT_BLOCK", "1"}, {"PS2X_RWXD", "2"}, {"PS2X_RWONLY", "1"},
+        {"PS2X_GPU_LEAN", "1"}, {"PS2X_RWMPG", "1"}, {"PS2X_RWSKINGEM", "1"}, {"PS2X_RWXDSETUP", "2"}, {"PS2X_RWVU0", "1"}};
     // PS2X_TARGET=low (chantier 2, step C): the profile of small targets (Android TV, Switch). Native GS resolution
     // (640 wide) and no vertical supersampling of the progressive presentation: about a third of the GPU time of
     // the PC default (1280x1792). Also read from <files>/env on Android; an explicit variable still wins.
