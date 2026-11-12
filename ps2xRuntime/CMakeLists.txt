@@ -405,6 +405,8 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/games_database.cpp
 )
+# chantier 2, étape R2: the rewritten guest functions (PS2X_RWCPU=3) at -O2, the rest of the game stays at -O1
+set_source_files_properties(src/lib/rw/rw_cpu.cpp PROPERTIES COMPILE_OPTIONS "-O2")
 # buzz-native: the OpenGL GS backend runs on GLES 3 through EGL on Android (PS2X_NO_GS_GPU=ON: software rasterizer)
 option(PS2X_NO_GS_GPU "Build without the OpenGL GS backend" OFF)
 if(PS2X_NO_GS_GPU)

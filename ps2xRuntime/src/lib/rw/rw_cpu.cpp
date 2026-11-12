@@ -5,6 +5,7 @@
 #include "rw_cpu.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ee_scheduler.h"
 
 #include <array>
 #include <atomic>
@@ -23,6 +24,8 @@
 #else
 #define RWCPU_TICKS() ((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count())
 #endif
+
+namespace buzz { extern uint64_t g_checkpointTransfers; }
 
 namespace
 {
@@ -490,7 +493,96 @@ namespace
         bool leaf;
         void (*scalarFast)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;   // PS2X_RWCPU=2 (prototype R)
         void (*scalarLogged)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;
+        void (*r2Fast)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;   // PS2X_RWCPU=3 (étape R2)
+        void (*r2Logged)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;
+        void (*recompiled)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr; // R2: replaced only if still in the table
     };
+
+    // chantier 2, étape R2 (PS2X_RWCPU=3): whole functions with the guest registers in local variables (gen.py,
+    // gen_r2). The registers a body uses are loaded at entry; those it may have changed go back to the runtime's
+    // context before a call, a runtime helper that takes the context, and each exit.
+    inline uint64_t r2lo(const R5900Context *c, int reg)
+    {
+        uint64_t v;
+        std::memcpy(&v, &c->r[reg], 8);
+        return v;
+    }
+    inline uint64_t r2hi(const R5900Context *c, int reg)
+    {
+        uint64_t v;
+        std::memcpy(&v, reinterpret_cast<const uint8_t *>(&c->r[reg]) + 8, 8);
+        return v;
+    }
+#define R2I(n) rg##n = r2lo(rctx, n);
+#define R2IV(n) rg##n = r2lo(rctx, n), rh##n = r2hi(rctx, n);
+#define R2O(n) std::memcpy(&rctx->r[n], &rg##n, 8);
+#define R2OV(n) rctx->r[n] = _mm_set_epi64x((int64_t)rh##n, (int64_t)rg##n);
+#define R2G_U32(n) ((uint32_t)rg##n)
+#define R2G_S32(n) ((int32_t)rg##n)
+#define R2G_U64(n) (rg##n)
+#define R2G_S64(n) ((int64_t)rg##n)
+#define R2G_VEC(n) (_mm_set_epi64x((int64_t)rh##n, (int64_t)rg##n))
+#define R2S_U32(n, v) (rg##n = (uint64_t)(int64_t)(int32_t)(v))
+#define R2S_S32(n, v) (rg##n = (uint64_t)(int64_t)(int32_t)(v))
+#define R2S_ZE32(n, v) (rg##n = (uint64_t)(uint32_t)(v))
+#define R2S_U64(n, v) (rg##n = (uint64_t)(v))
+#define R2S_S64(n, v) (rg##n = (uint64_t)(v))
+#define R2S_VEC(n, v)                                                               \
+    do                                                                              \
+    {                                                                               \
+        const __m128i _r = (v);                                                     \
+        rg##n = (uint64_t)_mm_cvtsi128_si64(_r);                                    \
+        rh##n = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(_r, _r));            \
+    } while (0)
+
+    // a jal to a known address: the function table's slot (so a hook installed there still runs), without
+    // dispatchGuestBranch; same checkpoint charge and same test of the return as there
+    [[gnu::cold, gnu::noinline]] bool r2returnSlow(PS2Runtime *runtime, R5900Context *rctx, uint32_t target, uint32_t ret,
+                                                  uint64_t transfersBefore)
+    {
+        if (runtime->isStopRequested() || rctx->pc == 0u)
+            return false;
+        if (rctx->pc == target && buzz::g_checkpointTransfers == transfersBefore)
+            rctx->pc = ret; // a native stub that left pc at its entry has returned
+        return rctx->pc == ret;
+    }
+    inline bool r2direct(PS2Runtime *runtime, uint8_t *rdram, R5900Context *rctx, PS2Runtime::RecompiledFunction *slot,
+                         uint32_t target, uint32_t source, uint32_t ret)
+    {
+        const PS2Runtime::RecompiledFunction fn = slot ? *slot : nullptr;
+        if (!fn) [[unlikely]]
+            return runtime->dispatchGuestBranch(rdram, rctx, target, source, ret, PS2Runtime::GuestBranchKind::DirectCall, "JAL");
+        rctx->pc = target;
+        if (runtime->eeCheckpointDue(EeScheduler::kGuestDispatchCycles)) [[unlikely]]
+            return false;
+        const uint64_t transfersBefore = buzz::g_checkpointTransfers;
+        fn(rdram, rctx, runtime);
+        if (rctx->pc == ret) [[likely]]
+            return true;
+        return r2returnSlow(runtime, rctx, target, ret, transfersBefore);
+    }
+#define R2DCALL(flush, slot, target, source, ret) ({                                                                 \
+    flush;                                                                                                           \
+    bool _ok;                                                                                                        \
+    if constexpr (Mem::kLog)                                                                                         \
+    {                                                                                                                \
+        rctx->pc = target;                                                                                           \
+        _ok = ndispatch<Mem>(runtime, rdram, rctx, target, source, ret, PS2Runtime::GuestBranchKind::DirectCall, "JAL"); \
+    }                                                                                                                \
+    else                                                                                                             \
+        _ok = r2direct(runtime, rdram, rctx, g_r2Slots[slot], target, source, ret);                                  \
+    if (!_ok) [[unlikely]]                                                                                           \
+        return;                                                                                                      \
+    R2_RET                                                                                                           \
+    _ok; })
+#define R2CALL(flush, ...) ({                                           \
+    flush;                                                              \
+    rctx->pc = pcv;                                                     \
+    const bool _ok = ndispatch<Mem>(runtime, rdram, rctx, __VA_ARGS__); \
+    if (!_ok)                                                           \
+        return;                                                         \
+    R2_RET                                                              \
+    _ok; })
 
     // generated by tools/rwcpu/gen.py into port/output (src/runner), like the recompiled code it is made from
 #if __has_include("../../runner/rw_cpu_gen.inc")
@@ -499,11 +591,13 @@ namespace
 #else
     const NativeEntry kNatives[1] = {};
     constexpr size_t kCount = 0;
+    const uint32_t kR2Targets[1] = {};
+    PS2Runtime::RecompiledFunction *g_r2Slots[1];
 #endif
     PS2Runtime::RecompiledFunction g_original[kCount] = {};
-    bool g_scalar = false; // PS2X_RWCPU=2: the scalar-register variants
-    inline auto fastOf(const NativeEntry &e) { return g_scalar && e.scalarFast ? e.scalarFast : e.fast; }
-    inline auto loggedOf(const NativeEntry &e) { return g_scalar && e.scalarLogged ? e.scalarLogged : e.logged; }
+    int g_variant = 1; // PS2X_RWCPU: 1 V24, 2 the scalar-register variants (prototype R), 3 étape R2 (those only)
+    inline auto fastOf(const NativeEntry &e) { return g_variant >= 3 ? e.r2Fast : g_variant == 2 && e.scalarFast ? e.scalarFast : e.fast; }
+    inline auto loggedOf(const NativeEntry &e) { return g_variant >= 3 ? e.r2Logged : g_variant == 2 && e.scalarLogged ? e.scalarLogged : e.logged; }
 
     struct Stats
     {
@@ -795,7 +889,7 @@ namespace buzz::rwcpu
         const char *env = std::getenv("PS2X_RWCPU");
         if (!env || std::atoi(env) == 0)
             return;
-        g_scalar = std::atoi(env) >= 2;
+        g_variant = std::atoi(env);
         const bool verify = std::getenv("PS2X_RWCPU_VERIFY") && std::atoi(std::getenv("PS2X_RWCPU_VERIFY")) != 0;
         if (const char *r = std::getenv("PS2X_RWCPU_REPORT"))
             g_reportEvery = std::max(1, std::atoi(r));
@@ -815,17 +909,30 @@ namespace buzz::rwcpu
         {
             char hex[16];
             std::snprintf(hex, sizeof(hex), "%x", kNatives[i].addr);
-            if (only && !std::strstr(only, hex))
+            if ((only && !std::strstr(only, hex)) || !fastOf(kNatives[i]))
                 continue;
             if (!runtime.hasFunction(kNatives[i].addr))
             {
                 std::fprintf(stderr, "[rwcpu] fonction %08x absente\n", kNatives[i].addr);
                 continue;
             }
+            // a RenderWare hook (rw_hooks, rw_raster…) already took this address: it stays
+            if (kNatives[i].recompiled && runtime.lookupFunction(kNatives[i].addr) != kNatives[i].recompiled)
+            {
+                std::fprintf(stderr, "[rwcpu] %08x déjà remplacée par un crochet, laissée\n", kNatives[i].addr);
+                continue;
+            }
             g_original[i] = runtime.lookupFunction(kNatives[i].addr);
             runtime.replaceFunction(kNatives[i].addr, g_timeMode ? timers[i] : verify ? thunks[i] : fastOf(kNatives[i]));
             ++installed;
             leaves += kNatives[i].leaf;
+        }
+        // étape R2: the table slots of the known jal targets, read at each call (a hook installed later still runs)
+        static PS2Runtime::RecompiledFunction s_none = nullptr;
+        for (size_t i = 0; i < sizeof(kR2Targets) / sizeof(kR2Targets[0]); ++i)
+        {
+            const uint32_t offset = kR2Targets[i] - g_ps2RecompiledFunctionTableBase;
+            g_r2Slots[i] = runtime.hasFunction(kR2Targets[i]) ? &g_ps2RecompiledFunctionTable[offset >> 2] : &s_none;
         }
         std::fprintf(stderr, "[rwcpu] %zu fonctions invitées en natif (%zu feuilles)%s\n", installed, leaves,
                      verify ? ", vérifiées contre le code recompilé" : "");
