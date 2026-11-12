@@ -1385,6 +1385,10 @@ namespace
 
     // PS2X_RWDIRECT_VERIFY=1 (chantier 2, étape N): at the marker of a G3xd mesh, the constants rw_hooks computed on
     // the GameThread from the RenderWare structures (rwobj::g_xdShadow) against VU memory, by group of rows
+    struct XdDirectStats
+    {
+        std::atomic<uint64_t> same{0}, differ{0}, none{0}, drawn{0}, lost{0};
+    } g_xdDirectStats;
     enum XdShadowGroup { SBoneIndex, SBones, SLtm, SLightColours, SLightDirs, SCamera, SScale, STag, SColour, SSurface, SClip, SSwitch, SEnvRegs, SEnvRows, kXdShadowGroups };
     const char *kXdShadowNames[kXdShadowGroups] = {"bone-index", "bones", "ltm", "light-colours", "light-dirs", "camera", "scale", "tag", "colour", "surface",
                                                     "clip", "switch", "env-regs", "env-rows"};
@@ -1449,12 +1453,16 @@ namespace
     }
     void xdShadowReport()
     {
-        if (!rwobj::g_xdShadow)
+        if (!rwobj::g_xdShadow && !rwobj::g_xdDirectFetch)
             return;
         char line[512];
         int n = 0;
         for (int g = 0; g < kXdShadowGroups; ++g)
             n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu", kXdShadowNames[g], static_cast<unsigned long long>(g_xdShadowStats.differ[g].load()));
+        std::fprintf(stderr, "[rwnative] PS2X_RWDIRECT: packets of direct markers %llu, markers lost %llu | verify: meshes with the same packets %llu, differing %llu, not planned %llu\n",
+                     static_cast<unsigned long long>(g_xdDirectStats.drawn.load()), static_cast<unsigned long long>(g_xdDirectStats.lost.load()),
+                     static_cast<unsigned long long>(g_xdDirectStats.same.load()), static_cast<unsigned long long>(g_xdDirectStats.differ.load()),
+                     static_cast<unsigned long long>(g_xdDirectStats.none.load()));
         std::fprintf(stderr, "[rwnative] PS2X_RWDIRECT_VERIFY: markers compared %llu, without constants %llu, without G3x skin setup %llu | differing:%s\n",
                      static_cast<unsigned long long>(g_xdShadowStats.objects.load()), static_cast<unsigned long long>(g_xdShadowStats.missing.load()),
                      static_cast<unsigned long long>(g_xdShadowStats.noSetup.load()), line);
@@ -1470,7 +1478,7 @@ namespace
         std::memcpy(tag, d + tagQ * 16u, 16);
         if (!((tag[0] >> 46) & 1u))
             return false;
-        tag[0] = (tag[0] & ~0xFFFFull) | 0x8000u | (n & 0x7FFFu);
+        tag[0] = (tag[0] & ~0xFFFFFFFFull) | 0x8000u | (n & 0x7FFFu); // bits 16..31: unused, whatever the buffer held
         const uint16_t flags = static_cast<uint16_t>((inlineIn ? rwobj::FSkinInline : rwobj::FMesh) | rwobj::FSkin | rwobj::FXd | (env ? rwobj::FXdEnv : 0u) |
                                                      (cull ? rwobj::FXdCull : 0u));
         const uint32_t bytes = rwobj::packetBytes(n, 0u, flags, bones);
@@ -1766,27 +1774,107 @@ namespace
     // a G3xd batch's GIF output, one packet as the VU1's single XGKICK (the replays of tools/rwcap substitute them one
     // for one): A4DSkinGemPER's registers and passes as a group (culled: the registers only), A4DSkinGenericPER's
     // token (culled: a packet that does nothing)
-    void xdSubmit(PS2Memory *memory, bool gem, bool culled, const std::vector<uint8_t> *regs, const std::vector<uint8_t> *tokens)
+    void xdPacket(bool gem, bool culled, const std::vector<uint8_t> *regs, const std::vector<uint8_t> *tokens, std::vector<uint8_t> &out)
     {
         if (gem)
         {
-            static thread_local std::vector<uint8_t> group;
-            group.resize(32u);
-            rwobj::writeGroupHeader(group.data());
+            out.resize(32u);
+            rwobj::writeGroupHeader(out.data());
             for (const std::vector<uint8_t> *part : {&regs[0], &tokens[0], &regs[1], &tokens[1]})
                 if (!culled || part == &regs[0] || part == &regs[1])
-                    group.insert(group.end(), part->begin(), part->end());
-            memory->submitGifPacket(GifPathId::Path1, group.data(), static_cast<uint32_t>(group.size()));
+                    out.insert(out.end(), part->begin(), part->end());
         }
         else if (!culled)
-            memory->submitGifPacket(GifPathId::Path1, tokens[0].data(), static_cast<uint32_t>(tokens[0].size()));
+            out = tokens[0];
         else
         {
-            uint8_t nop[32] = {};
-            rwobj::writeCarrierTag(nop, sizeof(nop));
-            memory->submitGifPacket(GifPathId::Path1, nop, sizeof(nop));
+            out.assign(32u, 0u);
+            rwobj::writeCarrierTag(out.data(), 32u);
         }
     }
+    // PS2X_RWDIRECT_VERIFY=2: the packets of the marker's batches as the VuWorker builds them (a word of size before
+    // each), to compare with those rw_hooks planned on the GameThread (xdDirectPlan)
+    thread_local std::vector<uint8_t> t_xdOwnPackets;
+    thread_local bool t_xdOwnRecord = false;
+    void xdAppend(std::vector<uint8_t> &list, const std::vector<uint8_t> &packet)
+    {
+        const uint32_t size = static_cast<uint32_t>(packet.size());
+        list.insert(list.end(), reinterpret_cast<const uint8_t *>(&size), reinterpret_cast<const uint8_t *>(&size) + 4);
+        list.insert(list.end(), packet.begin(), packet.end());
+    }
+    void xdSubmit(PS2Memory *memory, bool gem, bool culled, const std::vector<uint8_t> *regs, const std::vector<uint8_t> *tokens)
+    {
+        static thread_local std::vector<uint8_t> packet;
+        xdPacket(gem, culled, regs, tokens, packet);
+        if (t_xdOwnRecord)
+            xdAppend(t_xdOwnPackets, packet);
+        memory->submitGifPacket(GifPathId::Path1, packet.data(), static_cast<uint32_t>(packet.size()));
+    }
+    // PS2X_RWDIRECT (chantier 2, étape N): the batches of a G3xd mesh planned on the GameThread, from the constants
+    // rw_hooks computed (d: VU memory as the object's batches would find it; state: an XdSetup kept from a bridge call
+    // to the next, the registers the VU1 would hold): the setup (xdSetup), then each batch as the marker's loop of
+    // runRwNative does, its packet appended to packets (a word of size before each). False when a batch could not be
+    // a token (fog, a batch astride its culling volume without PS2X_RWVU0, tag, palette): the VuWorker does the mesh.
+    bool xdDirectPlan(uint8_t *d, uint32_t mesh, bool gem, void *state, std::vector<uint8_t> &packets)
+    {
+        uint32_t count = 0;
+        const rwobj::MeshBatch *batches = rwobj::g_meshBatches ? rwobj::g_meshBatches(mesh, count) : nullptr;
+        if (!batches || !count)
+            return false;
+        XdSetup &s = *static_cast<XdSetup *>(state);
+        static thread_local std::vector<uint8_t> tok[2], regs[2], packet;
+        const unsigned csr = _mm_getcsr();
+        _mm_setcsr((csr & ~0x6000u) | 0x6000u | 0x8040u); // round to zero, FTZ, DAZ
+        bool ok = true;
+        packets.clear();
+        for (uint32_t k = 0; k < count && ok; ++k)
+        {
+            const uint32_t n = batches[k].nVerts, source = batches[k].source;
+            if (batches[k].mscal != ~0u)
+            {
+                if (batches[k].mscal != 0u)
+                {
+                    ok = false;
+                    break;
+                }
+                xdSetup(d, gem, s);
+                std::swap(s.vi13, s.vi14); // as after the batch the VU1 runs with the setup
+            }
+            const uint32_t out = s.vi14, other = s.vi13;
+            const uint32_t qwords = gem ? 8u + 6u * n : 1u + 3u * n;
+            const XdExtent *extent = xdExtent(source, n);
+            if (s.vi11 != 0 || out + qwords > 1024u || n == 0u || !extent || !extent->palette)
+            {
+                ok = false;
+                break;
+            }
+            const V mats[4] = {s.vf28, s.vf29, s.vf30, s.vf31};
+            XdTokenReason why = s.vi12 != 0 ? xdCullTest(d, mats, *extent) : XdToken;
+            const bool cullToken = why == XdCull && xdCullTokens(gem);
+            if (cullToken)
+                why = XdToken;
+            if ((why == XdToken || why == XdCulled) && gem && !(xdRegisters(d, out, regs[0]) && xdRegisters(d, 982u, regs[1])))
+                why = XdTag;
+            if (why == XdToken && !(gem ? xdToken(d, source, n, extent->palette, out + 3u, mats, s.vf2, false, tok[0], cullToken) &&
+                                              xdToken(d, source, n, extent->palette, 987u, mats, s.vf2, true, tok[1], cullToken)
+                                        : xdToken(d, source, n, extent->palette, 1018u, mats, s.vf2, false, tok[0], cullToken)))
+                why = XdTag;
+            if (why != XdToken && why != XdCulled)
+            {
+                ok = false;
+                break;
+            }
+            xdPacket(gem, why == XdCulled, regs, tok, packet);
+            xdAppend(packets, packet);
+            s.vi13 = static_cast<uint16_t>(out);
+            s.vi14 = static_cast<uint16_t>(other);
+        }
+        _mm_setcsr(csr);
+        if (!ok)
+            packets.clear();
+        return ok;
+    }
+    const bool s_xdDirectPlanSet = (rwobj::g_xdDirectPlan = &xdDirectPlan, true);
 
     // the input of a G3xd batch at top (4 qwords per vertex, as the instance data's unpacks leave them) from its mesh
     bool xdWriteInput(uint8_t *d, uint32_t top, uint32_t source, uint32_t n)
@@ -2542,6 +2630,32 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         const bool verify = (imm & rwobj::kTokenVerify) != 0u;
         uint32_t count = 0;
         const rwobj::MeshBatch *batches = rwobj::g_meshBatches ? rwobj::g_meshBatches(mesh, count) : nullptr;
+        // PS2X_RWDIRECT=1: the packets rw_hooks planned on the GameThread at the bridge call, nothing else to do here
+        if (mesh & rwobj::kDirectMesh)
+        {
+            static thread_local std::vector<uint8_t> direct;
+            if (!memory || !rwobj::g_xdDirectFetch || !rwobj::g_xdDirectFetch(mesh & (rwobj::kDirectMesh - 1u), direct))
+            {
+                g_xdDirectStats.lost.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            m_activeVuData = vuData;
+            m_activeVuDataSize = dataSize;
+            m_activeGs = &gs;
+            m_activeMemory = memory;
+            if (m_xgkick.active)
+                advanceXgkickTo(m_xgkick.progressCycle + (1ull << 20));
+            for (size_t at = 0; at + 4u <= direct.size();)
+            {
+                uint32_t size;
+                std::memcpy(&size, direct.data() + at, 4);
+                memory->submitGifPacket(GifPathId::Path1, direct.data() + at + 4u, size);
+                at += 4u + size;
+                g_xdDirectStats.drawn.fetch_add(1, std::memory_order_relaxed);
+            }
+            tokenReport();
+            return true;
+        }
         g_tokenStats.markers.fetch_add(1);
         // PS2X_RWDIRECT_VERIFY=1: the constants rw_hooks queued at the bridge call this marker stands for
         static thread_local std::vector<uint8_t> shadowRows;
@@ -2574,6 +2688,19 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             static thread_local std::vector<uint8_t> xdTok[2], xdRegs[2];
             if (rwobj::g_xdShadow)
                 xdShadowCompare(shadowRows, vuData, xdSetupKind(vuCode, codeSize, memory->getVU1CodeGeneration()) == 1);
+            // PS2X_RWDIRECT_VERIFY=2: the packets planned on the GameThread follow the rows; those built here are kept
+            // to compare (rows 721..723, copied in the tokens before the palette and never uploaded, emptied first)
+            constexpr size_t kShadowBytes = 16u + (1024u - rwobj::kXdShadowFirst) * 16u;
+            const bool comparePackets = rwobj::g_xdShadow && shadowRows.size() > kShadowBytes;
+            bool ownComplete = true;
+            if (comparePackets)
+            {
+                std::memset(vuData + 721u * 16u, 0, 48);
+                t_xdOwnPackets.clear();
+                t_xdOwnRecord = true;
+            }
+            else if (rwobj::g_xdShadow && !shadowRows.empty())
+                g_xdDirectStats.none.fetch_add(1, std::memory_order_relaxed);
             for (uint32_t k = 0; k < count; ++k)
             {
                 const uint32_t n = batches[k].nVerts, source = batches[k].source;
@@ -2702,6 +2829,23 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                 g_tokenStats.runNs.fetch_add(static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - runStart).count()));
                 g_xdTokens.markerRun.fetch_add(1, std::memory_order_relaxed);
+                ownComplete = false;
+            }
+            if (comparePackets)
+            {
+                t_xdOwnRecord = false;
+                const bool same = ownComplete && t_xdOwnPackets.size() == shadowRows.size() - kShadowBytes &&
+                                  std::memcmp(t_xdOwnPackets.data(), shadowRows.data() + kShadowBytes, t_xdOwnPackets.size()) == 0;
+                (same ? g_xdDirectStats.same : g_xdDirectStats.differ).fetch_add(1, std::memory_order_relaxed);
+                if (!same && g_xdDirectStats.differ.load() <= 6)
+                {
+                    size_t at = 0;
+                    const size_t n = std::min(t_xdOwnPackets.size(), shadowRows.size() - kShadowBytes);
+                    while (at < n && t_xdOwnPackets[at] == shadowRows[kShadowBytes + at])
+                        ++at;
+                    std::fprintf(stderr, "[rwnative] XD DIRECT MISMATCH mesh %u: here %zu bytes (complete %d), planned %zu, first difference at %zu\n", mesh,
+                                 t_xdOwnPackets.size(), ownComplete, shadowRows.size() - kShadowBytes, at);
+                }
             }
             tokenReport();
             return true;

@@ -165,6 +165,13 @@ namespace rwobj
     // word, then 3 of padding) and the rows kXdShadowFirst..1023 of VU memory; false when it has none for this mesh
     constexpr uint32_t kXdShadowFirst = 721u;
     inline bool (*g_xdShadow)(uint32_t mesh, std::vector<uint8_t> &rows) = nullptr;
+    // PS2X_RWDIRECT: vu/rw_native.cpp's planner of a G3xd mesh's batches on the GameThread (see xdDirectPlan there): d,
+    // 1024 rows of VU memory; state, 128 bytes aligned on 16 kept between calls; packets, a word of size before each
+    inline bool (*g_xdDirectPlan)(uint8_t *d, uint32_t mesh, bool gem, void *state, std::vector<uint8_t> &packets) = nullptr;
+    // PS2X_RWDIRECT=1: a marker whose mesh has kDirectMesh set stands for the packets rw_hooks planned at the bridge
+    // call (the rest of the mesh field: their slot); false when the slot was reused since
+    constexpr uint32_t kDirectMesh = 0x800000u;
+    inline bool (*g_xdDirectFetch)(uint32_t slot, std::vector<uint8_t> &packets) = nullptr;
     // hash of the positions (x, y, z) of n vertices at stride bytes, a word at a time
     inline uint64_t xyzHash(const uint8_t *pos, uint32_t n, uint32_t stride)
     {

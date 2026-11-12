@@ -71,7 +71,9 @@ namespace
     const char *kTokenReasonNames[TCount] = {"marked", "bridge", "uva", "unknown-mesh"};
     uint64_t g_tokenReasons[TCount] = {}; // EE thread
     std::atomic<uint64_t> g_callsMarked{0}, g_callCodes{0};
-    bool g_directVerify = false; // PS2X_RWDIRECT_VERIFY=1, see onDirect
+    bool g_directVerify = false; // PS2X_RWDIRECT_VERIFY=1 (2: the planned packets too) or PS2X_RWDIRECT=1, see onDirect
+    bool g_directPackets = false, g_direct = false;
+    std::atomic<uint64_t> g_directPlanned{0}, g_directRefused{0}, g_directLayout{0};
     std::atomic<uint64_t> g_shadowDropped{0}, g_shadowInterrupted{0};
 
     uint32_t findMesh(uint64_t hash, uint32_t nVerts)
@@ -220,7 +222,9 @@ namespace
                      g_meshes, g_failed, g_entries.size(), g_bytes / 1048576.0, static_cast<unsigned long long>(found),
                      static_cast<unsigned long long>(missed), 100.0 * found / std::max<uint64_t>(1, found + missed));
         if (g_directVerify)
-            std::fprintf(stderr, "[rwhooks] PS2X_RWDIRECT_VERIFY: callbacks left before their end %llu, constants dropped from the queue %llu\n",
+            std::fprintf(stderr, "[rwhooks] PS2X_RWDIRECT: bridge calls planned %llu, not plannable %llu, packet layout not recognised %llu | callbacks left before their end %llu, constants dropped from the queue %llu\n",
+                         static_cast<unsigned long long>(g_directPlanned.load()), static_cast<unsigned long long>(g_directRefused.load()),
+                         static_cast<unsigned long long>(g_directLayout.load()),
                          static_cast<unsigned long long>(g_shadowInterrupted.load()), static_cast<unsigned long long>(g_shadowDropped.load()));
         if (g_tokenMode)
         {
@@ -297,7 +301,7 @@ namespace
     //     scaled, skyClipVect1, skyClipVect2, the switch word (pipeData + 0x28 & 7);
     //   q982..q990 (Gem bridge): the A+D registers and tags of its passes, the environment frame's LTM, its coefficient.
     constexpr uint32_t kXdSkinSetup = 0x00397ef8u, kSkinMatrixUpdating = 0x00398810u, kA4dLightingUpload = 0x00395610u;
-    constexpr uint32_t kOpenVU1SetupPktNew = 0x00350180u;
+    constexpr uint32_t kOpenVU1SetupPktNew = 0x00350180u, kOpenVIFPkt = 0x0033b328u;
     constexpr uint32_t kSkinGeometryOffset = 0x004bb0a8u; // RpSkin's offset in RpGeometry (read by the setup)
     constexpr uint32_t kCurrentCamera = 0x00526588u, kGifTag128 = 0x003f8e90u, kClipVect1 = 0x003f8f10u, kXMaxYMax = 0x003f8f70u;
     constexpr uint32_t kEnvConstants = 0x004ba380u; // q990 of the Gem bridge
@@ -323,6 +327,29 @@ namespace
             return false;
         rows = std::move(g_shadows.front().rows);
         g_shadows.pop_front();
+        return true;
+    }
+    // PS2X_RWDIRECT=1: the packets planned at a bridge call (rw_native's xdDirectPlan), fetched by the VuWorker at
+    // the marker this call's packet ends with
+    struct Slot
+    {
+        uint32_t id = ~0u;
+        std::vector<uint8_t> packets;
+    };
+    constexpr uint32_t kSlots = 4096u;
+    std::mutex g_slotMutex;
+    Slot g_slots[kSlots];
+    uint32_t g_nextSlot = 0;
+    alignas(16) uint8_t g_directState[128]; // xdDirectPlan's registers, EE thread
+    uint32_t g_bridgePacket = 0;            // where the bridge being run started writing (after its first _rwDMAOpenVIFPkt), 1: waiting for it
+    bool xdDirectFetch(uint32_t id, std::vector<uint8_t> &packets)
+    {
+        std::lock_guard<std::mutex> lock(g_slotMutex);
+        Slot &slot = g_slots[id % kSlots];
+        if (slot.id != id)
+            return false;
+        packets.swap(slot.packets);
+        slot.id = ~0u;
         return true;
     }
     inline void shadowPut(uint32_t row, const uint8_t *src, uint32_t bytes = 16u, uint32_t at = 0u)
@@ -351,7 +378,12 @@ namespace
             return;
         }
         const Mem m{rdram, g_rt->memory().getScratchpad()};
-        if (pc == kSkinMatrixUpdating)
+        if (pc == kOpenVIFPkt)
+        {
+            if (g_bridgePacket == 1u)
+                g_bridgePacket = m.r32(getRegU32(ctx, 28) - 0x71f8u);
+        }
+        else if (pc == kSkinMatrixUpdating)
             g_boneMatrices = getRegU32(ctx, 2);
         else if (pc == kXdSkinSetup)
         {
@@ -393,8 +425,12 @@ namespace
     }
     // the constants of a G3x bridge (after it ran), then the object's rows queued for the marker of mesh; xd false
     // (another bridge that calls marked instance data: its call is a marker too): no rows
+    std::vector<uint8_t> g_planned; // EE thread: the packets of the last bridge call, empty if not planned
     void shadowBridge(const Mem &m, uint32_t pc, uint32_t pipeData, uint32_t gp, uint32_t mesh, bool xd)
     {
+        g_planned.clear();
+        if (!xd && g_direct)
+            return;
         if (!xd)
         {
             std::lock_guard<std::mutex> lock(g_shadowMutex);
@@ -450,10 +486,25 @@ namespace
             shadowPut(990u, m.at(kEnvConstants, 16u));
         }
         Shadow shadow{mesh, {}};
-        shadow.rows.resize(16u + (1024u - rwobj::kXdShadowFirst) * 16u);
         const uint32_t bones = m.r32(pipeData + 8u) == g_shadowAtomic ? g_shadowBones : ~0u; // ~0: no G3x skin setup for this object
-        std::memcpy(shadow.rows.data(), &bones, 4);
-        std::memcpy(shadow.rows.data() + 16u, g_shadow + rwobj::kXdShadowFirst * 16u, shadow.rows.size() - 16u);
+        if (!g_direct)
+        {
+            shadow.rows.resize(16u + (1024u - rwobj::kXdShadowFirst) * 16u);
+            std::memcpy(shadow.rows.data(), &bones, 4);
+            std::memcpy(shadow.rows.data() + 16u, g_shadow + rwobj::kXdShadowFirst * 16u, shadow.rows.size() - 16u);
+        }
+        // the batches planned here, from the constants (xdDirectPlan runs the setup on them: q993.w, q994.w, q1004..q1006
+        // stay for the object's next meshes)
+        g_planned.clear();
+        if ((g_direct || g_directPackets) && bones != ~0u && rwobj::g_xdDirectPlan)
+        {
+            const bool ok = rwobj::g_xdDirectPlan(g_shadow, mesh, gem, g_directState, g_planned);
+            (ok ? g_directPlanned : g_directRefused).fetch_add(1, std::memory_order_relaxed);
+            if (ok && !g_direct)
+                shadow.rows.insert(shadow.rows.end(), g_planned.begin(), g_planned.end());
+        }
+        if (g_direct)
+            return;
         std::lock_guard<std::mutex> lock(g_shadowMutex);
         if (g_shadows.size() >= 4096u)
         {
@@ -461,6 +512,64 @@ namespace
             g_shadowDropped.fetch_add(1, std::memory_order_relaxed);
         }
         g_shadows.push_back(std::move(shadow));
+    }
+
+    // PS2X_RWDIRECT=1: the packet a G3x bridge just wrote (from packet, after its _rwDMAOpenVIFPkt, to _rwDMAPktPtr)
+    // cut down to what the planned packets do not replace: the DMA tag, the A+D registers sent to the GIF (DIRECT), a
+    // marker of the slot in place of the call of the instance data, and the Gem bridge's last FOGCOL. Gone: the UNPACKs
+    // of its constants, the call that uploads its VU1 program (lastProgram: the guest's record of the program loaded,
+    // put back) and the instance data. Layouts (qwords): generic 1 tag + 10 of constants + 5 DIRECT [+ 1 call of the
+    // program] + 1 call; Gem 1 + 10 + 7 DIRECT + 10 + 5 DIRECT [+ 1] + 1 + 3. False (nothing changed) if not recognised.
+    bool directRewrite(const Mem &m, uint32_t pc, uint32_t gp, uint32_t packet, uint32_t chain, uint32_t lastProgram)
+    {
+        const bool gem = pc == kXdBridge;
+        const uint32_t head = gem ? 33u : 16u, tail = gem ? 3u : 0u, end = m.r32(gp - 0x71f8u);
+        if (end <= packet || ((end - packet) & 15u) != 0u)
+            return false;
+        const uint32_t n = (end - packet) / 16u, code = n - head - 1u - tail;
+        uint8_t *q = n >= head + 1u + tail && code <= 1u ? const_cast<uint8_t *>(m.at(packet, n * 16u)) : nullptr;
+        uint8_t *pointer = const_cast<uint8_t *>(m.at(gp - 0x71f8u, 4u)), *program = const_cast<uint8_t *>(m.at(gp - 0x77d4u, 4u));
+        if (!q || !pointer || !program)
+            return false;
+        const auto word = [&](uint32_t qword, uint32_t i)
+        {
+            uint32_t w;
+            std::memcpy(&w, q + qword * 16u + i * 4u, 4);
+            return w;
+        };
+        if (word(0, 0) != (gem ? 0x10000020u : 0x1000000fu) || word(head + code, 0) != 0x50000000u || word(head + code, 1) != chain ||
+            (code && word(head, 0) != 0x50000000u))
+            return false;
+        uint32_t id;
+        {
+            std::lock_guard<std::mutex> lock(g_slotMutex);
+            id = g_nextSlot = (g_nextSlot + 1u) & (rwobj::kDirectMesh - 1u);
+            Slot &slot = g_slots[id % kSlots];
+            slot.id = id;
+            slot.packets.swap(g_planned);
+        }
+        uint32_t kept = 0;
+        if (gem)
+        {
+            std::memmove(q + 16u, q + 11u * 16u, 7u * 16u);
+            std::memmove(q + 8u * 16u, q + 28u * 16u, 5u * 16u);
+            kept = 12u;
+        }
+        else
+        {
+            std::memmove(q + 16u, q + 11u * 16u, 5u * 16u);
+            kept = 5u;
+        }
+        const uint32_t mesh = rwobj::kDirectMesh | id;
+        const uint32_t tag = 0x10000000u | kept, marker[4] = {0x10000000u, 0u, 0x04000000u | (mesh & 0x3FFu), 0x14000000u | rwobj::kTokenMscal | (mesh >> 10)};
+        std::memcpy(q, &tag, 4);
+        std::memcpy(q + (kept + 1u) * 16u, marker, 16);
+        if (tail)
+            std::memmove(q + (kept + 2u) * 16u, q + (n - tail) * 16u, tail * 16u);
+        const uint32_t newEnd = packet + (kept + 2u + tail) * 16u;
+        std::memcpy(pointer, &newEnd, 4);
+        std::memcpy(program, &lastProgram, 4);
+        return true;
     }
 
     // a PS2All bridge callback(RxPS2AllPipeData *): the mesh's resource entry, then the callback
@@ -515,15 +624,24 @@ namespace
             if (const auto it = g_marked.find(chain); it != g_marked.end())
                 markerMesh = it->second;
         }
-        const uint32_t ra = getRegU32(ctx, 31);
+        const uint32_t ra = getRegU32(ctx, 31), gp = getRegU32(ctx, 28);
+        const bool tryDirect = g_direct && xdMarked && markerMesh;
+        const uint32_t lastProgram = tryDirect ? m.r32(gp - 0x77d4u) : 0u;
+        g_bridgePacket = tryDirect ? 1u : 0u;
         original(rdram, ctx, runtime);
+        const uint32_t packet = g_bridgePacket;
+        g_bridgePacket = 0;
         if (markerMesh && ctx->pc != ra) // left before its end (see onDirect): no constants for this marker
         {
             g_shadowInterrupted.fetch_add(1, std::memory_order_relaxed);
             g_shadowAtomic = 0;
+            shadowBridge(m, pc, pipeData, gp, markerMesh, false); // its marker still comes
+            return;
         }
         if (markerMesh)
-            shadowBridge(m, pc, pipeData, getRegU32(ctx, 28), markerMesh, xdMarked);
+            shadowBridge(m, pc, pipeData, gp, markerMesh, xdMarked);
+        if (tryDirect && !g_planned.empty() && !(packet > 1u && directRewrite(m, pc, gp, packet, chain, lastProgram)))
+            g_directLayout.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -556,16 +674,22 @@ namespace buzz::rwhooks
             g_original[kXdGenericBridge] = runtime.lookupFunction(kXdGenericBridge);
             runtime.replaceFunction(kXdGenericBridge, &onBridge);
         }
-        g_directVerify = std::getenv("PS2X_RWDIRECT_VERIFY") && std::atoi(std::getenv("PS2X_RWDIRECT_VERIFY")) != 0;
+        const int directVerify = std::getenv("PS2X_RWDIRECT_VERIFY") ? std::atoi(std::getenv("PS2X_RWDIRECT_VERIFY")) : 0;
+        g_direct = std::getenv("PS2X_RWDIRECT") && std::atoi(std::getenv("PS2X_RWDIRECT")) != 0;
+        g_directPackets = !g_direct && directVerify >= 2;
+        g_directVerify = g_direct || directVerify != 0;
         if (g_directVerify)
         {
-            for (const uint32_t addr : {kXdSkinSetup, kSkinMatrixUpdating, kA4dLightingUpload, kOpenVU1SetupPktNew})
-                if (runtime.hasFunction(addr))
+            for (const uint32_t addr : {kXdSkinSetup, kSkinMatrixUpdating, kA4dLightingUpload, kOpenVU1SetupPktNew, kOpenVIFPkt})
+                if (runtime.hasFunction(addr) && (g_direct || addr != kOpenVIFPkt))
                 {
                     g_original[addr] = runtime.lookupFunction(addr);
                     runtime.replaceFunction(addr, &onDirect);
                 }
-            rwobj::g_xdShadow = &xdShadow;
+            if (g_direct)
+                rwobj::g_xdDirectFetch = &xdDirectFetch;
+            else
+                rwobj::g_xdShadow = &xdShadow;
         }
         // after the bridges: a bridge's time is its entry onBridge (mesh registry included)
         for (const Hook &h : kHooks)
