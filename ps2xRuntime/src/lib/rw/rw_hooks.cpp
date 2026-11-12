@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -54,6 +55,9 @@ namespace
     // PS2X_RWGPU=3
     constexpr uint32_t kMeshBridge = 0x003be358u, kMatfxBridge = 0x003963a8u, kUvaBridge = 0x00396cd0u; // rw_trace_format.h
     constexpr uint32_t kXdBridge = 0x0039be30u; // RpPDS_G3x_Gem_MeshPS2AllBridgeCallBack: the G3xd meshes (PS2X_RWXD)
+    // PS2X_RWXD=2 (chantier 2, étape N): the G3x bridge of A4DSkinGenericPER too (no name in port/rw_symbols.csv; the
+    // same as the Gem one without the environment pass), whose meshes were unknown to the registry
+    constexpr uint32_t kXdGenericBridge = 0x00397460u;
     int g_tokenMode = 0; // 1: markers, 2: verify (the call stays)
     // instance data (DMA chain) -> its mesh when the bridges that call it are GenericPER ones, 0 for good once a Uva
     // bridge calls it too (its Matfx pass reads the UVs the Uva pass animated in VU memory); under g_mutex
@@ -275,6 +279,178 @@ namespace
         ++t.calls;
     }
 
+    // PS2X_RWDIRECT_VERIFY=1 (chantier 2, étape N): the VU constants of a G3xd skinned object computed here, on the
+    // GameThread, from the RenderWare structures, as the guest uploads them (g_shadow: VU memory as the object's
+    // batches find it), queued at each marked bridge call for rw_native to compare with VU memory at the marker:
+    //   q724, q725..: RpSkin's bone indices row and the matrices _rpSkinMatrixUpdating returns (the G3x skin setup);
+    //   q991..q994: the LTM of the atomic's frame, w of the last row 0;
+    //   q995..q1003: ambient and 4 directional lights, colours then the at vectors of their frames' LTM
+    //     (RpPDS_G3x_A4D_LightingUpload; w of the at rows: whatever the guest's stack held, not compared);
+    //   q1008..q1017: openVU1SetupPktNew's matrix (x, y, z, z per row; the camera's view matrix for these objects),
+    //     two empty rows, xMaxYMax128, vu1DataXYZScale, vu1DataXYZShift, vu1DataOffset3D;
+    //   q1018..q1023: the bridge's strip tag (gifTag128 as it leaves it), material colour and surface properties
+    //     scaled, skyClipVect1, skyClipVect2, the switch word (pipeData + 0x28 & 7);
+    //   q982..q990 (Gem bridge): the A+D registers and tags of its passes, the environment frame's LTM, its coefficient.
+    constexpr uint32_t kXdSkinSetup = 0x00397ef8u, kSkinMatrixUpdating = 0x00398810u, kA4dLightingUpload = 0x00395610u;
+    constexpr uint32_t kOpenVU1SetupPktNew = 0x00350180u;
+    constexpr uint32_t kSkinGeometryOffset = 0x004bb0a8u; // RpSkin's offset in RpGeometry (read by the setup)
+    constexpr uint32_t kCurrentCamera = 0x00526588u, kGifTag128 = 0x003f8e90u, kClipVect1 = 0x003f8f10u, kXMaxYMax = 0x003f8f70u;
+    constexpr uint32_t kEnvConstants = 0x004ba380u; // q990 of the Gem bridge
+    constexpr uint32_t kFrameLtm = 0x50u, kLightColour = 0x18u;
+    bool g_directVerify = false;
+    uint8_t g_shadow[1024u * 16u]; // EE thread
+    uint32_t g_shadowBones = 0, g_shadowAtomic = 0, g_boneMatrices = 0;
+    struct Shadow
+    {
+        uint32_t mesh;
+        std::vector<uint8_t> rows;
+    };
+    std::mutex g_shadowMutex;
+    std::deque<Shadow> g_shadows;
+    std::atomic<uint64_t> g_shadowDropped{0};
+    bool xdShadow(uint32_t mesh, std::vector<uint8_t> &rows)
+    {
+        std::lock_guard<std::mutex> lock(g_shadowMutex);
+        while (!g_shadows.empty() && g_shadows.front().mesh != mesh)
+        {
+            g_shadows.pop_front();
+            g_shadowDropped.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (g_shadows.empty())
+            return false;
+        rows = std::move(g_shadows.front().rows);
+        g_shadows.pop_front();
+        return true;
+    }
+    inline void shadowPut(uint32_t row, const uint8_t *src, uint32_t bytes = 16u, uint32_t at = 0u)
+    {
+        if (src)
+            std::memcpy(g_shadow + row * 16u + at, src, bytes);
+    }
+    inline void shadowWords(uint32_t row, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+    {
+        const uint32_t w[4] = {a, b, c, d};
+        std::memcpy(g_shadow + row * 16u, w, 16);
+    }
+    // the object's constants: after the setup, the lighting upload or openVU1SetupPktNew ran
+    void onDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t pc = ctx->pc;
+        const uint32_t a0 = getRegU32(ctx, 4), a1 = getRegU32(ctx, 5);
+        g_original.at(pc)(rdram, ctx, runtime);
+        const Mem m{rdram, g_rt->memory().getScratchpad()};
+        if (pc == kSkinMatrixUpdating)
+            g_boneMatrices = getRegU32(ctx, 2);
+        else if (pc == kXdSkinSetup)
+        {
+            const uint32_t atomic = m.r32(a0 + 8u), ltm = m.r32(atomic + 4u) + kFrameLtm;
+            const uint32_t skin = m.r32(m.r32(atomic + 0x18u) + m.r32(kSkinGeometryOffset));
+            g_shadowAtomic = atomic;
+            g_shadowBones = std::min(m.r32(skin), (982u - 725u) / 4u);
+            shadowPut(724u, m.at(skin + 0x1cu, 16u));
+            shadowPut(725u, m.at(g_boneMatrices, 64u * g_shadowBones), 64u * g_shadowBones);
+            for (uint32_t r = 0; r < 3u; ++r)
+                shadowPut(991u + r, m.at(ltm + 16u * r, 16u));
+            shadowPut(994u, m.at(ltm + 0x30u, 12u), 12u);
+            std::memset(g_shadow + 994u * 16u + 12u, 0, 4);
+        }
+        else if (pc == kA4dLightingUpload)
+        {
+            shadowPut(995u, m.at(a0 + kLightColour, 16u));
+            for (uint32_t i = 0; i < 4u; ++i)
+            {
+                const uint32_t light = m.r32(a1 + 4u * i);
+                shadowPut(996u + i, m.at(light + kLightColour, 16u));
+                shadowPut(1000u + i, m.at(m.r32(light + 4u) + kFrameLtm + 0x20u, 12u), 12u);
+            }
+        }
+        else if (pc == kOpenVU1SetupPktNew)
+        {
+            if (a0)
+            {
+                for (uint32_t r = 0; r < 4u; ++r)
+                {
+                    shadowPut(1008u + r, m.at(a0 + 16u * r, 12u), 12u);
+                    shadowPut(1008u + r, m.at(a0 + 16u * r + 8u, 4u), 4u, 12u);
+                }
+                std::memset(g_shadow + 1012u * 16u, 0, 32);
+            }
+            for (uint32_t r = 0; r < 4u; ++r)
+                shadowPut(1014u + r, m.at(kXMaxYMax + 16u * r, 16u));
+        }
+    }
+    // the constants of a G3x bridge (after it ran), then the object's rows queued for the marker of mesh; xd false
+    // (another bridge that calls marked instance data: its call is a marker too): no rows
+    void shadowBridge(const Mem &m, uint32_t pc, uint32_t pipeData, uint32_t gp, uint32_t mesh, bool xd)
+    {
+        if (!xd)
+        {
+            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            g_shadows.push_back(Shadow{mesh, {}});
+            return;
+        }
+        const auto f32 = [&](uint32_t addr)
+        {
+            const uint32_t bits = m.r32(addr);
+            float f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        };
+        const auto bits = [](float f)
+        {
+            uint32_t b;
+            std::memcpy(&b, &f, 4);
+            return b;
+        };
+        const bool gem = pc == kXdBridge;
+        const uint32_t k = gp - (gem ? 0x7c10u : 0x7c60u); // colour scale, textured colour scale, alpha scale, surface scale
+        const uint32_t primState = m.r32(gp - 0x7828u);
+        const float colourScale = f32((primState & 0x10u) ? k + 4u : k), alphaScale = f32(k + 8u), surfaceScale = f32(k + 12u);
+        shadowPut(1018u, m.at(kGifTag128, 16u));
+        shadowWords(1019u, bits(static_cast<float>(m.r8(pipeData + 0x44u)) * colourScale), bits(static_cast<float>(m.r8(pipeData + 0x45u)) * colourScale),
+                    bits(static_cast<float>(m.r8(pipeData + 0x46u)) * colourScale), bits(static_cast<float>(m.r8(pipeData + 0x47u)) * alphaScale));
+        const uint32_t surface = m.r32(pipeData + 0x3cu);
+        shadowWords(1020u, bits(f32(surface) * surfaceScale), bits(f32(surface + 4u) * surfaceScale), bits(f32(surface + 8u) * surfaceScale),
+                    m.r32(pipeData + 0x1cu));
+        shadowPut(1021u, m.at(kClipVect1, 32u), 32u);
+        shadowWords(1023u, m.r8(pipeData + 0x28u) & 7u, 0u, 0u, m.r32(gp - 0x77ccu));
+        if (gem)
+        {
+            const uint32_t material = m.r32(m.r32(pipeData + 0x2cu) + 8u), fx = m.r32(material + m.r32(gp - 0x75f8u));
+            const uint32_t texture = m.r32(material), envTexture = m.r32(fx + 4u), rasterExt = m.r32(gp - 0x7160u);
+            const auto tex0 = [&](uint32_t tex, uint32_t reg, uint32_t row)
+            {
+                const uint32_t ext = tex ? m.r32(tex) + rasterExt : 0u;
+                shadowWords(row, ext ? m.r32(ext + 8u) : 0u, ext ? m.r32(ext + 0xcu) : 0u, reg, 0u);
+            };
+            uint32_t frame = m.r32(fx);
+            if (!frame)
+                frame = m.r32(m.r32(kCurrentCamera) + 4u);
+            shadowWords(982u, 1u, 0x20000000u, 0xeeu, 0u);
+            shadowWords(983u, m.r32(fx + 0x30u), m.r32(fx + 0x34u), 0x3du, 0u);
+            tex0(envTexture, 7u, 984u);
+            shadowWords(985u, m.r32(gp - 0x7850u), m.r32(gp - 0x784cu), 0x3du, 0u);
+            tex0(texture, 6u, 986u);
+            shadowWords(987u, 0u, ((((m.r8(pipeData + 0x28u) & 1u) << 5) | m.r8(pipeData + 0x29u) | 0x258u) << 15) | 0x30004000u, 0x412u, 0u);
+            shadowPut(988u, m.at(frame + kFrameLtm, 16u));
+            shadowPut(989u, m.at(frame + kFrameLtm + 0x10u, 12u), 12u);
+            shadowPut(989u, m.at(fx + 8u, 4u), 4u, 12u);
+            shadowPut(990u, m.at(kEnvConstants, 16u));
+        }
+        Shadow shadow{mesh, {}};
+        shadow.rows.resize(16u + (1024u - rwobj::kXdShadowFirst) * 16u);
+        const uint32_t bones = m.r32(pipeData + 8u) == g_shadowAtomic ? g_shadowBones : ~0u; // ~0: no G3x skin setup for this object
+        std::memcpy(shadow.rows.data(), &bones, 4);
+        std::memcpy(shadow.rows.data() + 16u, g_shadow + rwobj::kXdShadowFirst * 16u, shadow.rows.size() - 16u);
+        std::lock_guard<std::mutex> lock(g_shadowMutex);
+        if (g_shadows.size() >= 4096u)
+        {
+            g_shadows.pop_front();
+            g_shadowDropped.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_shadows.push_back(std::move(shadow));
+    }
+
     // a PS2All bridge callback(RxPS2AllPipeData *): the mesh's resource entry, then the callback
     void onBridge(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -301,7 +477,7 @@ namespace
             return;
         }
         // PS2X_RWXD=1: a G3xd mesh's instance data is marked too (rw_native resumes its program at each batch)
-        const bool xdMarked = g_xd && pc == kXdBridge && mesh && g_xdMeshes.count(mesh);
+        const bool xdMarked = g_xd && (pc == kXdBridge || pc == kXdGenericBridge) && mesh && g_xdMeshes.count(mesh);
         const TokenReason why = pc == kUvaBridge                            ? TUva
                                 : xdMarked                                       ? TMarked
                                 : (pc != kMeshBridge && pc != kMatfxBridge) || skinned ? TBridge
@@ -320,7 +496,16 @@ namespace
             else if (it->second)
                 it->second = mesh;
         }
+        uint32_t markerMesh = 0; // the mesh of the marker this call becomes at the DMA
+        if (g_directVerify && chain)
+        {
+            std::shared_lock<std::shared_mutex> lock(g_mutex);
+            if (const auto it = g_marked.find(chain); it != g_marked.end())
+                markerMesh = it->second;
+        }
         original(rdram, ctx, runtime);
+        if (markerMesh)
+            shadowBridge(m, pc, pipeData, getRegU32(ctx, 28), markerMesh, xdMarked);
     }
 }
 
@@ -347,6 +532,22 @@ namespace buzz::rwhooks
                 continue;
             g_original[h.addr] = runtime.lookupFunction(h.addr); // the trace's entry when it is on: chained
             runtime.replaceFunction(h.addr, &onBridge);
+        }
+        if (std::getenv("PS2X_RWXD") && std::atoi(std::getenv("PS2X_RWXD")) >= 2 && runtime.hasFunction(kXdGenericBridge))
+        {
+            g_original[kXdGenericBridge] = runtime.lookupFunction(kXdGenericBridge);
+            runtime.replaceFunction(kXdGenericBridge, &onBridge);
+        }
+        g_directVerify = std::getenv("PS2X_RWDIRECT_VERIFY") && std::atoi(std::getenv("PS2X_RWDIRECT_VERIFY")) != 0;
+        if (g_directVerify)
+        {
+            for (const uint32_t addr : {kXdSkinSetup, kSkinMatrixUpdating, kA4dLightingUpload, kOpenVU1SetupPktNew})
+                if (runtime.hasFunction(addr))
+                {
+                    g_original[addr] = runtime.lookupFunction(addr);
+                    runtime.replaceFunction(addr, &onDirect);
+                }
+            rwobj::g_xdShadow = &xdShadow;
         }
         // after the bridges: a bridge's time is its entry onBridge (mesh registry included)
         for (const Hook &h : kHooks)

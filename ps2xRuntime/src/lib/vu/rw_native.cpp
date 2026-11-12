@@ -295,6 +295,7 @@ namespace
     bool xdWanted();
     void xdTokenReport();
     void xdSetupReport();
+    void xdShadowReport();
     void report()
     {
         // PS2X_RWNATIVE_REPORT=seconds between the count lines (default 10, 0: after every batch)
@@ -326,6 +327,7 @@ namespace
         if (xdWanted())
             xdTokenReport();
         xdSetupReport();
+        xdShadowReport();
         std::fprintf(stderr, "[rwnative] GemGenericPER drawn=%llu culled=%llu fallback=%llu verified=%llu mismatched=%llu\n",
                      static_cast<unsigned long long>(g_stats.gemDrawn.load()), static_cast<unsigned long long>(g_stats.gemCulled.load()),
                      static_cast<unsigned long long>(g_stats.gemFallback.load()), static_cast<unsigned long long>(g_stats.gemVerified.load()),
@@ -1379,6 +1381,83 @@ namespace
                 std::fprintf(stderr, "[rwnative]   q%u %g %g %g %g / %g %g %g %g\n", q, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
             }
         }
+    }
+
+    // PS2X_RWDIRECT_VERIFY=1 (chantier 2, étape N): at the marker of a G3xd mesh, the constants rw_hooks computed on
+    // the GameThread from the RenderWare structures (rwobj::g_xdShadow) against VU memory, by group of rows
+    enum XdShadowGroup { SBoneIndex, SBones, SLtm, SLightColours, SLightDirs, SCamera, SScale, STag, SColour, SSurface, SClip, SSwitch, SEnvRegs, SEnvRows, kXdShadowGroups };
+    const char *kXdShadowNames[kXdShadowGroups] = {"bone-index", "bones", "ltm", "light-colours", "light-dirs", "camera", "scale", "tag", "colour", "surface",
+                                                    "clip", "switch", "env-regs", "env-rows"};
+    struct XdShadowStats
+    {
+        std::atomic<uint64_t> objects{0}, missing{0}, noSetup{0}, differ[kXdShadowGroups]{};
+    } g_xdShadowStats;
+    void xdShadowCompare(const std::vector<uint8_t> &rows, const uint8_t *d, bool gem)
+    {
+        if (rows.empty())
+        {
+            g_xdShadowStats.missing.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        uint32_t bones;
+        std::memcpy(&bones, rows.data(), 4);
+        if (bones == ~0u)
+        {
+            g_xdShadowStats.noSetup.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        g_xdShadowStats.objects.fetch_add(1, std::memory_order_relaxed);
+        const uint8_t *sh = rows.data() + 16u - rwobj::kXdShadowFirst * 16u; // sh + 16 * row
+        const auto check = [&](XdShadowGroup g, uint32_t first, uint32_t count, uint32_t bytes = 16u)
+        {
+            for (uint32_t q = first; q < first + count; ++q)
+                if (std::memcmp(sh + q * 16u, d + q * 16u, bytes) != 0)
+                {
+                    if (g_xdShadowStats.differ[g].fetch_add(1, std::memory_order_relaxed) < 4u)
+                    {
+                        uint32_t a[4], b[4];
+                        float fa[4], fb[4];
+                        std::memcpy(a, sh + q * 16u, 16), std::memcpy(b, d + q * 16u, 16);
+                        std::memcpy(fa, a, 16), std::memcpy(fb, b, 16);
+                        std::fprintf(stderr, "[rwnative] XD SHADOW %s q%u gem=%d: %08x %08x %08x %08x (%g %g %g %g) / VU %08x %08x %08x %08x (%g %g %g %g)\n",
+                                     kXdShadowNames[g], q, gem, a[0], a[1], a[2], a[3], fa[0], fa[1], fa[2], fa[3], b[0], b[1], b[2], b[3], fb[0],
+                                     fb[1], fb[2], fb[3]);
+                    }
+                    return;
+                }
+        };
+        uint32_t done;
+        std::memcpy(&done, d + 994u * 16u + 12u, 4);
+        check(SBoneIndex, 724u, 1u);
+        check(SBones, 725u, 4u * bones);
+        check(SLtm, 991u, 2u);
+        check(SLtm, 993u, 2u, done ? 12u : 16u); // after the object's first setup: 1 / scale and the flag in w
+        check(SLightColours, 995u, 5u);
+        check(SLightDirs, 1000u, 4u, 12u);
+        check(SCamera, 1008u, 4u);
+        check(SScale, 1014u, 4u);
+        check(STag, 1018u, 1u);
+        check(SColour, 1019u, 1u);
+        check(SSurface, 1020u, 1u);
+        check(SClip, 1021u, 2u);
+        check(SSwitch, 1023u, 1u);
+        if (gem)
+        {
+            check(SEnvRegs, 982u, 6u);
+            check(SEnvRows, 988u, 3u);
+        }
+    }
+    void xdShadowReport()
+    {
+        if (!rwobj::g_xdShadow)
+            return;
+        char line[512];
+        int n = 0;
+        for (int g = 0; g < kXdShadowGroups; ++g)
+            n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu", kXdShadowNames[g], static_cast<unsigned long long>(g_xdShadowStats.differ[g].load()));
+        std::fprintf(stderr, "[rwnative] PS2X_RWDIRECT_VERIFY: markers compared %llu, without constants %llu, without G3x skin setup %llu | differing:%s\n",
+                     static_cast<unsigned long long>(g_xdShadowStats.objects.load()), static_cast<unsigned long long>(g_xdShadowStats.missing.load()),
+                     static_cast<unsigned long long>(g_xdShadowStats.noSetup.load()), line);
     }
 
     // the token of a G3xd batch of n vertices of mesh source with bones palette entries, its strip tag at qword tagQ
@@ -2464,6 +2543,10 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         uint32_t count = 0;
         const rwobj::MeshBatch *batches = rwobj::g_meshBatches ? rwobj::g_meshBatches(mesh, count) : nullptr;
         g_tokenStats.markers.fetch_add(1);
+        // PS2X_RWDIRECT_VERIFY=1: the constants rw_hooks queued at the bridge call this marker stands for
+        static thread_local std::vector<uint8_t> shadowRows;
+        if (rwobj::g_xdShadow && !rwobj::g_xdShadow(mesh, shadowRows))
+            shadowRows.clear();
         if (!batches || codeSize != 0x4000u || dataSize != 0x4000u || !memory)
         {
             g_tokenStats.lost.fetch_add(1);
@@ -2489,6 +2572,8 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
             static CodeRef s_gemPass2{kXdGemPass2Hash, kXdGemPass2Size, ~0u, {}};
             static thread_local CodeRefCache s_skinCache, s_genericCache, s_gemCache;
             static thread_local std::vector<uint8_t> xdTok[2], xdRegs[2];
+            if (rwobj::g_xdShadow)
+                xdShadowCompare(shadowRows, vuData, xdSetupKind(vuCode, codeSize, memory->getVU1CodeGeneration()) == 1);
             for (uint32_t k = 0; k < count; ++k)
             {
                 const uint32_t n = batches[k].nVerts, source = batches[k].source;

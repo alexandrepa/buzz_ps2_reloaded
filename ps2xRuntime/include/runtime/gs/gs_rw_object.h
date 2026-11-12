@@ -160,6 +160,11 @@ namespace rwobj
     };
     constexpr uint32_t kTokenMscal = 0x8000u, kTokenVerify = 0x4000u;
     inline const MeshBatch *(*g_meshBatches)(uint32_t mesh, uint32_t &count) = nullptr; // vertices: g_mesh
+    // PS2X_RWDIRECT_VERIFY=1 (chantier 2, étape N): the VU constants of the G3xd object whose marker is mesh, as
+    // rw/rw_hooks.cpp computes them from the RenderWare structures at its bridge callback: the number of bones (a
+    // word, then 3 of padding) and the rows kXdShadowFirst..1023 of VU memory; false when it has none for this mesh
+    constexpr uint32_t kXdShadowFirst = 721u;
+    inline bool (*g_xdShadow)(uint32_t mesh, std::vector<uint8_t> &rows) = nullptr;
     // hash of the positions (x, y, z) of n vertices at stride bytes, a word at a time
     inline uint64_t xyzHash(const uint8_t *pos, uint32_t n, uint32_t stride)
     {
