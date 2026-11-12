@@ -1207,7 +1207,9 @@ namespace
     };
     int xdSetupMode()
     {
-        static const int s_mode = std::getenv("PS2X_RWXDSETUP") ? std::atoi(std::getenv("PS2X_RWXDSETUP")) : 0;
+        static const bool s_direct = std::getenv("PS2X_RWDIRECT") && std::atoi(std::getenv("PS2X_RWDIRECT")) != 0;
+        static const int s_set = std::getenv("PS2X_RWXDSETUP") ? std::atoi(std::getenv("PS2X_RWXDSETUP")) : 0;
+        static const int s_mode = s_direct && s_set >= 1 ? std::max(s_set, 2) : s_set; // PS2X_RWDIRECT=1: native setups
         return s_mode;
     }
     bool xdSetupVerify()

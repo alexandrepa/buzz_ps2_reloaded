@@ -341,7 +341,8 @@ namespace
     Slot g_slots[kSlots];
     uint32_t g_nextSlot = 0;
     alignas(16) uint8_t g_directState[128]; // xdDirectPlan's registers, EE thread
-    uint32_t g_bridgePacket = 0;            // where the bridge being run started writing (after its first _rwDMAOpenVIFPkt), 1: waiting for it
+    uint32_t g_bridgePacket = 0;            // where the bridge being run started writing (after its _rwDMAOpenVIFPkt), 1: waiting for it
+    uint32_t g_bridgeQwords = 0;            // the size the bridge opens its packet with
     bool xdDirectFetch(uint32_t id, std::vector<uint8_t> &packets)
     {
         std::lock_guard<std::mutex> lock(g_slotMutex);
@@ -380,7 +381,8 @@ namespace
         const Mem m{rdram, g_rt->memory().getScratchpad()};
         if (pc == kOpenVIFPkt)
         {
-            if (g_bridgePacket == 1u)
+            // the bridge's own packet (38 qwords for Gem, 18 for the generic one), not those of the texture cache it calls
+            if (g_bridgePacket && a0 == 0u && a1 == g_bridgeQwords)
                 g_bridgePacket = m.r32(getRegU32(ctx, 28) - 0x71f8u);
         }
         else if (pc == kSkinMatrixUpdating)
@@ -628,6 +630,7 @@ namespace
         const bool tryDirect = g_direct && xdMarked && markerMesh;
         const uint32_t lastProgram = tryDirect ? m.r32(gp - 0x77d4u) : 0u;
         g_bridgePacket = tryDirect ? 1u : 0u;
+        g_bridgeQwords = pc == kXdBridge ? 0x26u : 0x12u;
         original(rdram, ctx, runtime);
         const uint32_t packet = g_bridgePacket;
         g_bridgePacket = 0;
@@ -641,7 +644,17 @@ namespace
         if (markerMesh)
             shadowBridge(m, pc, pipeData, gp, markerMesh, xdMarked);
         if (tryDirect && !g_planned.empty() && !(packet > 1u && directRewrite(m, pc, gp, packet, chain, lastProgram)))
-            g_directLayout.fetch_add(1, std::memory_order_relaxed);
+        {
+            if (g_directLayout.fetch_add(1, std::memory_order_relaxed) < 12u)
+            {
+                const uint32_t end = m.r32(gp - 0x71f8u);
+                std::fprintf(stderr, "[rwhooks] DIRECT LAYOUT pc %08x packet %08x end %08x (%d qwords) chain %08x:", pc, packet, end,
+                             static_cast<int>(end - packet) / 16, chain);
+                for (uint32_t a = packet; a < end && a < packet + 44u * 16u && packet > 1u; a += 16u)
+                    std::fprintf(stderr, " %08x.%08x", m.r32(a), m.r32(a + 4u));
+                std::fprintf(stderr, "\n");
+            }
+        }
     }
 }
 
@@ -669,13 +682,15 @@ namespace buzz::rwhooks
             g_original[h.addr] = runtime.lookupFunction(h.addr); // the trace's entry when it is on: chained
             runtime.replaceFunction(h.addr, &onBridge);
         }
-        if (std::getenv("PS2X_RWXD") && std::atoi(std::getenv("PS2X_RWXD")) >= 2 && runtime.hasFunction(kXdGenericBridge))
+        // PS2X_RWDIRECT=1 implies PS2X_RWXD=2 (and PS2X_RWXDSETUP=2, rw_native)
+        const bool directWanted = std::getenv("PS2X_RWDIRECT") && std::atoi(std::getenv("PS2X_RWDIRECT")) != 0;
+        if (((std::getenv("PS2X_RWXD") && std::atoi(std::getenv("PS2X_RWXD")) >= 2) || directWanted) && runtime.hasFunction(kXdGenericBridge))
         {
             g_original[kXdGenericBridge] = runtime.lookupFunction(kXdGenericBridge);
             runtime.replaceFunction(kXdGenericBridge, &onBridge);
         }
         const int directVerify = std::getenv("PS2X_RWDIRECT_VERIFY") ? std::atoi(std::getenv("PS2X_RWDIRECT_VERIFY")) : 0;
-        g_direct = std::getenv("PS2X_RWDIRECT") && std::atoi(std::getenv("PS2X_RWDIRECT")) != 0;
+        g_direct = directWanted && std::getenv("PS2X_RWXD") && std::atoi(std::getenv("PS2X_RWXD")) != 0 && std::atoi(env) >= 3;
         g_directPackets = !g_direct && directVerify >= 2;
         g_directVerify = g_direct || directVerify != 0;
         if (g_directVerify)
