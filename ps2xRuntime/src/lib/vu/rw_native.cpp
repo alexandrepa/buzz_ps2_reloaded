@@ -294,6 +294,7 @@ namespace
     void xdReport();
     bool xdWanted();
     void xdTokenReport();
+    void xdSetupReport();
     void report()
     {
         // PS2X_RWNATIVE_REPORT=seconds between the count lines (default 10, 0: after every batch)
@@ -324,6 +325,7 @@ namespace
         xdReport();
         if (xdWanted())
             xdTokenReport();
+        xdSetupReport();
         std::fprintf(stderr, "[rwnative] GemGenericPER drawn=%llu culled=%llu fallback=%llu verified=%llu mismatched=%llu\n",
                      static_cast<unsigned long long>(g_stats.gemDrawn.load()), static_cast<unsigned long long>(g_stats.gemCulled.load()),
                      static_cast<unsigned long long>(g_stats.gemFallback.load()), static_cast<unsigned long long>(g_stats.gemVerified.load()),
@@ -1182,6 +1184,201 @@ namespace
         lo |= 1ull << 15;
         std::memcpy(out.data(), &lo, 8);
         return true;
+    }
+
+    // PS2X_RWXDSETUP=2 (chantier 2, étape N): the setup of the G3xd skin pipelines (0x0000 to the skinning pass at
+    // 0x288, A4DSkinGenericPER, or 0x350, A4DSkinGemPER) computed here from the constants in VU memory, the VU1 not
+    // run: the object -> screen rows vf28..vf31 (camera q1008..q1011 with z halved, by the object's matrix q991..q994;
+    // xy - z, scaled by q1015), the offset vf2 (q1016 + q1017.xy), fog and culling vi11, vi12 (q1023.x), the packet
+    // buffers vi13, vi14, the lights' rows by the object's matrix over its scale (q1000..q1003 -> q1004..q1006,
+    // 1 / scale in q993.w); once per object (q994.w set), later setups keep the registers. A4DSkinGemPER then turns
+    // its environment rows q988, q989 by the object's matrix (each time) and copies the header of its base pass
+    // (q982, q985, q986, the tag q1018 less its first word) to both buffers. PS2X_RWXDSETUP_VERIFY=1 compares with
+    // the VU1 (registers and rows, to the bit).
+    constexpr uint64_t kXdSetupGenericHash = 0xfb16be59c7721ed2ull, kXdSetupGemHash = 0x77abe9eb8b6067eaull;
+    constexpr uint32_t kXdSetupGenericSize = 0x288u, kXdSetupGemSize = 0x350u;
+    constexpr uint32_t kXdGenericJr = 0x1310u, kXdGemJr = 0x1658u; // where each program stops (JR vi15 to its pass)
+    struct XdSetup
+    {
+        V vf28, vf29, vf30, vf31, vf2; // in: the registers before; out: after
+        uint16_t vi11, vi12, vi13, vi14;
+    };
+    int xdSetupMode()
+    {
+        static const int s_mode = std::getenv("PS2X_RWXDSETUP") ? std::atoi(std::getenv("PS2X_RWXDSETUP")) : 0;
+        return s_mode;
+    }
+    bool xdSetupVerify()
+    {
+        static const bool s_on = std::getenv("PS2X_RWXDSETUP_VERIFY") && std::atoi(std::getenv("PS2X_RWXDSETUP_VERIFY")) != 0;
+        return s_on;
+    }
+    // the caller sets the VU rounding mode
+    void xdSetup(uint8_t *d, bool gem, XdSetup &s)
+    {
+        const V ones = _mm_set1_ps(1.0f);
+        const bool done = (static_cast<uint32_t>(_mm_extract_epi32(ldi(d, 994u), 3)) & 0xFFFFu) != 0u;
+        const V r0 = ld(d, 991u), r1 = ld(d, 992u), r2 = ld(d, 993u);
+        float scale = lane(r2, 3); // 1 / the length of the matrix's first row, kept in q993.w
+        s.vi13 = gem ? 256u : 384u;
+        s.vi14 = gem ? 490u : 554u;
+        if (!done)
+        {
+            const V half = _mm_set1_ps(0.5f);
+            auto camera = [&](uint32_t q)
+            {
+                const V v = ld(d, q);
+                return _mm_blend_ps(v, mul(v, half), 0x4);
+            };
+            const V c0 = camera(1008u), c1 = camera(1009u), c2 = camera(1010u), c3 = camera(1011u);
+            const V t = ld(d, 994u), xyzScale = ld(d, 1015u);
+            auto row = [&](V r) { return madd(c2, bc(r, 2), madd(c1, bc(r, 1), mul(c0, bc(r, 0)))); };
+            auto lessZ = [&](V m) { return _mm_blend_ps(m, sub(m, bc(m, 2)), 0x3); };
+            const V m0 = setLane(lessZ(row(r0)), 2, 0.0f), m1 = setLane(lessZ(row(r1)), 2, 0.0f), m2 = setLane(lessZ(row(r2)), 2, 0.0f);
+            const V m3 = setLane(lessZ(madd(c3, ones, row(t))), 2, 1.0f);
+            s.vf28 = _mm_blend_ps(m0, mul(m0, xyzScale), 0x3);
+            s.vf29 = _mm_blend_ps(m1, mul(m1, xyzScale), 0x3);
+            s.vf30 = _mm_blend_ps(m2, mul(m2, xyzScale), 0x3);
+            s.vf31 = _mm_blend_ps(m3, mul(m3, xyzScale), 0x7);
+            V off = ld(d, 1016u);
+            off = _mm_blend_ps(off, add(off, ld(d, 1017u)), 0x3);
+            s.vf2 = _mm_blend_ps(off, sub(s.vf2, s.vf2), 0x8);
+            const V sq = mul(r0, r0);
+            scale = vuRsqrt(1.0f, lane(madd(ones, bc(sq, 1), add(sq, bc(sq, 2))), 0));
+            const V l0 = ld(d, 1000u), l1 = ld(d, 1001u), l2 = ld(d, 1002u), l3 = ld(d, 1003u), q = _mm_set1_ps(scale);
+            auto lights = [&](V r)
+            {
+                const V a = mul(r, l0), b = mul(r, l1), c = mul(r, l2), e = mul(r, l3);
+                const float x = lane(madd(ones, bc(a, 1), add(a, bc(a, 2))), 0);
+                const float y = lane(madd(ones, bc(b, 0), add(b, bc(b, 2))), 1);
+                const float z = lane(madd(ones, bc(c, 1), add(c, bc(c, 0))), 2);
+                const float w = lane(madd(ones, bc(e, 2), madd(ones, bc(e, 1), mul(ones, bc(e, 0)))), 3);
+                return mul(_mm_setr_ps(x, y, z, w), q);
+            };
+            st4(d + 1004u * 16u, lights(r0));
+            st4(d + 1005u * 16u, lights(r1));
+            st4(d + 1006u * 16u, lights(r2));
+            const float kept = lane(mul(ones, q), 3);
+            std::memcpy(d + 993u * 16u + 12u, &kept, 4);
+            const uint32_t one = 1u;
+            std::memcpy(d + 994u * 16u + 12u, &one, 4);
+            const uint32_t flags = static_cast<uint32_t>(_mm_cvtsi128_si32(ldi(d, 1023u))) & 0xFFFFu;
+            s.vi12 = static_cast<uint16_t>(flags & 2u);
+            s.vi11 = static_cast<uint16_t>(flags & 1u);
+        }
+        if (!gem)
+            return;
+        const V q = _mm_set1_ps(scale);
+        for (uint32_t k = 0; k < 2u; ++k)
+        {
+            const V e = ld(d, 988u + k);
+            const V a = mul(r0, e), b = mul(r1, e), c = mul(r2, e);
+            const float x = lane(madd(ones, bc(a, 2), add(a, bc(a, 1))), 0);
+            const float y = lane(madd(ones, bc(b, 2), add(b, bc(b, 0))), 1);
+            const float z = lane(madd(ones, bc(c, 1), add(c, bc(c, 0))), 2);
+            float out[4];
+            _mm_storeu_ps(out, mul(_mm_setr_ps(x, y, z, 0.0f), q));
+            std::memcpy(d + (988u + k) * 16u, out, 12);
+        }
+        for (const uint32_t buffer : {static_cast<uint32_t>(s.vi13), static_cast<uint32_t>(s.vi14)})
+        {
+            std::memcpy(d + buffer * 16u, d + 982u * 16u, 16);
+            std::memcpy(d + (buffer + 1u) * 16u, d + 985u * 16u, 16);
+            std::memcpy(d + (buffer + 2u) * 16u, d + 986u * 16u, 16);
+            std::memcpy(d + (buffer + 3u) * 16u + 4u, d + 1018u * 16u + 4u, 12);
+        }
+    }
+    struct XdSetupStats
+    {
+        std::atomic<uint64_t> native{0}, verified{0}, differ{0};
+    } g_xdSetupStats;
+    void xdSetupReport()
+    {
+        if (xdSetupMode() >= 2 || xdSetupVerify())
+            std::fprintf(stderr, "[rwnative] PS2X_RWXDSETUP: native setups %llu | verify: %llu ok, %llu differ\n",
+                         static_cast<unsigned long long>(g_xdSetupStats.native.load()), static_cast<unsigned long long>(g_xdSetupStats.verified.load()),
+                         static_cast<unsigned long long>(g_xdSetupStats.differ.load()));
+    }
+    // which of the two programs' setups the code at 0 is: 0 A4DSkinGenericPER, 1 A4DSkinGemPER, -1 neither
+    int xdSetupKind(const uint8_t *vuCode, uint32_t codeSize, uint64_t generation)
+    {
+        static CodeRef s_generic{kXdSetupGenericHash, kXdSetupGenericSize, ~0u, {}}, s_gem{kXdSetupGemHash, kXdSetupGemSize, ~0u, {}};
+        static thread_local CodeRefCache s_genericCache, s_gemCache;
+        auto jrAt = [&](uint32_t pc)
+        {
+            return pc + 8u <= codeSize && *reinterpret_cast<const uint32_t *>(vuCode + pc) == 0x48007800u &&
+                   *reinterpret_cast<const uint32_t *>(vuCode + pc + 4u) == 0x000002ffu;
+        };
+        if (s_genericCache.lookup(s_generic, generation, 0u, vuCode, codeSize))
+            return jrAt(kXdGenericJr) ? 0 : -1;
+        if (s_gemCache.lookup(s_gem, generation, 0u, vuCode, codeSize))
+            return jrAt(kXdGemJr) ? 1 : -1;
+        return -1;
+    }
+    // the registers of state as xdSetup wants them, and back as the VU1 leaves them after the setup's batch (the
+    // buffers swapped, stopped at the JR to the pass)
+    template <typename State>
+    XdSetup xdSetupFrom(const State &st)
+    {
+        return XdSetup{_mm_loadu_ps(st.vf[28]), _mm_loadu_ps(st.vf[29]), _mm_loadu_ps(st.vf[30]), _mm_loadu_ps(st.vf[31]), _mm_loadu_ps(st.vf[2]),
+                       static_cast<uint16_t>(st.vi[11]), static_cast<uint16_t>(st.vi[12]), static_cast<uint16_t>(st.vi[13]),
+                       static_cast<uint16_t>(st.vi[14])};
+    }
+    template <typename State>
+    void xdSetupTo(State &st, const XdSetup &s, bool gem)
+    {
+        _mm_storeu_ps(st.vf[28], s.vf28);
+        _mm_storeu_ps(st.vf[29], s.vf29);
+        _mm_storeu_ps(st.vf[30], s.vf30);
+        _mm_storeu_ps(st.vf[31], s.vf31);
+        _mm_storeu_ps(st.vf[2], s.vf2);
+        st.vi[11] = s.vi11;
+        st.vi[12] = s.vi12;
+        st.vi[13] = s.vi14;
+        st.vi[14] = s.vi13;
+        st.vi[15] = static_cast<int32_t>((gem ? kXdSetupGemSize : kXdSetupGenericSize) / 8u);
+        st.pc = gem ? kXdGemJr : kXdGenericJr;
+        st.ebit = false;
+        st.haltAfterDelaySlot = false;
+        st.branchPending = false;
+    }
+    // PS2X_RWXDSETUP_VERIFY=1: xdSetup's result (registers s, memory d) against the VU1's after the setup and its batch
+    template <typename State>
+    void xdSetupCompare(const State &st, const uint8_t *vuData, const XdSetup &s, const uint8_t *d, bool gem)
+    {
+        State want = st;
+        xdSetupTo(want, s, gem);
+        unsigned bad = 0;
+        for (const int r : {28, 29, 30, 31, 2})
+            bad |= std::memcmp(want.vf[r], st.vf[r], 16) != 0 ? 1u : 0u;
+        for (const int r : {11, 12, 13, 14, 15})
+            bad |= (want.vi[r] & 0xFFFF) != (st.vi[r] & 0xFFFF) ? 2u : 0u;
+        bad |= want.pc != st.pc ? 4u : 0u;
+        for (const uint32_t q : {988u, 989u, 993u, 994u, 1004u, 1005u, 1006u})
+            bad |= std::memcmp(d + q * 16u, vuData + q * 16u, 16) != 0 ? 8u : 0u;
+        if (gem)
+            for (const uint32_t buffer : {256u, 490u})
+                bad |= std::memcmp(d + buffer * 16u, vuData + buffer * 16u, 48) != 0 ||
+                               std::memcmp(d + (buffer + 3u) * 16u + 4u, vuData + (buffer + 3u) * 16u + 4u, 12) != 0
+                           ? 16u
+                           : 0u;
+        (bad ? g_xdSetupStats.differ : g_xdSetupStats.verified).fetch_add(1, std::memory_order_relaxed);
+        if (bad && g_xdSetupStats.differ.load() <= 8)
+        {
+            std::fprintf(stderr, "[rwnative] XD SETUP MISMATCH gem=%d what=%x (1 vf, 2 vi, 4 pc, 8 rows, 16 header) pc %x/%x vi11..15 %d %d %d %d %d / %d %d %d %d %d\n",
+                         gem, bad, want.pc, st.pc, want.vi[11], want.vi[12], want.vi[13], want.vi[14], want.vi[15], st.vi[11], st.vi[12],
+                         st.vi[13], st.vi[14], st.vi[15]);
+            for (const int r : {28, 29, 30, 31, 2})
+                std::fprintf(stderr, "[rwnative]   vf%d %g %g %g %g / %g %g %g %g\n", r, want.vf[r][0], want.vf[r][1], want.vf[r][2], want.vf[r][3],
+                             st.vf[r][0], st.vf[r][1], st.vf[r][2], st.vf[r][3]);
+            for (const uint32_t q : {988u, 989u, 993u, 994u, 1004u, 1005u, 1006u})
+            {
+                float a[4], b[4];
+                std::memcpy(a, d + q * 16u, 16);
+                std::memcpy(b, vuData + q * 16u, 16);
+                std::fprintf(stderr, "[rwnative]   q%u %g %g %g %g / %g %g %g %g\n", q, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+            }
+        }
     }
 
     // the token of a G3xd batch of n vertices of mesh source with bones palette entries, its strip tag at qword tagQ
@@ -2306,7 +2503,38 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                     // PS2X_RWXDSETUP=1 (voie V20): the setup with the batch's first vertex only (a strip of one
                     // vertex draws nothing), then the batch as the following ones (token, or the VU1 from where it stopped)
                     static const bool s_lean = std::getenv("PS2X_RWXDSETUP") && std::atoi(std::getenv("PS2X_RWXDSETUP")) != 0;
-                    execute(vuCode, codeSize, vuData, dataSize, gs, memory, batches[k].mscal, 0u, s_lean ? 1u : n, maxCycles);
+                    // PS2X_RWXDSETUP=2: the setup computed here (xdSetup), the VU1 not run
+                    const int setupKind = s_lean && batches[k].mscal == 0u && (xdSetupMode() >= 2 || xdSetupVerify())
+                                              ? xdSetupKind(vuCode, codeSize, memory->getVU1CodeGeneration())
+                                              : -1;
+                    if (setupKind >= 0)
+                    {
+                        static thread_local std::vector<uint8_t> s_copy;
+                        const bool verifySetup = xdSetupVerify();
+                        uint8_t *d = vuData;
+                        if (verifySetup)
+                        {
+                            s_copy.assign(vuData, vuData + dataSize);
+                            d = s_copy.data();
+                        }
+                        XdSetup setup = xdSetupFrom(m_state);
+                        const unsigned csr = _mm_getcsr();
+                        _mm_setcsr((csr & ~0x6000u) | 0x6000u | 0x8040u);
+                        xdSetup(d, setupKind == 1, setup);
+                        _mm_setcsr(csr);
+                        if (verifySetup)
+                        {
+                            execute(vuCode, codeSize, vuData, dataSize, gs, memory, batches[k].mscal, 0u, 1u, maxCycles);
+                            xdSetupCompare(m_state, vuData, setup, d, setupKind == 1);
+                        }
+                        else
+                        {
+                            xdSetupTo(m_state, setup, setupKind == 1);
+                            g_xdSetupStats.native.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    else
+                        execute(vuCode, codeSize, vuData, dataSize, gs, memory, batches[k].mscal, 0u, s_lean ? 1u : n, maxCycles);
                     jr = m_state.pc;
                     g_xdTokens.markerRun.fetch_add(1, std::memory_order_relaxed);
                     if (!s_lean)
@@ -2511,14 +2739,42 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
         static thread_local CodeRefCache s_leanCache;
         if (s_leanCache.lookup(s_leanSkinBlock, memory->getVU1CodeGeneration(), 0x288u, vuCode, codeSize))
         {
-            uint8_t saved[5u * 16u];
-            std::memcpy(saved, vuData + (top & 0x3FFu) * 16u, sizeof(saved));
-            m_state.itop = 1u;
-            const auto leanStart = std::chrono::steady_clock::now();
-            runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
-            rwNativeLeftOnVu(vuCode, codeSize, 0u, false, 1u,
-                             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - leanStart).count()));
-            std::memcpy(vuData + (top & 0x3FFu) * 16u, saved, sizeof(saved));
+            // PS2X_RWXDSETUP=2: the setup computed here (xdSetup), the VU1 not run
+            const int setupKind = xdSetupMode() >= 2 || xdSetupVerify() ? xdSetupKind(vuCode, codeSize, memory->getVU1CodeGeneration()) : -1;
+            const bool verifySetup = setupKind >= 0 && xdSetupVerify();
+            static thread_local std::vector<uint8_t> s_copy;
+            XdSetup setup = xdSetupFrom(m_state);
+            if (setupKind >= 0)
+            {
+                uint8_t *d = vuData;
+                if (verifySetup)
+                {
+                    s_copy.assign(vuData, vuData + dataSize);
+                    d = s_copy.data();
+                }
+                const unsigned csr = _mm_getcsr();
+                _mm_setcsr((csr & ~0x6000u) | 0x6000u | 0x8040u);
+                xdSetup(d, setupKind == 1, setup);
+                _mm_setcsr(csr);
+            }
+            if (setupKind >= 0 && !verifySetup)
+            {
+                xdSetupTo(m_state, setup, setupKind == 1);
+                g_xdSetupStats.native.fetch_add(1, std::memory_order_relaxed);
+            }
+            else
+            {
+                uint8_t saved[5u * 16u];
+                std::memcpy(saved, vuData + (top & 0x3FFu) * 16u, sizeof(saved));
+                m_state.itop = 1u;
+                const auto leanStart = std::chrono::steady_clock::now();
+                runVerified(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+                rwNativeLeftOnVu(vuCode, codeSize, 0u, false, 1u,
+                                 static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - leanStart).count()));
+                std::memcpy(vuData + (top & 0x3FFu) * 16u, saved, sizeof(saved));
+                if (verifySetup)
+                    xdSetupCompare(m_state, vuData, setup, s_copy.data(), setupKind == 1);
+            }
             g_xdTokens.leanSetups.fetch_add(1, std::memory_order_relaxed);
             resume(vuCode, codeSize, vuData, dataSize, gs, memory, top, itop, maxCycles);
             return true;
