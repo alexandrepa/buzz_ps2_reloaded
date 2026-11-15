@@ -3134,6 +3134,10 @@ namespace
             g_profilePcs[i] = static_cast<uintptr_t>(mc.pc);
             // the link register first: a leaf function's return address is not on the stack
             const uintptr_t *sp = reinterpret_cast<const uintptr_t *>(mc.sp);
+#elif defined(__arm__)
+            const auto &mc = static_cast<ucontext_t *>(context)->uc_mcontext;
+            g_profilePcs[i] = static_cast<uintptr_t>(mc.arm_pc);
+            const uintptr_t *sp = reinterpret_cast<const uintptr_t *>(mc.arm_sp);
 #else
             const auto &regs = static_cast<ucontext_t *>(context)->uc_mcontext.gregs;
             g_profilePcs[i] = static_cast<uintptr_t>(regs[REG_RIP]);
@@ -3145,6 +3149,8 @@ namespace
                 g_profileCallers[i][k] = sp[k];
 #if defined(__aarch64__)
             g_profileCallers[i][0] = static_cast<uintptr_t>(mc.regs[30]);
+#elif defined(__arm__)
+            g_profileCallers[i][0] = static_cast<uintptr_t>(mc.arm_lr);
 #endif
             if (g_profileWantStacks && i < kProfileStackSamples)
                 g_profileStackDepth[i] = backtrace(g_profileStacks[i], 8);

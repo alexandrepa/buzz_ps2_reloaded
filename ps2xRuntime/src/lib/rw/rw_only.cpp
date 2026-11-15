@@ -14,6 +14,12 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(__GLIBC__)
+// Bionic (Android): no arena count nor malloc_trim; M_PURGE gives the free pages back instead
+#define malloc_trim(pad) mallopt(M_PURGE, (pad))
+#define mallinfo2 mallinfo
+#endif
+
 namespace buzz::rwonly
 {
     Stats g_stats;
@@ -35,8 +41,10 @@ namespace buzz::rwonly
         // two malloc arenas instead of eight per core: the threads' arenas each kept their own free pages (-43 MiB)
         const bool g_arenas = []
         {
+#if defined(__GLIBC__)
             if (enabled())
                 mallopt(M_ARENA_MAX, 2);
+#endif
             return true;
         }();
 
