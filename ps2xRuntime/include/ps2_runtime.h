@@ -409,6 +409,17 @@ public:
         return eeCheckpointSlow();
     }
     bool eeCheckpointSlow() noexcept;
+    // chantier 2, étape R2 (ps2_r2.h): the fast half of eeCheckpointDue; false when eeCheckpointSlow must run, after
+    // the rewritten code has put pc and its changed registers back in the context (the slow path reads pc)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((always_inline))
+#endif
+    inline bool eeCheckpointQuiet(uint32_t cycles = 32u) noexcept
+    {
+        m_eeClock.cycle += cycles != 0u ? cycles : 1u;
+        return m_eeClock.cycle < m_eeClock.quietUntilCycle.load(std::memory_order_relaxed) &&
+               !m_eeClock.checkpointPending.load(std::memory_order_acquire);
+    }
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration

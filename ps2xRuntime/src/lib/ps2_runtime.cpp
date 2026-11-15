@@ -18,6 +18,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
+#include "ps2_r2.h"
 #include <cerrno>
 #include <time.h>
 #include "ThreadNaming.h"
@@ -1668,6 +1669,20 @@ namespace buzz
 {
     uint64_t g_recompStat[6] = {};
     bool g_recompStatOn = std::getenv("PS2X_RECOMP_STAT") && std::atoi(std::getenv("PS2X_RECOMP_STAT")) != 0;
+    // chantier 2, étape R2 (ps2_r2.h): direct jal calls of the rewritten game, through dispatchGuestBranch when off
+    bool g_r2DirectOff = g_recompStatOn || g_dispatchHistoryOn ||
+                         (std::getenv("PS2X_R2_DIRECT") && std::atoi(std::getenv("PS2X_R2_DIRECT")) == 0);
+    static_assert(kR2DispatchCycles == EeScheduler::kGuestDispatchCycles);
+    // the end of dispatchGuestBranch for a direct call that came back away from its return address
+    bool r2ReturnSlow(PS2Runtime *runtime, R5900Context *ctx, uint32_t target, uint32_t ret, uint64_t transfersBefore)
+    {
+        if (runtime->isStopRequested() || ctx->pc == 0u)
+            return false;
+        if (ctx->pc == target && g_checkpointTransfers == transfersBefore)
+            ctx->pc = ret;
+        g_recompStat[4] += g_recompStatOn && ctx->pc != ret;
+        return ctx->pc == ret;
+    }
 }
 
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,

@@ -25,7 +25,7 @@
 #define RWCPU_TICKS() ((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count())
 #endif
 
-namespace buzz { extern uint64_t g_checkpointTransfers; }
+namespace buzz { extern uint64_t g_checkpointTransfers; extern bool g_r2DirectOff; }
 
 namespace
 {
@@ -495,7 +495,7 @@ namespace
         void (*scalarLogged)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;
         void (*r2Fast)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;   // PS2X_RWCPU=3 (étape R2)
         void (*r2Logged)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;
-        void (*recompiled)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr; // R2: replaced only if still in the table
+        void (*recompiled)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr; // replaced only if still in the table
     };
 
     // chantier 2, étape R2 (PS2X_RWCPU=3): whole functions with the guest registers in local variables (gen.py,
@@ -895,8 +895,8 @@ namespace buzz::rwcpu
             g_reportEvery = std::max(1, std::atoi(r));
         if (const char *r = std::getenv("PS2X_RWCPU_RATE"))
             g_rate = std::max(0.01, std::atof(r));
-        if (verify)
-            g_dispatchHook = &replayHook, g_ioHook = &ioHook;
+        if (verify) // the recompiled runs' calls are replayed in dispatchGuestBranch: no direct calls (ps2_r2.h)
+            g_dispatchHook = &replayHook, g_ioHook = &ioHook, buzz::g_r2DirectOff = true;
         g_spr = ps2GetScratchpadHostPtr();
         // PS2X_RWCPU_ONLY=addr,addr: only these (bisection)
         const char *only = std::getenv("PS2X_RWCPU_ONLY");

@@ -479,6 +479,13 @@ elseif(EXISTS "${ROOT_MAIN_CPP}")
     list(APPEND RUNNER_SRC_FILES "${ROOT_MAIN_CPP}")
 endif()
 
+# buzz-native (chantier 2, étape R2): optimisation of the recompiled game alone, e.g. -DPS2X_GAME_OPT=-O2 (the build
+# type's flags, -O1 in tools/rebuild.sh, still apply to the runtime)
+set(PS2X_GAME_OPT "" CACHE STRING "Extra compile options for the recompiled game (src/runner)")
+if(PS2X_GAME_OPT)
+    set_source_files_properties(${RUNNER_SRC_FILES} PROPERTIES COMPILE_OPTIONS "${PS2X_GAME_OPT}")
+endif()
+
 if(PS2X_IS_ANDROID)
     add_library(ps2EntryRunner SHARED
         ${RUNNER_SRC_FILES}
