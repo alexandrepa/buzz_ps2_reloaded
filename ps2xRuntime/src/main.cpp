@@ -194,9 +194,12 @@ static void applyDefaultEnvironment()
     // PS2X_TARGET=low (chantier 2, step C): the profile of small targets (Android TV, Switch). Native GS resolution
     // (640 wide) and no vertical supersampling of the progressive presentation: about a third of the GPU time of
     // the PC default (1280x1792). Also read from <files>/env on Android; an explicit variable still wins.
+    // Step P (TCL TV, Mali-G52): the hardware bilinear filter (the shader's own costs it twice the frame rate there:
+    // 11.5 -> 25 game frames per second in the menus) and a texture budget of 32 MiB (2.4 GB of memory, shared)
     if (const char *target = std::getenv("PS2X_TARGET"); target && std::strcmp(target, "low") == 0)
     {
-        static const char *const kLow[][2] = {{"PS2X_GS_SCALE", "1"}, {"PS2X_GS_PROGRESSIVE", "0"}};
+        static const char *const kLow[][2] = {{"PS2X_GS_SCALE", "1"}, {"PS2X_GS_PROGRESSIVE", "0"},
+                                               {"PS2X_GS_HWLINEAR", "1"}, {"PS2X_GS_TEX_BUDGET_MB", "32"}};
         for (const auto &d : kLow)
             setenv(d[0], d[1], 0);
     }
