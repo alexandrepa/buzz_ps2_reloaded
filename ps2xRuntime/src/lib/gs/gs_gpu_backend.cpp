@@ -74,6 +74,7 @@ extern "C"
 namespace buzz
 {
     extern std::atomic<uint64_t> g_gsFinishCount;
+    std::atomic<int> g_gsSpecActive{-1}; // PS2X_GS_SPEC: specialised programs in use (ps2_mali_counters.cpp), -1 never on
     extern std::atomic<uint64_t> g_gsBusyNs;
     // buzz-native: GPU time of the backend's draws while g_gsGpuTimer is set (GL_TIME_ELAPSED around each batch, desktop
     // GL only, results collected when the queue is idle; used by gsreplay --gpu; uploads and copies not included)
@@ -747,6 +748,7 @@ struct GSGpuBackend::Impl
     // PS2X_GS_SPEC=1 (step P): batches drawn with a fragment shader compiled for their state, whose state uniforms are
     // constants (no discard where neither DATE nor the alpha test pass needs one, no branch on the state)
     bool specOn = false;
+    int specAbSeconds = 0;
     Uniforms recU{}; // field i at location i: what the batch's uniforms are recorded under
     struct SpecProgram
     {
@@ -1700,7 +1702,16 @@ struct GSGpuBackend::Impl
 #undef BUZZ_UNIFORM
         gl.Uniform1i(u.tex, 0);
         gl.Uniform1i(u.dest, 1);
-        specOn = std::getenv("PS2X_GS_SPEC") && std::atoi(std::getenv("PS2X_GS_SPEC")) != 0;
+        {
+            const char *env = std::getenv("PS2X_GS_SPEC"); // default on Android (Mali-G52: +22 % VBlank in a round), off elsewhere
+#if defined(__ANDROID__)
+            specOn = !env || std::atoi(env) != 0;
+#else
+            specOn = env && std::atoi(env) != 0;
+#endif
+        }
+        specAbSeconds = std::getenv("PS2X_GS_SPEC_AB") ? std::max(0, std::atoi(std::getenv("PS2X_GS_SPEC_AB"))) : 0;
+        specOn = specOn || specAbSeconds > 0;
         for (size_t i = 0; i < kUniformFields; ++i)
             reinterpret_cast<GLint *>(&recU)[i] = static_cast<GLint>(i);
         if (specOn)
@@ -3429,6 +3440,7 @@ struct GSGpuBackend::Impl
             }
         uc = uco = urc = UniformCache{};
         specOn = false;
+        specAbSeconds = 0;
         std::fprintf(stderr, "[gs-gpu] trivial fragment shader from now on (PS2X_GS_GPU_TRIVIAL)\n");
     }
     // the current key's state, then the batch's vertices or the object
@@ -3514,6 +3526,13 @@ struct GSGpuBackend::Impl
         shadowScissor(k.sx0 * scale, k.sy0 * scaleY, std::max(0, static_cast<int>(k.sx1) - static_cast<int>(k.sx0) + 1) * scale,
                    std::max(0, static_cast<int>(k.sy1) - static_cast<int>(k.sy0) + 1) * scaleY);
         const bool runDraw = object && object->run >= 0 && objects->runSize(object->run) > 1u;
+        if (specAbSeconds > 0) // PS2X_GS_SPEC_AB=N: on and off every N seconds (A/B within one scene)
+        {
+            static const auto s_start = std::chrono::steady_clock::now();
+            specOn = (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - s_start).count() / specAbSeconds) % 2 != 0;
+        }
+        if (buzz::g_gsSpecActive.load(std::memory_order_relaxed) != (specOn ? 1 : 0) && (specOn || specAbSeconds > 0))
+            buzz::g_gsSpecActive.store(specOn ? 1 : 0, std::memory_order_relaxed);
         const bool specDraw = specOn && !object;
         cu = runDraw ? &ur : object ? &uo : specDraw ? &recU : &u;
         cuc = runDraw ? &urc : object ? &uco : &uc;

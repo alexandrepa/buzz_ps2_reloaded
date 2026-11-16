@@ -21,6 +21,8 @@
 namespace buzz
 {
     extern std::atomic<uint64_t> g_gsFinishCount;
+    extern std::atomic<int> g_gsSpecActive;        // gs_gpu_backend.cpp, PS2X_GS_SPEC(_AB)
+    extern const std::atomic<uint64_t> *g_gsVsyncTick; // gs_cpu_backend.cpp
 
     namespace
     {
@@ -92,7 +94,7 @@ namespace buzz
             hwcpipe::counter_database db;
             hwcpipe::sampler_config config(gpu);
             std::vector<hwcpipe_counter> all;
-            std::string header = "t_s,game_frames";
+            std::string header = "t_s,game_frames,vblanks,spec";
             for (hwcpipe_counter c : db.counters_for_gpu(gpu))
             {
                 hwcpipe::counter_metadata meta{};
@@ -128,6 +130,8 @@ namespace buzz
             const auto t0 = std::chrono::steady_clock::now();
             auto last = t0;
             uint64_t lastFrames = g_gsFinishCount.load(std::memory_order_relaxed);
+            const auto vblanks = [] { return g_gsVsyncTick ? g_gsVsyncTick->load(std::memory_order_relaxed) : 0ull; };
+            uint64_t lastVblanks = vblanks();
             for (;;)
             {
                 std::this_thread::sleep_until(last + std::chrono::seconds(1));
@@ -137,8 +141,13 @@ namespace buzz
                 const double seconds = std::chrono::duration<double>(now - last).count();
                 last = now;
                 const uint64_t frames = g_gsFinishCount.load(std::memory_order_relaxed);
+                const uint64_t vbl = vblanks();
+                const int spec = g_gsSpecActive.load(std::memory_order_relaxed);
                 const double perFrame = frames != lastFrames ? 1.0 / static_cast<double>(frames - lastFrames) : 0.0;
-                std::string out = "[mali] frames/s=" + std::to_string(static_cast<int>((frames - lastFrames) / seconds + 0.5));
+                std::string out = "[mali] frames/s=" + std::to_string(static_cast<int>((frames - lastFrames) / seconds + 0.5)) +
+                                  " vblank/s=" + std::to_string(static_cast<int>((vbl - lastVblanks) / seconds + 0.5));
+                if (spec >= 0)
+                    out += " spec=" + std::to_string(spec);
                 std::string outFrame = "[mali] per-frame:";
                 char buf[96];
                 for (const LineCounter &l : line)
@@ -153,8 +162,8 @@ namespace buzz
                 std::fprintf(stderr, "%s\n%s\n", out.c_str(), outFrame.c_str());
                 if (csv)
                 {
-                    std::fprintf(csv, "%.2f,%llu", std::chrono::duration<double>(now - t0).count(),
-                                 static_cast<unsigned long long>(frames - lastFrames));
+                    std::fprintf(csv, "%.2f,%llu,%llu,%d", std::chrono::duration<double>(now - t0).count(),
+                                 static_cast<unsigned long long>(frames - lastFrames), static_cast<unsigned long long>(vbl - lastVblanks), spec);
                     for (hwcpipe_counter c : all)
                     {
                         bool ok = false;
@@ -164,6 +173,7 @@ namespace buzz
                     std::fflush(csv);
                 }
                 lastFrames = frames;
+                lastVblanks = vbl;
             }
         }
     }
