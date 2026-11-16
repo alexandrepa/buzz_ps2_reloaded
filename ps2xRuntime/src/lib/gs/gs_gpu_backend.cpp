@@ -8,6 +8,7 @@
 // the generation counters of the VRAM pages it was decoded from are unchanged (an upload bumps a page's generation
 // only when its content really changed: RenderWare re-uploads the same textures every frame).
 #include "runtime/gs/gs_gpu_backend.h"
+#include "gl_count.h"
 #include "runtime/gs/gs_rw_object.h"
 #include "../rw/rw_render.h"
 #include "../rw/draw_merge.h"
@@ -49,6 +50,11 @@ typedef void(GL_APIENTRYP PFNGLPROVOKINGVERTEXPROC)(GLenum mode);
 #include <thread>
 #include <pthread.h>
 #include <string>
+
+namespace
+{
+    bool mapUnsync(); // PS2X_GL_MAP_UNSYNC, defined with the public interface
+}
 #include <unordered_map>
 #include <vector>
 
@@ -121,6 +127,8 @@ namespace
     X(PFNGLBINDBUFFERPROC, BindBuffer)                                                                            \
     X(PFNGLBUFFERDATAPROC, BufferData)                                                                            \
     X(PFNGLBUFFERSUBDATAPROC, BufferSubData)                                                                      \
+    X(PFNGLMAPBUFFERRANGEPROC, MapBufferRange)                                                                    \
+    X(PFNGLUNMAPBUFFERPROC, UnmapBuffer)                                                                          \
     X(PFNGLGENVERTEXARRAYSPROC, GenVertexArrays)                                                                  \
     X(PFNGLBINDVERTEXARRAYPROC, BindVertexArray)                                                                  \
     X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer)                                                          \
@@ -181,7 +189,7 @@ using BuzzGetQueryObjectui64v = void (*)(GLuint, GLenum, uint64_t *);
         {
             bool ok = true;
 #define BUZZ_GL_LOAD(type, name)                                                                                  \
-    name = reinterpret_cast<type>(glProc("gl" #name));                                                            \
+    name = buzz::glcount::wrap<__COUNTER__>(reinterpret_cast<type>(glProc("gl" #name)), "gl" #name);             \
     if (!name)                                                                                                    \
     {                                                                                                             \
         std::fprintf(stderr, "[gs-gpu] missing gl" #name "\n");                                                   \
@@ -1051,7 +1059,7 @@ struct GSGpuBackend::Impl
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, nativeW, nativeH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            gl.BindFramebuffer(GL_FRAMEBUFFER, nativeFbo);
+            bindFbo(GL_FRAMEBUFFER, nativeFbo);
             gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, nativeTex, 0);
             currentTexture = 0;
         }
@@ -1063,7 +1071,7 @@ struct GSGpuBackend::Impl
         if (scale != 1u || scaleY != 1u)
         {
             bindNative(width, rows);
-            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, nativeFbo);
+            bindFbo(GL_DRAW_FRAMEBUFFER, nativeFbo);
             shadow.valid = false; // PS2X_GPU_LEAN: the draws set their state again
             gl.Disable(GL_SCISSOR_TEST);
             static const bool s_blit = std::getenv("PS2X_GS_PICK") && std::atoi(std::getenv("PS2X_GS_PICK")) == 0;
@@ -1071,7 +1079,7 @@ struct GSGpuBackend::Impl
             {
                 // pixel (scale - 1) / 2 of each block (the one radeonsi's blit takes: the reference captures keep
                 // their image), on every driver (PS2X_GS_PICK=0: the former nearest blit)
-                gl.BindFramebuffer(GL_FRAMEBUFFER, nativeFbo);
+                bindFbo(GL_FRAMEBUFFER, nativeFbo);
                 gl.Viewport(0, 0, static_cast<GLint>(width), static_cast<GLint>(rows));
                 gl.Disable(GL_BLEND);
                 gl.Disable(GL_DEPTH_TEST);
@@ -1095,7 +1103,7 @@ struct GSGpuBackend::Impl
                 gl.BlitFramebuffer(0, static_cast<GLint>(y0 * scaleY), static_cast<GLint>(width * scale),
                                    static_cast<GLint>((y0 + rows) * scaleY), 0, 0, static_cast<GLint>(width),
                                    static_cast<GLint>(rows), GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                gl.BindFramebuffer(GL_FRAMEBUFFER, nativeFbo);
+                bindFbo(GL_FRAMEBUFFER, nativeFbo);
             }
             y0 = 0u;
         }
@@ -1119,13 +1127,13 @@ struct GSGpuBackend::Impl
                          GL_UNSIGNED_BYTE, pixels);
         currentTexture = 0;
         bindFramebuffer(tex, 0);
-        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, nativeFbo);
+        bindFbo(GL_READ_FRAMEBUFFER, nativeFbo);
         shadow.valid = false; // PS2X_GPU_LEAN: the draws set their state again
         gl.Disable(GL_SCISSOR_TEST);
         gl.BlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(rows), 0, static_cast<GLint>(y0 * scaleY),
                            static_cast<GLint>(width * scale), static_cast<GLint>((y0 + rows) * scaleY), GL_COLOR_BUFFER_BIT,
                            GL_NEAREST);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        bindFbo(GL_FRAMEBUFFER, 0);
     }
     uint32_t currentLimitW = 1, currentLimitH = 1;
 
@@ -1326,7 +1334,7 @@ struct GSGpuBackend::Impl
                     ++idleFlushes;
                 }
             }
-            static const bool s_stats = std::getenv("PS2X_GS_GPU_STATS") != nullptr;
+            static const bool s_stats = std::getenv("PS2X_GS_GPU_STATS") != nullptr || buzz::glcount::enabled();
             if (s_stats)
             {
                 static auto s_last = std::chrono::steady_clock::now();
@@ -1355,6 +1363,7 @@ struct GSGpuBackend::Impl
                     upCount.clear();
                     std::fprintf(stderr, "[gs-gpu] causes over %.1f s:%s\n", sec, causes.c_str());
                     reportBreaks(frames);
+                    buzz::glcount::report(sec);
                     s_last = now;
                     s_busy = 0;
                 }
@@ -1389,6 +1398,7 @@ struct GSGpuBackend::Impl
 
     bool initGl()
     {
+        boundDraw = boundRead = ~0u; // a new context: nothing bound yet
         {
             std::unique_lock<std::mutex> lock(g_contextMutex);
             if (!contextReady())
@@ -2101,6 +2111,22 @@ struct GSGpuBackend::Impl
         return depths.back();
     }
 
+    // buzz-native: framebuffer bindings cached (PS2X_GL_FBO_CACHE=0 to bind always). On a tiler (Mali-G52 of the TCL
+    // TV) binding the framebuffer again, even the same one, ended the render pass at nearly every draw: 80 % of the
+    // GsGpu's time in glBindFramebuffer
+    GLuint boundDraw = ~0u, boundRead = ~0u;
+    void bindFbo(GLenum target, GLuint fbo)
+    {
+        static const bool s_cache = !(std::getenv("PS2X_GL_FBO_CACHE") && std::atoi(std::getenv("PS2X_GL_FBO_CACHE")) == 0);
+        const bool draw = target != GL_READ_FRAMEBUFFER, read = target != GL_DRAW_FRAMEBUFFER;
+        if (s_cache && (!draw || boundDraw == fbo) && (!read || boundRead == fbo))
+            return;
+        gl.BindFramebuffer(target, fbo);
+        if (draw)
+            boundDraw = fbo;
+        if (read)
+            boundRead = fbo;
+    }
     void bindFramebuffer(GLuint color, GLuint depth)
     {
         const uint64_t id = (static_cast<uint64_t>(color) << 32) | depth;
@@ -2109,7 +2135,7 @@ struct GSGpuBackend::Impl
         if (found == framebuffers.end())
         {
             gl.GenFramebuffers(1, &fbo);
-            gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+            bindFbo(GL_FRAMEBUFFER, fbo);
             gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
             if (depth)
                 gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
@@ -2121,7 +2147,7 @@ struct GSGpuBackend::Impl
         else
         {
             fbo = found->second;
-            gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+            bindFbo(GL_FRAMEBUFFER, fbo);
         }
     }
 
@@ -3299,7 +3325,19 @@ struct GSGpuBackend::Impl
                     gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(ringSize), nullptr, GL_STREAM_DRAW);
                     ringHead = 0;
                 }
-                gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(ringHead), static_cast<GLsizeiptr>(bytes), vertices.data());
+                // PS2X_GL_MAP_UNSYNC (default on Android): the part of the ring past ringHead is unused until the next
+                // orphaning, so it is written unsynchronised; glBufferSubData into a store the GPU still reads made the
+                // Mali-G52 driver copy the whole ring (62 % of the GsGpu's time on the TCL TV)
+                void *mapped = mapUnsync() ? gl.MapBufferRange(GL_ARRAY_BUFFER, static_cast<GLintptr>(ringHead), static_cast<GLsizeiptr>(bytes),
+                                                               GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT)
+                                           : nullptr;
+                if (mapped)
+                {
+                    std::memcpy(mapped, vertices.data(), bytes);
+                    gl.UnmapBuffer(GL_ARRAY_BUFFER);
+                }
+                else
+                    gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(ringHead), static_cast<GLsizeiptr>(bytes), vertices.data());
                 firstVertex = static_cast<GLint>(ringHead / sizeof(Vertex));
                 ringHead += bytes;
             }
@@ -3625,7 +3663,7 @@ struct GSGpuBackend::Impl
             depthPackW = w;
             depthPackH = h;
         }
-        gl.BindFramebuffer(GL_FRAMEBUFFER, depthPackFbo);
+        bindFbo(GL_FRAMEBUFFER, depthPackFbo);
         gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, depthPackTex, 0);
         gl.Viewport(0, 0, static_cast<GLint>(w), static_cast<GLint>(h));
         gl.Disable(GL_BLEND);
@@ -3807,13 +3845,13 @@ struct GSGpuBackend::Impl
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width * scale, height * scale, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
             currentTexture = 0;
-            gl.BindFramebuffer(GL_FRAMEBUFFER, presentFbo[i]);
+            bindFbo(GL_FRAMEBUFFER, presentFbo[i]);
             gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, presentTex[i], 0);
             presentW[i] = width * scale;
             presentH[i] = height * scale;
         }
         bindFramebuffer(rt->tex, 0);
-        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
+        bindFbo(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
         shadow.valid = false; // PS2X_GPU_LEAN: the draws set their state again
         gl.Disable(GL_SCISSOR_TEST);
         // Interlaced FRAME mode fields (half height): PS2X_GS_DEINTERLACE=0 line-doubles the field (bob, as the CPU
@@ -3833,7 +3871,7 @@ struct GSGpuBackend::Impl
                            fieldHalfLine != rt->halfLine && fieldW0 == fieldW && fieldH0 == fieldH;
         if (weave)
         {
-            gl.BindFramebuffer(GL_FRAMEBUFFER, presentFbo[i]);
+            bindFbo(GL_FRAMEBUFFER, presentFbo[i]);
             gl.Viewport(0, 0, static_cast<GLint>(width * scale), static_cast<GLint>(height * scale));
             gl.Disable(GL_BLEND);
             gl.Disable(GL_DEPTH_TEST);
@@ -3858,7 +3896,7 @@ struct GSGpuBackend::Impl
         else
         {
             bindFramebuffer(rt->tex, 0);
-            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
+            bindFbo(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
             gl.BlitFramebuffer(srcX, srcY, srcX + fieldW, srcY + fieldH, 0, 0, static_cast<GLint>(width * scale),
                                static_cast<GLint>(height * scale), GL_COLOR_BUFFER_BIT, GL_NEAREST);
         }
@@ -3877,20 +3915,20 @@ struct GSGpuBackend::Impl
                 gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fieldW, fieldH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
                 currentTexture = 0;
-                gl.BindFramebuffer(GL_FRAMEBUFFER, fieldFbo);
+                bindFbo(GL_FRAMEBUFFER, fieldFbo);
                 gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fieldTex, 0);
                 fieldW0 = fieldW;
                 fieldH0 = fieldH;
             }
             bindFramebuffer(rt->tex, 0);
-            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, fieldFbo);
+            bindFbo(GL_DRAW_FRAMEBUFFER, fieldFbo);
             gl.BlitFramebuffer(srcX, srcY, srcX + fieldW, srcY + fieldH, 0, 0, fieldW, fieldH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             fieldValid = true;
             fieldHalfLine = rt->halfLine;
         }
         else
             fieldValid = false;
-        gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        bindFbo(GL_FRAMEBUFFER, 0);
         frame.gpuFence = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         gl.Flush(); // the fence must reach the GPU before another context waits for it
         frame.gpuTexture = presentTex[i];
@@ -4139,6 +4177,95 @@ void GSGpuBackend::TextureFlush()
     command.kind = Impl::Command::Kind::TextureFlush;
     m->enqueue(std::move(command));
 }
+namespace
+{
+    bool mapUnsync() // vertex rings written by glMapBufferRange unsynchronised instead of glBufferSubData
+    {
+        static const bool on = []
+        {
+            const char *env = std::getenv("PS2X_GL_MAP_UNSYNC");
+#if defined(__ANDROID__)
+            return !env || std::atoi(env) != 0;
+#else
+            return env && std::atoi(env) != 0;
+#endif
+        }();
+        return on;
+    }
+}
+
+namespace buzz::glcount
+{
+    namespace
+    {
+        constexpr uint32_t kSlots = 256u;
+        const char *g_names[kSlots] = {};
+        std::atomic<uint64_t> g_calls[kSlots], g_ns[kSlots];
+        std::atomic<uint32_t> g_used{0};
+        std::mutex g_namesMutex;
+    }
+    bool enabled()
+    {
+        static const bool on = std::getenv("PS2X_GL_COUNT") && std::atoi(std::getenv("PS2X_GL_COUNT")) != 0;
+        return on;
+    }
+    uint32_t slot(const char *name)
+    {
+        std::lock_guard<std::mutex> lock(g_namesMutex);
+        const uint32_t used = g_used.load();
+        for (uint32_t i = 0; i < used; ++i)
+            if (std::strcmp(g_names[i], name) == 0)
+                return i;
+        if (used >= kSlots)
+            return kSlots - 1u;
+        g_names[used] = name;
+        g_used.store(used + 1u);
+        return used;
+    }
+    void add(uint32_t slot) { g_calls[slot].fetch_add(1, std::memory_order_relaxed); }
+    bool timed()
+    {
+        static const bool on = std::getenv("PS2X_GL_COUNT") && std::atoi(std::getenv("PS2X_GL_COUNT")) >= 2;
+        return on;
+    }
+    void addTime(uint32_t slot, uint64_t ns) { g_ns[slot].fetch_add(ns, std::memory_order_relaxed); }
+    void report(double seconds)
+    {
+        if (!enabled() || seconds <= 0.0)
+            return;
+        std::vector<std::pair<uint64_t, uint32_t>> rows;
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < g_used.load(); ++i)
+            if (const uint64_t n = g_calls[i].exchange(0, std::memory_order_relaxed))
+                rows.emplace_back(n, i), total += n;
+        std::sort(rows.rbegin(), rows.rend());
+        std::string out;
+        for (size_t k = 0; k < rows.size() && k < 24u; ++k)
+        {
+            char cell[96];
+            std::snprintf(cell, sizeof(cell), " %s=%.1f", g_names[rows[k].second], static_cast<double>(rows[k].first) / seconds);
+            out += cell;
+        }
+        std::fprintf(stderr, "[gl-count] calls per s (%.0f):%s\n", static_cast<double>(total) / seconds, out.c_str());
+        if (!timed())
+            return;
+        std::vector<std::pair<uint64_t, uint32_t>> times;
+        uint64_t totalNs = 0;
+        for (uint32_t i = 0; i < g_used.load(); ++i)
+            if (const uint64_t ns = g_ns[i].exchange(0, std::memory_order_relaxed))
+                times.emplace_back(ns, i), totalNs += ns;
+        std::sort(times.rbegin(), times.rend());
+        out.clear();
+        for (size_t k = 0; k < times.size() && k < 16u; ++k)
+        {
+            char cell[96];
+            std::snprintf(cell, sizeof(cell), " %s=%.2f", g_names[times[k].second], times[k].first / 1e7 / seconds);
+            out += cell;
+        }
+        std::fprintf(stderr, "[gl-count] %% of the time in GL (%.1f):%s\n", totalNs / 1e7 / seconds, out.c_str());
+    }
+}
+
 namespace
 {
     // buzz-native: presentation that never blocks the window's thread for long (PS2X_PRESENT_ASYNC, on by default on

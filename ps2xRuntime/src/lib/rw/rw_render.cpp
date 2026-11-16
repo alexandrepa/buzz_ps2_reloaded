@@ -6,6 +6,7 @@
 // transform feedback and reads the vertices back, so that the GPU backend draws them in the replayed GS target, in
 // stream order; in game, V5 links the same shader with the backend's fragment shader.
 #include "rw_render.h"
+#include "../gs/gl_count.h"
 
 #if defined(__ANDROID__)
 #include <EGL/egl.h>
@@ -108,7 +109,7 @@ namespace buzz::rwrender
             {
                 bool ok = true;
 #define RW_GL_LOAD(ret, name, args)                                                                               \
-    name = reinterpret_cast<ret(*) args>(glProc("gl" #name));                                                     \
+    name = buzz::glcount::wrap<__COUNTER__>(reinterpret_cast<ret(*) args>(glProc("gl" #name)), "gl" #name);      \
     if (!name)                                                                                                    \
     {                                                                                                             \
         std::fprintf(stderr, "[rwrender] missing gl" #name "\n");                                                 \
@@ -682,10 +683,32 @@ void main() { oColor = vec4(0.0); }
                 gl.BindVertexArray(0);
             }
             gl.BindBuffer(GL_ARRAY_BUFFER, r.vbo);
-            gl.BufferSubData(GL_ARRAY_BUFFER, r.used * stride, count * stride, data);
+            subData(r.used * stride, count * stride, data);
             const uint32_t first = r.used;
             r.used += count;
             return first;
+        }
+        // bytes written past what the GPU may still read (an arena's or a ring's free end): unsynchronised on Android
+        // (PS2X_GL_MAP_UNSYNC), where glBufferSubData into a store in use made the Mali driver copy the whole buffer
+        void subData(GLintptr at, GLsizeiptr bytes, const void *data)
+        {
+            static const bool s_map = []
+            {
+                const char *env = std::getenv("PS2X_GL_MAP_UNSYNC");
+#if defined(__ANDROID__)
+                return !env || std::atoi(env) != 0;
+#else
+                return env && std::atoi(env) != 0;
+#endif
+            }();
+            if (s_map)
+                if (void *p = gl.MapBufferRange(GL_ARRAY_BUFFER, at, bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT))
+                {
+                    std::memcpy(p, data, static_cast<size_t>(bytes));
+                    gl.UnmapBuffer(GL_ARRAY_BUFFER);
+                    return;
+                }
+            gl.BufferSubData(GL_ARRAY_BUFFER, at, bytes, data);
         }
         // a streamed skinned mesh in the ring of arena 2 (orphaned when full: such a mesh is drawn at once, never in a run)
         uint32_t ringAppend(const float *data, uint32_t count)
@@ -709,7 +732,7 @@ void main() { oColor = vec4(0.0); }
                 gl.BufferData(GL_ARRAY_BUFFER, r.cap * stride, nullptr, GL_STREAM_DRAW);
                 r.used = 0;
             }
-            gl.BufferSubData(GL_ARRAY_BUFFER, r.used * stride, count * stride, data);
+            subData(r.used * stride, count * stride, data);
             const uint32_t first = r.used;
             r.used += count;
             return first;
