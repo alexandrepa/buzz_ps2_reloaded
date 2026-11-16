@@ -2230,6 +2230,7 @@ struct GSGpuBackend::Impl
         rt.fbw = std::max<uint32_t>(fbw, 1u);
         rt.psm = psm;
         rt.width = std::min<uint32_t>(rt.fbw * 64u, 2048u);
+        rt.height = rtRows(rt.height);
         gl.GenTextures(1, &rt.tex);
         gl.BindTexture(GL_TEXTURE_2D, rt.tex);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -2244,6 +2245,13 @@ struct GSGpuBackend::Impl
         return targets.back();
     }
 
+    // PS2X_GS_RT_ROWS=N (measurement only, wrong picture where the game draws lower): targets of N rows instead of
+    // 1024, to see what a tiler pays for the rows of a target no frame shows
+    static uint32_t rtRows(uint32_t rows)
+    {
+        static const int s_rows = std::getenv("PS2X_GS_RT_ROWS") ? std::atoi(std::getenv("PS2X_GS_RT_ROWS")) : 0;
+        return s_rows > 0 ? std::min<uint32_t>(rows, static_cast<uint32_t>(s_rows)) : rows;
+    }
     DepthTarget &depthTarget(uint32_t zbp, uint32_t fbw, uint8_t psm)
     {
         for (DepthTarget &d : depths)
@@ -2254,6 +2262,7 @@ struct GSGpuBackend::Impl
         d.fbw = std::max<uint32_t>(fbw, 1u);
         d.psm = psm;
         d.width = std::min<uint32_t>(d.fbw * 64u, 2048u);
+        d.height = rtRows(d.height);
         std::vector<uint32_t> raw(static_cast<size_t>(d.width) * d.height);
         cpu.ReadRect(psm, GSInternal::framePageBaseToBlock(zbp), d.fbw, 0, 0, d.width, d.height, raw.data());
         std::vector<float> depth(raw.size() * scale * scaleY);
@@ -2266,7 +2275,18 @@ struct GSGpuBackend::Impl
         gl.BindTexture(GL_TEXTURE_2D, d.tex);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, d.width * scale, d.height * scaleY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
+        // PS2X_GS_DEPTH24=1 (measurement only, inexact for 32-bit Z): a 24-bit integer depth buffer instead of the
+        // 32-bit float one, which a mobile GPU may test and store at a lower rate
+        static const bool s_depth24 = std::getenv("PS2X_GS_DEPTH24") && std::atoi(std::getenv("PS2X_GS_DEPTH24")) != 0;
+        if (s_depth24)
+        {
+            std::vector<uint32_t> ints(depth.size());
+            for (size_t i = 0; i < depth.size(); ++i)
+                ints[i] = static_cast<uint32_t>(std::min(1.0, static_cast<double>(depth[i])) * 4294967295.0);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, d.width * scale, d.height * scaleY, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, ints.data());
+        }
+        else
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, d.width * scale, d.height * scaleY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
         currentTexture = 0;
         depths.push_back(d);
         return depths.back();
