@@ -3,17 +3,22 @@
 // A thread samples every second: one "[mali]" line (per second, then per game frame) on stderr (logcat), and every
 // counter the GPU supports, one row per second, in <files>/mali.csv (descriptions and units in the header).
 // The counters are global to the GPU (other processes count too); values are deltas since the previous sample.
+// The CSV also carries the A/B states in use (spec, fps30) and the CPU of the main runtime threads (% of one core).
 #include <hwcpipe/counter_database.hpp>
 #include <hwcpipe/gpu.hpp>
 #include <hwcpipe/sampler.hpp>
 
 #include <pthread.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,6 +27,7 @@ namespace buzz
 {
     extern std::atomic<uint64_t> g_gsFinishCount;
     extern std::atomic<int> g_gsSpecActive;        // gs_gpu_backend.cpp, PS2X_GS_SPEC(_AB)
+    extern std::atomic<int> g_fps30Active;         // ps2_runtime.cpp, PS2X_FPS30(_AB)
     extern const std::atomic<uint64_t> *g_gsVsyncTick; // gs_cpu_backend.cpp
 
     namespace
@@ -72,6 +78,34 @@ namespace buzz
             {MaliFragQueueWaitRdCy, "fragq-wait-rd-cy"},
         };
 
+        // CPU ticks (utime + stime) of these threads, summed by name, from /proc/self/task
+        const char *const kThreads[] = {"GsGpu", "VuWorker", "GameThread", "GsFeeder"};
+
+        void threadTicks(uint64_t (&ticks)[std::size(kThreads)])
+        {
+            std::fill(std::begin(ticks), std::end(ticks), 0ull);
+            for (const auto &task : std::filesystem::directory_iterator("/proc/self/task"))
+            {
+                FILE *f = std::fopen((task.path() / "stat").c_str(), "r");
+                if (!f)
+                    continue;
+                char buf[512];
+                const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+                std::fclose(f);
+                buf[n] = 0;
+                const char *open = std::strchr(buf, '('), *close = std::strrchr(buf, ')');
+                if (!open || !close)
+                    continue;
+                const std::string name(open + 1, close);
+                unsigned long long utime = 0, stime = 0;
+                if (std::sscanf(close + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) != 2)
+                    continue;
+                for (size_t i = 0; i < std::size(kThreads); ++i)
+                    if (name == kThreads[i])
+                        ticks[i] += utime + stime;
+            }
+        }
+
         double value(const hwcpipe::sampler<> &sampler, hwcpipe_counter id, bool &ok)
         {
             hwcpipe::counter_sample sample;
@@ -94,7 +128,9 @@ namespace buzz
             hwcpipe::counter_database db;
             hwcpipe::sampler_config config(gpu);
             std::vector<hwcpipe_counter> all;
-            std::string header = "t_s,game_frames,vblanks,spec";
+            std::string header = "t_s,game_frames,vblanks,spec,fps30";
+            for (const char *t : kThreads)
+                header += std::string(",cpu_") + t;
             for (hwcpipe_counter c : db.counters_for_gpu(gpu))
             {
                 hwcpipe::counter_metadata meta{};
@@ -132,6 +168,9 @@ namespace buzz
             uint64_t lastFrames = g_gsFinishCount.load(std::memory_order_relaxed);
             const auto vblanks = [] { return g_gsVsyncTick ? g_gsVsyncTick->load(std::memory_order_relaxed) : 0ull; };
             uint64_t lastVblanks = vblanks();
+            const double tickHz = static_cast<double>(sysconf(_SC_CLK_TCK));
+            uint64_t lastTicks[std::size(kThreads)], ticks[std::size(kThreads)];
+            threadTicks(lastTicks);
             for (;;)
             {
                 std::this_thread::sleep_until(last + std::chrono::seconds(1));
@@ -162,8 +201,13 @@ namespace buzz
                 std::fprintf(stderr, "%s\n%s\n", out.c_str(), outFrame.c_str());
                 if (csv)
                 {
-                    std::fprintf(csv, "%.2f,%llu,%llu,%d", std::chrono::duration<double>(now - t0).count(),
-                                 static_cast<unsigned long long>(frames - lastFrames), static_cast<unsigned long long>(vbl - lastVblanks), spec);
+                    std::fprintf(csv, "%.2f,%llu,%llu,%d,%d", std::chrono::duration<double>(now - t0).count(),
+                                 static_cast<unsigned long long>(frames - lastFrames), static_cast<unsigned long long>(vbl - lastVblanks), spec,
+                                 g_fps30Active.load(std::memory_order_relaxed));
+                    threadTicks(ticks);
+                    for (size_t i = 0; i < std::size(kThreads); ++i)
+                        std::fprintf(csv, ",%.1f", 100.0 * static_cast<double>(ticks[i] - lastTicks[i]) / tickHz / seconds);
+                    std::copy(std::begin(ticks), std::end(ticks), std::begin(lastTicks));
                     for (hwcpipe_counter c : all)
                     {
                         bool ok = false;

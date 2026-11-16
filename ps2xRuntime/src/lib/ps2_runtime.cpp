@@ -402,6 +402,7 @@ namespace
 //   vucap <prefix> [n]  VU + GS capture (prefix.vu, prefix.gs; tools/rwcap/vureplay)  -> ok; `vucap` alone: none|busy|done
 //   rwcap <prefix> [n]  RenderWare calls + RDRAM of n images, VU + GS of the same interval (PS2X_RWTRACE=1;
 //                       tools/rwcap/rwtrace) -> ok|off; `rwcap` alone: none|busy|done|off
+namespace buzz { std::atomic<int> g_fps30Active{-1}; } // PS2X_FPS30: 30 images per second in use (ps2_mali_counters.cpp), -1 never on
 namespace buzz { extern std::atomic<uint32_t> g_controlButtons; extern std::atomic<uint32_t> g_pcTraceArm;
                  void armGsCapture(const std::string &path, uint32_t frames, uint64_t tick); int gsCaptureStatus(); }
 namespace
@@ -3380,13 +3381,23 @@ namespace
     // only flips once its VBlank count reaches _rwDMAMinVsyncCnt (gp - 0x78c4, a byte the game leaves at 0):
     // 2 makes every rendered frame last two VBlanks, so two logic passes fit in each.
     constexpr uint32_t kRwDmaMinVsyncCnt = 0x00517BF0u - 0x78C4u;
+    // PS2X_FPS30_AB=N (measurement): 30 then 60 images per second alternately, N seconds each, within one scene;
+    // the state in use goes to buzz::g_fps30Active (fps30 column of PS2X_MALI_COUNTERS)
     PS2Runtime::RecompiledFunction g_fps30Begin = nullptr, g_fps30End = nullptr;
     bool g_fps30Skip = false;
+    int g_fps30AbSeconds = 0;
 
     void buzzFps30BeginRender(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        rdram[kRwDmaMinVsyncCnt] = 2u;
-        g_fps30Skip = !g_fps30Skip;
+        bool on = true;
+        if (g_fps30AbSeconds > 0)
+        {
+            static const auto s_start = std::chrono::steady_clock::now();
+            on = (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - s_start).count() / g_fps30AbSeconds) % 2 != 0;
+        }
+        buzz::g_fps30Active.store(on ? 1 : 0, std::memory_order_relaxed);
+        rdram[kRwDmaMinVsyncCnt] = on ? 2u : 0u;
+        g_fps30Skip = on && !g_fps30Skip;
         if (g_fps30Skip)
             ctx->pc = getRegU32(ctx, 31);
         else
@@ -3408,7 +3419,8 @@ namespace
         if (!ntsc || std::atoi(ntsc) != 0)
             runtime.replaceFunction(0x0023AAF8u, &buzzSetDisplayType);
         const char *fps30 = std::getenv("PS2X_FPS30");
-        if (fps30 && std::atoi(fps30) != 0 && (!ntsc || std::atoi(ntsc) != 0))
+        g_fps30AbSeconds = std::getenv("PS2X_FPS30_AB") ? std::max(0, std::atoi(std::getenv("PS2X_FPS30_AB"))) : 0;
+        if (((fps30 && std::atoi(fps30) != 0) || g_fps30AbSeconds > 0) && (!ntsc || std::atoi(ntsc) != 0))
         {
             g_fps30Begin = runtime.lookupFunction(0x0023AB18u);
             g_fps30End = runtime.lookupFunction(0x0023AC00u);
