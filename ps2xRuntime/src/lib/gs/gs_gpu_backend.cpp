@@ -199,6 +199,8 @@ using BuzzGetQueryObjectui64v = void (*)(GLuint, GLenum, uint64_t *);
 #undef BUZZ_GL_LOAD
 #define BUZZ_GL_LOAD_OPTIONAL(type, name) name = reinterpret_cast<type>(glProc("gl" #name));
             BUZZ_GL_OPTIONAL_FUNCS(BUZZ_GL_LOAD_OPTIONAL)
+            if (!GetQueryObjectui64v) // GLES: EXT_disjoint_timer_query (PS2X_GS_GPU_TIMER)
+                GetQueryObjectui64v = buzz::glcount::wrap<__COUNTER__>(reinterpret_cast<BuzzGetQueryObjectui64v>(glProc("glGetQueryObjectui64vEXT")), "glGetQueryObjectui64vEXT");
 #undef BUZZ_GL_LOAD_OPTIONAL
             return ok;
         }
@@ -751,17 +753,73 @@ struct GSGpuBackend::Impl
     };
     DrawKey key{};
     bool haveKey = false;
-    std::array<GLuint, 256> timerQueries{}; // buzz::g_gsGpuTimer: a ring of queries, [timerDone, timerNext) pending
+    std::array<GLuint, 4096> timerQueries{}; // buzz::g_gsGpuTimer: a ring of queries, [timerDone, timerNext) pending (a mobile GPU runs far behind)
     uint64_t timerNext = 0, timerDone = 0;
+    // PS2X_GS_GPU_TIMER=1 (GLES too, by EXT_disjoint_timer_query): the GPU time of each draw filed by its kind (batch,
+    // object, run of objects) and state (texture, blending, alpha test, destination alpha test), "[gs-gpu] gpu time" with
+    // the per-second statistics. On a tiler the queries split the work, so the shares are what to read, not the sum
+    std::array<uint8_t, 4096> timerCat{};
+    std::array<uint32_t, 4096> timerPixels{};
+    std::array<uint64_t, 64> catNs{}, catDraws{}, catPixels{};
+    static bool gpuTimerEnv()
+    {
+        static const bool on = std::getenv("PS2X_GS_GPU_TIMER") && std::atoi(std::getenv("PS2X_GS_GPU_TIMER")) != 0;
+        return on;
+    }
+    uint64_t timerDropped = 0;
     void collectTimers(uint64_t upTo)
     {
         for (; timerDone < upTo; ++timerDone)
         {
             uint64_t ns = 0;
-            gl.GetQueryObjectui64v(timerQueries[timerDone % timerQueries.size()], 0x8866, &ns); // GL_QUERY_RESULT
+            const size_t slot = timerDone % timerQueries.size();
+            if (es)
+            {
+                // never wait: Mali gives no result before the render pass is submitted, and blocked here for good
+                uint64_t available = 0;
+                gl.GetQueryObjectui64v(timerQueries[slot], 0x8867, &available); // GL_QUERY_RESULT_AVAILABLE
+                if (!available)
+                {
+                    if (timerNext - timerDone < timerQueries.size())
+                        break; // kept for a later collection
+                    ++timerDropped; // the ring is full: this draw's time is lost
+                    continue;
+                }
+            }
+            gl.GetQueryObjectui64v(timerQueries[slot], 0x8866, &ns); // GL_QUERY_RESULT
             buzz::g_gsGpuTimeNs.fetch_add(ns, std::memory_order_relaxed);
             buzz::g_gsGpuTimeStretches.fetch_add(1u, std::memory_order_relaxed);
+            catNs[timerCat[slot]] += ns;
+            ++catDraws[timerCat[slot]];
+            catPixels[timerCat[slot]] += timerPixels[slot];
         }
+    }
+    void reportGpuTime(double sec)
+    {
+        if (!gpuTimerEnv())
+            return;
+        uint64_t total = 0;
+        std::vector<std::pair<uint64_t, size_t>> rows;
+        for (size_t c = 0; c < catNs.size(); ++c)
+            if (catNs[c])
+                rows.emplace_back(catNs[c], c), total += catNs[c];
+        std::sort(rows.rbegin(), rows.rend());
+        static const char *kKinds[4] = {"batch", "object", "run", "?"};
+        std::string out;
+        for (size_t k = 0; k < rows.size() && k < 10u; ++k)
+        {
+            const size_t c = rows[k].second;
+            char cell[160];
+            std::snprintf(cell, sizeof(cell), " %s%s%s%s%s=%.1fms/s(%.0f%%,%.0f draws/s,%.1f ns/px)", kKinds[c >> 4], c & 8 ? "+tex" : "",
+                          c & 4 ? "+blend" : "", c & 2 ? "+atest" : "", c & 1 ? "+date" : "", catNs[c] / 1e6 / sec, 100.0 * catNs[c] / total,
+                          catDraws[c] / sec, catPixels[c] ? static_cast<double>(catNs[c]) / catPixels[c] : 0.0);
+            out += cell;
+        }
+        std::fprintf(stderr, "[gs-gpu] gpu time %.1f ms/s (%llu draws not timed):%s\n", total / 1e6 / sec, (unsigned long long)timerDropped, out.c_str());
+        timerDropped = 0;
+        catNs.fill(0);
+        catDraws.fill(0);
+        catPixels.fill(0);
     }
     // buzz-native: what ended each draw (PS2X_GS_GPU_STATS, "[gs-gpu] breaks" per frame); a key change is filed under
     // the first differing group, and counted again under "only" when no other group differs
@@ -1334,7 +1392,7 @@ struct GSGpuBackend::Impl
                     ++idleFlushes;
                 }
             }
-            static const bool s_stats = std::getenv("PS2X_GS_GPU_STATS") != nullptr || buzz::glcount::enabled();
+            static const bool s_stats = std::getenv("PS2X_GS_GPU_STATS") != nullptr || buzz::glcount::enabled() || gpuTimerEnv();
             if (s_stats)
             {
                 static auto s_last = std::chrono::steady_clock::now();
@@ -1364,6 +1422,7 @@ struct GSGpuBackend::Impl
                     std::fprintf(stderr, "[gs-gpu] causes over %.1f s:%s\n", sec, causes.c_str());
                     reportBreaks(frames);
                     buzz::glcount::report(sec);
+                    reportGpuTime(sec);
                     s_last = now;
                     s_busy = 0;
                 }
@@ -2866,6 +2925,12 @@ struct GSGpuBackend::Impl
     }
     void shadowScissor(GLint x, GLint y, GLint w, GLint h)
     {
+        // PS2X_GS_GPU_TINY=N (measurement only, wrong picture): from N seconds after the first draw (1: at once), every
+        // draw cut to 16 x 16 pixels: what the GPU costs without its fragments (vertices, draws, passes)
+        static const int s_tiny = std::getenv("PS2X_GS_GPU_TINY") ? std::atoi(std::getenv("PS2X_GS_GPU_TINY")) : 0;
+        static const auto s_start = std::chrono::steady_clock::now();
+        if (s_tiny && (s_tiny == 1 || std::chrono::steady_clock::now() - s_start >= std::chrono::seconds(s_tiny)))
+            w = std::min<GLint>(w, 16), h = std::min<GLint>(h, 16);
         if (!lean || !shadow.valid || shadow.scissor[0] != x || shadow.scissor[1] != y || shadow.scissor[2] != w || shadow.scissor[3] != h)
             gl.Scissor(x, y, w, h);
         shadow.scissor[0] = x, shadow.scissor[1] = y, shadow.scissor[2] = w, shadow.scissor[3] = h;
@@ -3131,7 +3196,7 @@ struct GSGpuBackend::Impl
     // the current key's state, then the batch's vertices or the object
     void execute(const ObjectDraw *object)
     {
-        const bool timed = buzz::g_gsGpuTimer.load(std::memory_order_relaxed) && !es && gl.GetQueryObjectui64v;
+        const bool timed = (buzz::g_gsGpuTimer.load(std::memory_order_relaxed) && !es || gpuTimerEnv()) && gl.GetQueryObjectui64v;
         if (timed)
         {
             if (!timerQueries[0])
@@ -3158,6 +3223,14 @@ struct GSGpuBackend::Impl
         if (timed)
         {
             gl.EndQuery(0x88BF);
+            const size_t slot = timerNext % timerQueries.size();
+            const DrawKey &k = key;
+            const uint32_t kind = !object ? 0u : (object->run >= 0 && objects->runSize(object->run) > 1u) ? 2u : 1u;
+            timerCat[slot] = static_cast<uint8_t>(kind << 4 | (k.tme ? 8u : 0u) | (k.abe ? 4u : 0u) | ((k.test & 1u) ? 2u : 0u) |
+                                                  (((k.test >> 14) & 1u) ? 1u : 0u));
+            timerPixels[slot] = lastCovered.x1 > lastCovered.x0 && lastCovered.y1 > lastCovered.y0
+                                    ? static_cast<uint32_t>((lastCovered.x1 - lastCovered.x0) * (lastCovered.y1 - lastCovered.y0))
+                                    : 0u;
             ++timerNext;
         }
     }
