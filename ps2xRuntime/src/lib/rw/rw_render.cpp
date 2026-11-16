@@ -439,6 +439,16 @@ void main() { oColor = vec4(0.0); }
         };
         Locations loc{}, drawLoc{}, runLoc{}; // transform feedback program, draw program, run program (PS2X_GPU_MERGE=3)
         GLuint drawProgram = 0, runProgram = 0;
+        // PS2X_GS_SPEC=2: the draw and run programs linked with other fragment shaders (the backend's, specialised for a
+        // state); 0 is initDraw's. The bound object's vertex uniforms go to the selected one's program at draw()
+        struct Variant
+        {
+            GLuint draw = 0, run = 0;
+            Locations drawLoc{}, runLoc{};
+        };
+        std::vector<Variant> variants;
+        size_t selected = 0;
+        bool drawEs = false;
         bool loaded = false;
         std::unordered_map<uint64_t, Mesh> meshes;
         uint64_t meshBytes = 0;
@@ -575,10 +585,36 @@ void main() { oColor = vec4(0.0); }
                     runLoc = locations(runProgram);
                 std::fprintf(stderr, "[rwrender] runs of tokens in one draw (PS2X_GPU_MERGE=3): %s\n", runProgram ? "yes" : "no");
             }
+            drawEs = es;
+            variants.assign(1, Variant{drawProgram, runProgram, drawLoc, runLoc});
+            selected = 0;
             rwobj::g_gpuNear.store(drawProgram ? clipDistance : 0);
             static const char *kLevels[] = {"no", "when every w >= 1 (GLES)", "yes"};
             std::fprintf(stderr, "[rwrender] w planes cut by the GPU (gl_ClipDistance): %s\n", kLevels[drawProgram ? clipDistance : 0]);
             return drawProgram;
+        }
+
+        int addVariant(const std::string &fragment)
+        {
+            if (!drawProgram)
+                return -1;
+            Variant v;
+            v.draw = link(compile(GL_VERTEX_SHADER, vertexShader(drawEs, false, clipDistance)), compile(GL_FRAGMENT_SHADER, fragment));
+            if (!v.draw)
+                return -1;
+            v.drawLoc = locations(v.draw);
+            if (runProgram)
+            {
+                v.run = link(compile(GL_VERTEX_SHADER, vertexShader(drawEs, false, clipDistance, true)), compile(GL_FRAGMENT_SHADER, fragment));
+                if (!v.run)
+                {
+                    gl.DeleteProgram(v.draw);
+                    return -1;
+                }
+                v.runLoc = locations(v.run);
+            }
+            variants.push_back(v);
+            return static_cast<int>(variants.size() - 1u);
         }
 
         bool init(bool es)
@@ -1123,12 +1159,59 @@ void main() { oColor = vec4(0.0); }
                     clip ? gl.Enable(plane) : gl.Disable(plane);
             clipEnabled = clip;
         }
+        // what bindMesh / bindRun bound: its program uniforms, given by draw() to the selected variant's program
+        struct Bound
+        {
+            const uint8_t *packet = nullptr;
+            const rwobj::RwObjectHeader *h = nullptr;
+            int run = -1;
+            float target[4] = {};
+            float zScale = 0.0f;
+            GLuint appliedTo = 0;
+        } bound;
+        void bindUniforms(const uint8_t *packet, const rwobj::RwObjectHeader *h, int run, const float target[4], float zScale)
+        {
+            bound.packet = packet, bound.h = h, bound.run = run;
+            std::memcpy(bound.target, target, sizeof(bound.target));
+            bound.zScale = zScale;
+            bound.appliedTo = 0;
+        }
+        void applyUniforms()
+        {
+            const Variant &v = variants[selected];
+            const GLuint p = runDrawing ? v.run : v.draw;
+            if (p == bound.appliedTo)
+                return;
+            const Locations &l = runDrawing ? v.runLoc : v.drawLoc;
+            gl.UseProgram(p);
+            bound.appliedTo = p;
+            if (!runDrawing)
+                uniforms(bound.packet, *bound.h, l);
+            else
+            {
+                const Run &run = runs[bound.run];
+                gl.Uniform1i(l.runCount, static_cast<GLint>(runSlots.size()));
+                if (!run.lights.empty())
+                {
+                    GLint types[kMaxLights];
+                    float colour[kMaxLights][4], vec[kMaxLights][4];
+                    for (size_t i = 0; i < run.lights.size(); ++i)
+                    {
+                        types[i] = static_cast<GLint>(run.lights[i].type);
+                        std::memcpy(colour[i], run.lights[i].colour, 16), std::memcpy(vec[i], run.lights[i].vec, 16);
+                    }
+                    const GLsizei n = static_cast<GLsizei>(run.lights.size());
+                    gl.Uniform1iv(l.type, n, types);
+                    gl.Uniform4fv(l.colour, n, &colour[0][0]);
+                    gl.Uniform4fv(l.vec, n, &vec[0][0]);
+                }
+            }
+            gl.Uniform4fv(l.target, 1, bound.target);
+            gl.Uniform1f(l.zScale, bound.zScale);
+        }
         uint32_t bindMesh(const uint8_t *packet, const rwobj::RwObjectHeader &h, const Mesh &mesh, const float target[4], float zScale)
         {
-            gl.UseProgram(drawProgram);
-            uniforms(packet, h, drawLoc);
-            gl.Uniform4fv(drawLoc.target, 1, target);
-            gl.Uniform1f(drawLoc.zScale, zScale);
+            bindUniforms(packet, &h, -1, target, zScale);
             setClip((h.flags & (rwobj::FNear | rwobj::FXdCull)) != 0u);
             gl.BindVertexArray(vaoOf(mesh));
             drawFirst = static_cast<GLint>(mesh.first);
@@ -1147,6 +1230,7 @@ void main() { oColor = vec4(0.0); }
         bool runDrawing = false;
         void draw(GLenum mode, GLsizei count)
         {
+            applyUniforms();
             if (runDrawing)
                 gl.DrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, reinterpret_cast<const void *>(runIndexOffset));
             else
@@ -1310,29 +1394,12 @@ void main() { oColor = vec4(0.0); }
                 vertices += h.nVerts;
             }
             std::sort(runSlots.begin(), runSlots.end(), [](const RunSlot &a, const RunSlot &b) { return a.info2[0] < b.info2[0]; });
-            gl.UseProgram(runProgram);
             const GLintptr slots = ringWrite(runUbo, GL_UNIFORM_BUFFER, runUboHead, runSlots.data(),
                                              static_cast<GLsizeiptr>(runSlots.size() * sizeof(RunSlot)), paletteAlign,
                                              static_cast<GLsizeiptr>(kRunSlots * sizeof(RunSlot)));
             gl.BindBufferRange(GL_UNIFORM_BUFFER, kRunBinding, runUbo, slots, static_cast<GLsizeiptr>(kRunSlots * sizeof(RunSlot)));
-            gl.Uniform1i(runLoc.runCount, static_cast<GLint>(runSlots.size()));
             bindPalette(run.bones.empty() ? nullptr : run.bones.data(), static_cast<uint32_t>(run.bones.size()));
-            if (!run.lights.empty())
-            {
-                GLint types[kMaxLights];
-                float colour[kMaxLights][4], vec[kMaxLights][4];
-                for (size_t i = 0; i < run.lights.size(); ++i)
-                {
-                    types[i] = static_cast<GLint>(run.lights[i].type);
-                    std::memcpy(colour[i], run.lights[i].colour, 16), std::memcpy(vec[i], run.lights[i].vec, 16);
-                }
-                const GLsizei n = static_cast<GLsizei>(run.lights.size());
-                gl.Uniform1iv(runLoc.type, n, types);
-                gl.Uniform4fv(runLoc.colour, n, &colour[0][0]);
-                gl.Uniform4fv(runLoc.vec, n, &vec[0][0]);
-            }
-            gl.Uniform4fv(runLoc.target, 1, target);
-            gl.Uniform1f(runLoc.zScale, zScale);
+            bindUniforms(nullptr, nullptr, ri, target, zScale);
             setClip(clip);
             gl.BindVertexArray(arenas[run.members[0].mesh.arena].vao);
             runIndexOffset = ringWrite(runIbo, GL_ELEMENT_ARRAY_BUFFER, runIboHead, runIndices.data(),
@@ -1363,6 +1430,10 @@ void main() { oColor = vec4(0.0); }
                     m->gl.DeleteBuffers(1, b), *b = 0;
             if (m->runProgram)
                 m->gl.DeleteProgram(m->runProgram), m->runProgram = 0;
+            for (size_t i = 1; i < m->variants.size(); ++i)
+                for (GLuint p : {m->variants[i].draw, m->variants[i].run})
+                    if (p)
+                        m->gl.DeleteProgram(p);
         }
         if (m->ready)
         {
@@ -1407,6 +1478,12 @@ void main() { oColor = vec4(0.0); }
     uint32_t ObjectRenderer::bindRun(int run, const float target[4], float zScale, uint32_t &mode) { return m->bindRun(run, target, zScale, mode); }
     void ObjectRenderer::runClear(int run) { m->runClear(run); }
     uint32_t ObjectRenderer::runProgram() const { return m->runProgram; }
+    int ObjectRenderer::addVariant(const std::string &fragment) { return m->addVariant(fragment); }
+    uint32_t ObjectRenderer::variantProgram(int v, bool run) const
+    {
+        return v >= 0 && static_cast<size_t>(v) < m->variants.size() ? (run ? m->variants[v].run : m->variants[v].draw) : 0u;
+    }
+    void ObjectRenderer::select(int v) { m->selected = v >= 0 && static_cast<size_t>(v) < m->variants.size() ? static_cast<size_t>(v) : 0u; }
     void ObjectRenderer::runStats(uint64_t &draws, uint64_t &tokens) const { draws = m->runDraws, tokens = m->runTokens; }
     const MeshBounds *ObjectRenderer::skinnedBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h)
     {

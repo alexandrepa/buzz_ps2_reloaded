@@ -70,6 +70,12 @@ namespace buzz::rwrender
         void runClear(int run);
         void runStats(uint64_t &draws, uint64_t &tokens) const;
         uint32_t runProgram() const; // the run variant of initDraw's program (0: none, PS2X_GPU_MERGE < 3)
+        // PS2X_GS_SPEC=2: the draw and run programs linked with another fragment shader (whole source), as variant
+        // v >= 1 (-1: failed); variantProgram(0, …) is initDraw's. select(v): the variant draw() uses from now on (the
+        // bound object's vertex uniforms are given to its program then; the backend sets the fragment uniforms)
+        int addVariant(const std::string &fragment);
+        uint32_t variantProgram(int v, bool run) const;
+        void select(int v);
         // the extent prepare() gives for a skinned token (FSkin): its mesh's through the bones (nullptr if not one)
         const MeshBounds *skinnedBounds(const uint8_t *packet, const rwobj::RwObjectHeader &h);
         const Stats &stats() const;

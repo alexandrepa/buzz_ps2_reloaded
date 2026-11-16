@@ -746,16 +746,20 @@ struct GSGpuBackend::Impl
     static constexpr size_t kUniformFields = sizeof(Uniforms) / sizeof(GLint);
     static_assert(kUniformFields <= 32, "Recorded array too small");
     // PS2X_GS_SPEC=1 (step P): batches drawn with a fragment shader compiled for their state, whose state uniforms are
-    // constants (no discard where neither DATE nor the alpha test pass needs one, no branch on the state)
-    bool specOn = false;
-    int specAbSeconds = 0;
+    // constants (no discard where neither DATE nor the alpha test pass needs one, no branch on the state); =2: the
+    // RenderWare objects too (rw_render's variants: its vertex stage linked with the specialised fragment shader)
+    int specLevel = 0, specWanted = 0;
+    int specAbSeconds = 0, specAbFrom = 0; // PS2X_GS_SPEC_AB=N: specWanted and specAbFrom alternately, N seconds each
+    std::unordered_map<uint32_t, int> objectVariants; // state key: rw_render variant (-1: failed)
     Uniforms recU{}; // field i at location i: what the batch's uniforms are recorded under
     struct SpecProgram
     {
-        GLuint program = 0;
+        GLuint program = 0; // an object's or a run's: rw_render's (variant)
         Uniforms u{};
         UniformCache cache;
+        int variant = 0;
     };
+    uint64_t specObjectDraws = 0, generalObjectDraws = 0; // PS2X_GS_SPEC=2: object passes drawn specialised, or not
     std::unordered_map<uint32_t, std::unique_ptr<SpecProgram>> specPrograms;
     GLuint specBound = 0;
     uint64_t specLinkFailures = 0;
@@ -1703,19 +1707,23 @@ struct GSGpuBackend::Impl
         gl.Uniform1i(u.tex, 0);
         gl.Uniform1i(u.dest, 1);
         {
-            const char *env = std::getenv("PS2X_GS_SPEC"); // default on Android (Mali-G52: +22 % VBlank in a round), off elsewhere
+            // default 2 on Android (Mali-G52, a round: batches +22 % VBlank, then objects -31 % GPU cycles), off elsewhere
+            const char *env = std::getenv("PS2X_GS_SPEC");
 #if defined(__ANDROID__)
-            specOn = !env || std::atoi(env) != 0;
+            specWanted = env ? std::clamp(std::atoi(env), 0, 2) : 2;
 #else
-            specOn = env && std::atoi(env) != 0;
+            specWanted = env ? std::clamp(std::atoi(env), 0, 2) : 0;
 #endif
         }
         specAbSeconds = std::getenv("PS2X_GS_SPEC_AB") ? std::max(0, std::atoi(std::getenv("PS2X_GS_SPEC_AB"))) : 0;
-        specOn = specOn || specAbSeconds > 0;
+        specAbFrom = std::getenv("PS2X_GS_SPEC_AB_FROM") ? std::clamp(std::atoi(std::getenv("PS2X_GS_SPEC_AB_FROM")), 0, 2) : 0;
+        if (specAbSeconds > 0 && specWanted <= specAbFrom)
+            specWanted = std::min(2, specAbFrom + 1);
+        specLevel = specWanted;
         for (size_t i = 0; i < kUniformFields; ++i)
             reinterpret_cast<GLint *>(&recU)[i] = static_cast<GLint>(i);
-        if (specOn)
-            std::fprintf(stderr, "[gs-gpu] specialised fragment programs for batches (PS2X_GS_SPEC)\n");
+        if (specLevel)
+            std::fprintf(stderr, "[gs-gpu] specialised fragment programs for %s (PS2X_GS_SPEC=%d)\n", specLevel >= 2 ? "batches and objects" : "batches", specLevel);
         if (std::getenv("PS2X_RWGPU") && std::atoi(std::getenv("PS2X_RWGPU")) != 0)
         {
             objects = std::make_unique<buzz::rwrender::ObjectRenderer>();
@@ -3439,7 +3447,7 @@ struct GSGpuBackend::Impl
                     locateUniforms(runProgram, ur);
             }
         uc = uco = urc = UniformCache{};
-        specOn = false;
+        specLevel = specWanted = 0;
         specAbSeconds = 0;
         std::fprintf(stderr, "[gs-gpu] trivial fragment shader from now on (PS2X_GS_GPU_TRIVIAL)\n");
     }
@@ -3529,12 +3537,15 @@ struct GSGpuBackend::Impl
         if (specAbSeconds > 0) // PS2X_GS_SPEC_AB=N: on and off every N seconds (A/B within one scene)
         {
             static const auto s_start = std::chrono::steady_clock::now();
-            specOn = (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - s_start).count() / specAbSeconds) % 2 != 0;
+            const bool on = (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - s_start).count() / specAbSeconds) % 2 != 0;
+            specLevel = on ? specWanted : specAbFrom;
         }
-        if (buzz::g_gsSpecActive.load(std::memory_order_relaxed) != (specOn ? 1 : 0) && (specOn || specAbSeconds > 0))
-            buzz::g_gsSpecActive.store(specOn ? 1 : 0, std::memory_order_relaxed);
-        const bool specDraw = specOn && !object;
-        cu = runDraw ? &ur : object ? &uo : specDraw ? &recU : &u;
+        if (buzz::g_gsSpecActive.load(std::memory_order_relaxed) != specLevel && (specLevel || specAbSeconds > 0))
+            buzz::g_gsSpecActive.store(specLevel, std::memory_order_relaxed);
+        const bool specDraw = specLevel >= (object ? 2 : 1);
+        if (object && !specDraw)
+            objects->select(0);
+        cu = specDraw ? &recU : runDraw ? &ur : object ? &uo : &u;
         cuc = runDraw ? &urc : object ? &uco : &uc;
         recording = specDraw;
         specBound = 0;
@@ -3713,7 +3724,7 @@ struct GSGpuBackend::Impl
             }
             setI(cu->atPass, atPass);
             if (specDraw)
-                useSpecProgram();
+                useSpecProgram(runDraw ? 2u : object ? 1u : 0u);
             shadowMasks(r, g, b, a, depth ? GL_TRUE : GL_FALSE);
             shadow.valid = true;
             if (object)
@@ -3795,7 +3806,7 @@ struct GSGpuBackend::Impl
     }
 
     // PS2X_GS_SPEC=1: the program of the recorded state (compiled the first time), then the recorded uniforms it has
-    void useSpecProgram()
+    void useSpecProgram(uint32_t kind) // 0 a batch, 1 an object, 2 a run of objects
     {
         const auto value = [&](GLint field) { return rec[field].kind ? static_cast<int>(rec[field].v[0]) : 0; };
         const int tme = value(recU.tme) != 0, atPass = value(recU.atPass), date = value(recU.date) != 0;
@@ -3811,6 +3822,8 @@ struct GSGpuBackend::Impl
         static const int bits[14] = {1, 1, 2, 1, 1, 2, 1, 1, 1, 3, 2, 1, 1, 2};
         for (int i = 0, shift = 1; i < 14; shift += bits[i++])
             key |= static_cast<uint32_t>(c[i]) << shift;
+        const uint32_t state = key;
+        key |= kind << 24;
         std::unique_ptr<SpecProgram> &slot = specPrograms[key];
         if (!slot)
         {
@@ -3829,6 +3842,27 @@ struct GSGpuBackend::Impl
                 gl.CompileShader(sh);
                 return sh;
             };
+            if (kind)
+            {
+                // an object or a run: rw_render's variant for the state (its draw and run programs, compiled together)
+                auto found = objectVariants.find(state);
+                if (found == objectVariants.end())
+                {
+                    const int v = objects->addVariant(shaderSource(kFragmentShader, es, dual, spec));
+                    found = objectVariants.emplace(state, v).first;
+                    if (v < 0 && specLinkFailures++ == 0)
+                        std::fprintf(stderr, "[gs-gpu] specialised object program %x: link failed, general program instead\n", state);
+                }
+                slot->variant = found->second;
+                if (found->second >= 0)
+                {
+                    slot->program = objects->variantProgram(found->second, kind == 2u);
+                    locateUniforms(slot->program, slot->u);
+                    std::fprintf(stderr, "[gs-gpu] specialised object program %zu (%s): state %x\n", specPrograms.size(), kind == 2u ? "run" : "draw", state);
+                }
+            }
+            else
+            {
             const GLuint p = gl.CreateProgram();
             gl.AttachShader(p, shader(GL_VERTEX_SHADER, shaderSource(kVertexShader, es, dual)));
             gl.AttachShader(p, shader(GL_FRAGMENT_SHADER, shaderSource(kFragmentShader, es, dual, spec)));
@@ -3847,11 +3881,17 @@ struct GSGpuBackend::Impl
                 gl.GetProgramInfoLog(p, sizeof(log), nullptr, log);
                 std::fprintf(stderr, "[gs-gpu] specialised program %x: link failed, general program instead: %s\n", key, log);
             }
+            }
             specBound = 0;
         }
-        SpecProgram general{program, u, {}};
+        SpecProgram general{kind == 2u ? runProgram : kind ? objectProgram : program, kind == 2u ? ur : kind ? uo : u, {}};
         SpecProgram &sp = slot->program ? *slot : general;
-        UniformCache &cache = slot->program ? slot->cache : uc;
+        UniformCache &cache = slot->program ? slot->cache : kind == 2u ? urc : kind ? uco : uc;
+        if (kind)
+        {
+            objects->select(slot->program ? slot->variant : 0);
+            ++(slot->program ? specObjectDraws : generalObjectDraws);
+        }
         if (sp.program != specBound)
             gl.UseProgram(specBound = sp.program);
         recording = false;
@@ -3963,6 +4003,9 @@ struct GSGpuBackend::Impl
         std::fprintf(stderr, "[rwgpu] objects: %llu native (%llu tokens), %llu from their vertices | %llu meshes, %.1f%% hits, %.1f MB uploaded\n",
                      (unsigned long long)objectDraws, (unsigned long long)objectTokens, (unsigned long long)objectFallbacks, (unsigned long long)st.meshes,
                      100.0 * st.meshHits / std::max<uint64_t>(1, st.meshHits + st.meshMisses), st.uploadBytes / 1048576.0);
+        if (specObjectDraws || generalObjectDraws)
+            std::fprintf(stderr, "[rwgpu] specialised object passes (PS2X_GS_SPEC=2): %llu, general %llu, %zu variants\n",
+                         (unsigned long long)specObjectDraws, (unsigned long long)generalObjectDraws, objectVariants.size());
     }
 
     // the object of a carrier packet (gs_rw_object.h) from its persistent mesh: the rows it can touch and sample come
