@@ -411,6 +411,38 @@ void main()
 }
 )";
 
+    // PS2X_GS_GPU_TRIVIAL=N (measurement only, wrong picture): from N seconds after the first draw, the three
+    // programs draw with this fragment shader instead (texture times colour, nothing of the GS pipeline): the most a
+    // lighter fragment shader could give
+    const char *kTrivialFragmentShader = R"(NOPERSPECTIVE in vec3 vTex;
+NOPERSPECTIVE in vec4 vColor;
+NOPERSPECTIVE in float vFog;
+flat in vec4 vFlat;
+uniform sampler2D uTex;
+uniform int uTme, uFst;
+uniform ivec2 uTexSize, uTexLimit;
+#if BUZZ_DUAL
+layout(location = 0, index = 0) out vec4 oColor;
+layout(location = 0, index = 1) out vec4 oFactor;
+#else
+out vec4 oColor;
+#endif
+void main()
+{
+    vec4 c = vColor / 255.0;
+    if (uTme != 0)
+    {
+        float q = abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0;
+        vec2 uv = uFst != 0 ? vTex.xy / vec2(uTexLimit) : vTex.xy / q * vec2(uTexSize) / vec2(uTexLimit);
+        c *= texture(uTex, uv) * 2.0;
+    }
+    oColor = c;
+#if BUZZ_DUAL
+    oFactor = vec4(0.0, 0.0, 0.0, c.a * 2.0);
+#endif
+}
+)";
+
     // deinterlacing of interlaced FRAME mode fields (presentOnGpu): output line L (of the 2 x field height) comes from
     // field line L / 2 of the top field (even L) and of the bottom field (odd L) for weave, from both averaged for blend
     const char *kPresentVertexShader = R"(void main()
@@ -3193,9 +3225,71 @@ struct GSGpuBackend::Impl
         return objectAlpha(object.packet, *object.header, clo, chi) ? alphaTestResult(k, clo, chi) : -1;
     }
 
+    void locateUniforms(GLuint p, Uniforms &x)
+    {
+        gl.UseProgram(p);
+#define BUZZ_UNIFORM(field, name) x.field = gl.GetUniformLocation(p, name);
+        BUZZ_UNIFORM(viewport, "uViewport") BUZZ_UNIFORM(tex, "uTex") BUZZ_UNIFORM(tme, "uTme") BUZZ_UNIFORM(fst, "uFst")
+        BUZZ_UNIFORM(tfx, "uTfx") BUZZ_UNIFORM(tcc, "uTcc") BUZZ_UNIFORM(iip, "uIip") BUZZ_UNIFORM(linear, "uLinear")
+        BUZZ_UNIFORM(fge, "uFge") BUZZ_UNIFORM(fba, "uFba") BUZZ_UNIFORM(pabe, "uPabe") BUZZ_UNIFORM(atst, "uAtst")
+        BUZZ_UNIFORM(aref, "uAref") BUZZ_UNIFORM(atPass, "uAtPass") BUZZ_UNIFORM(texSize, "uTexSize")
+        BUZZ_UNIFORM(texLimit, "uTexLimit") BUZZ_UNIFORM(texScale, "uTexScale") BUZZ_UNIFORM(wrap, "uWrap") BUZZ_UNIFORM(region, "uRegion") BUZZ_UNIFORM(texa, "uTexa") BUZZ_UNIFORM(fix, "uFix")
+        BUZZ_UNIFORM(fogColor, "uFogColor")
+        BUZZ_UNIFORM(dest, "uDest") BUZZ_UNIFORM(date, "uDate") BUZZ_UNIFORM(datm, "uDatm")
+        BUZZ_UNIFORM(factorInAlpha, "uFactorInAlpha")
+#undef BUZZ_UNIFORM
+        if (x.tex >= 0)
+            gl.Uniform1i(x.tex, 0);
+        if (x.dest >= 0)
+            gl.Uniform1i(x.dest, 1);
+    }
+    // PS2X_GS_GPU_TRIVIAL (see kTrivialFragmentShader)
+    void trivialFragmentsWhenDue()
+    {
+        static const int s_after = std::getenv("PS2X_GS_GPU_TRIVIAL") ? std::atoi(std::getenv("PS2X_GS_GPU_TRIVIAL")) : 0;
+        static const auto s_start = std::chrono::steady_clock::now();
+        static bool s_done = false;
+        if (!s_after || s_done || std::chrono::steady_clock::now() - s_start < std::chrono::seconds(s_after))
+            return;
+        s_done = true;
+        const auto shader = [&](GLenum type, const char *body)
+        {
+            const GLuint sh = gl.CreateShader(type);
+            const std::string text = shaderSource(body, es, dual);
+            const char *source = text.c_str();
+            gl.ShaderSource(sh, 1, &source, nullptr);
+            gl.CompileShader(sh);
+            return sh;
+        };
+        const GLuint p = gl.CreateProgram();
+        gl.AttachShader(p, shader(GL_VERTEX_SHADER, kVertexShader));
+        gl.AttachShader(p, shader(GL_FRAGMENT_SHADER, kTrivialFragmentShader));
+        gl.LinkProgram(p);
+        GLint linked = 0;
+        gl.GetProgramiv(p, GL_LINK_STATUS, &linked);
+        if (!linked)
+        {
+            std::fprintf(stderr, "[gs-gpu] trivial fragment shader: link failed\n");
+            return;
+        }
+        program = p;
+        locateUniforms(program, u);
+        if (objects)
+            if (const GLuint o = objects->initDraw(es, shaderSource(kTrivialFragmentShader, es, dual)))
+            {
+                objectProgram = o;
+                locateUniforms(objectProgram, uo);
+                runProgram = objects->runProgram();
+                if (runProgram)
+                    locateUniforms(runProgram, ur);
+            }
+        uc = uco = urc = UniformCache{};
+        std::fprintf(stderr, "[gs-gpu] trivial fragment shader from now on (PS2X_GS_GPU_TRIVIAL)\n");
+    }
     // the current key's state, then the batch's vertices or the object
     void execute(const ObjectDraw *object)
     {
+        trivialFragmentsWhenDue();
         const bool timed = (buzz::g_gsGpuTimer.load(std::memory_order_relaxed) && !es || gpuTimerEnv()) && gl.GetQueryObjectui64v;
         if (timed)
         {
