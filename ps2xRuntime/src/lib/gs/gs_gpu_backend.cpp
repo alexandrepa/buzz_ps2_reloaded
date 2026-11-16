@@ -49,6 +49,7 @@ typedef void(GL_APIENTRYP PFNGLPROVOKINGVERTEXPROC)(GLenum mode);
 #include <mutex>
 #include <thread>
 #include <pthread.h>
+#include <set>
 #include <string>
 
 namespace
@@ -1056,8 +1057,77 @@ struct GSGpuBackend::Impl
         return g;
     }
     // the causes per frame since the last report, largest first
+    std::array<uint64_t, 16> pass2Kinds{}, areaPixels{}, areaDraws{}, samplesPassed{};
+    GLuint sampleQuery = 0;
+    uint32_t sampleCat = 0;
+    struct SampleDraw
+    {
+        GLuint query;
+        uint32_t cat, fbp, fbw, psm, tme, texName, count, atPass;
+        buzz::merge::Rect rect;
+    };
+    std::vector<SampleDraw> pendingSamples;
+    uint32_t sampleReports = 0;
+    std::vector<GLuint> freeSampleQueries;
     void reportBreaks(uint64_t frames)
     {
+        if (frames)
+        {
+            std::string out;
+            uint64_t total = 0;
+            for (uint64_t n : areaPixels)
+                total += n;
+            for (size_t i = 0; i < areaPixels.size(); ++i)
+                if (areaDraws[i])
+                    out += std::string(" ") + (i & 8 ? "object" : "batch") + (i & 4 ? "+blend" : "") + (i & 2 ? "+atest" : "") +
+                           (i & 1 ? "+big" : "") + "=" + std::to_string(areaPixels[i] / frames / 1000u) + "k px(" +
+                           std::to_string(areaDraws[i] / frames) + ")";
+            std::fprintf(stderr, "[gs-gpu] bounding pixels per frame (%.0fk, %.1f screens):%s\n", total / 1000.0 / frames,
+                         static_cast<double>(total) / frames / (640.0 * 448.0), out.c_str());
+            if (!pendingSamples.empty())
+            {
+                ++sampleReports;
+                for (const SampleDraw &d : pendingSamples)
+                {
+                    uint64_t n = 0;
+                    gl.GetQueryObjectui64v(d.query, 0x8866, &n); // GL_QUERY_RESULT
+                    samplesPassed[d.cat] += n;
+                    freeSampleQueries.push_back(d.query);
+                    static std::set<std::string> s_seen;
+                    char sig[96];
+                    std::snprintf(sig, sizeof(sig), "%x/%u/%u/%u/%u/%u/%u", d.fbp, d.fbw, d.tme, d.count, d.atPass, d.cat, static_cast<unsigned>(n >> 16));
+                    if (n >= 100000u && s_seen.insert(sig).second) // the large draws, each sort once
+                        std::fprintf(stderr, "[gs-gpu] large draw: %llu fragments, fbp %x fbw %u psm %x tme %u tex %u verts %u pass %u cat %u rect %d,%d-%d,%d\n",
+                                     (unsigned long long)n, d.fbp, d.fbw, d.psm, d.tme, d.texName, d.count, d.atPass, d.cat, d.rect.x0, d.rect.y0, d.rect.x1, d.rect.y1);
+                }
+                pendingSamples.clear();
+                uint64_t sum = 0;
+                out.clear();
+                for (size_t i = 0; i < samplesPassed.size(); ++i)
+                    if (samplesPassed[i])
+                    {
+                        sum += samplesPassed[i];
+                        out += std::string(" ") + (i & 8 ? "object" : "batch") + (i & 4 ? "+blend" : "") + (i & 2 ? "+atest" : "") +
+                               (i & 1 ? "+big" : "") + "=" + std::to_string(samplesPassed[i] / frames / 1000u) + "k";
+                    }
+                const double px = scale * scaleY * 640.0 * 448.0; // samples are counted at the internal scale
+                std::fprintf(stderr, "[gs-gpu] fragments written per frame (%.0fk, %.1f screens):%s\n", sum / 1000.0 / frames,
+                             static_cast<double>(sum) / frames / px, out.c_str());
+                samplesPassed.fill(0);
+            }
+            areaPixels.fill(0);
+            areaDraws.fill(0);
+        }
+        {
+            static const char *kAfail[4] = {"keep", "fb", "zb", "rgb"};
+            std::string out;
+            for (size_t i = 0; i < pass2Kinds.size(); ++i)
+                if (pass2Kinds[i])
+                    out += std::string(" ") + kAfail[i / 4] + (i & 2 ? "+z" : "") + (i & 1 ? "+a" : "") + "=" + std::to_string(pass2Kinds[i]);
+            if (!out.empty())
+                std::fprintf(stderr, "[gs-gpu] second passes over the period:%s\n", out.c_str());
+            pass2Kinds.fill(0);
+        }
         uint64_t total = 0;
         for (uint64_t n : breaks)
             total += n;
@@ -3520,6 +3590,29 @@ struct GSGpuBackend::Impl
         const uint32_t afail = static_cast<uint32_t>((k.test >> 12) & 3u);
         const auto pass = [&](int atPass, GLboolean r, GLboolean g, GLboolean b, GLboolean a, bool depth)
         {
+            if (atPass == 2) // PS2X_GS_GPU_STATS: the second passes by AFAIL, depth written, alpha written
+                ++pass2Kinds[afail * 4u + (zwrite ? 2u : 0u) + (wa ? 1u : 0u)];
+            { // PS2X_GS_GPU_STATS: pixels of the bounding rectangles drawn, by sort of draw (step P: the fill rate)
+                const uint64_t w = lastCovered.x1 > lastCovered.x0 ? static_cast<uint64_t>(lastCovered.x1 - lastCovered.x0) : 0u;
+                const uint64_t h = lastCovered.y1 > lastCovered.y0 ? static_cast<uint64_t>(lastCovered.y1 - lastCovered.y0) : 0u;
+                const uint64_t area = w * h;
+                const uint32_t cat = (object ? 8u : 0u) | (k.abe ? 4u : 0u) | (atPass ? 2u : 0u) | (area >= 640u * 224u ? 1u : 0u);
+                areaPixels[cat] += area;
+                ++areaDraws[cat];
+                // PS2X_GS_GPU_STATS=2, desktop GL: the fragments that passed every test, counted by GL_SAMPLES_PASSED
+                static const bool s_samples = std::getenv("PS2X_GS_GPU_STATS") && std::atoi(std::getenv("PS2X_GS_GPU_STATS")) >= 2;
+                if (s_samples && !es && gl.GenQueries && gl.GetQueryObjectui64v)
+                {
+                    GLuint q = 0;
+                    if (!freeSampleQueries.empty())
+                        q = freeSampleQueries.back(), freeSampleQueries.pop_back();
+                    else
+                        gl.GenQueries(1, &q);
+                    gl.BeginQuery(0x8914, q); // GL_SAMPLES_PASSED
+                    sampleQuery = q;
+                    sampleCat = cat;
+                }
+            }
             setI(cu->atPass, atPass);
             shadowMasks(r, g, b, a, depth ? GL_TRUE : GL_FALSE);
             shadow.valid = true;
@@ -3527,6 +3620,13 @@ struct GSGpuBackend::Impl
                 objects->draw(mode, count);
             else
                 gl.DrawArrays(mode, firstVertex, count);
+            if (sampleQuery)
+            {
+                gl.EndQuery(0x8914);
+                pendingSamples.push_back({sampleQuery, sampleCat, k.fbp, k.fbw, static_cast<uint32_t>(k.fpsm), k.tme, k.texName,
+                                          static_cast<uint32_t>(count), static_cast<uint32_t>(atPass), lastCovered});
+                sampleQuery = 0;
+            }
             drawCalls.fetch_add(1u, std::memory_order_relaxed);
             if (atPass == 2)
                 ++breaks[object ? BrPass2Object : BrPass2];
@@ -3544,7 +3644,14 @@ struct GSGpuBackend::Impl
             if (!object || objectAlpha(object->packet, *object->header, clo, chi))
                 known = alphaTestResult(k, clo, chi);
         }
-        if (!ate || atst == 1)
+        // PS2X_GPU_ONEPASS=1 (off by default): when the fragments failing the test are written the same way as those
+        // passing it (FB_ONLY without depth write, RGB_ONLY when alpha is not written either), one pass without the
+        // test, in primitive order (65 % of the second passes of a round). Not neutral: the m1rw capture falls from
+        // 99 to 44.6 dB against the two passes (overlapping fragments of one draw blended in another order; which order
+        // the PS2 gives is not settled), and no gain measured on the TCL TV (VBlank 40.0 -> 40.8 Hz, one run each)
+        static const bool s_onePass = std::getenv("PS2X_GPU_ONEPASS") && std::atoi(std::getenv("PS2X_GPU_ONEPASS")) != 0;
+        const bool failSameAsPass = !zwrite && (afail == 1u || (afail == 3u && (!wa || rt.psm != GS_PSM_CT32)));
+        if (!ate || atst == 1 || (s_onePass && failSameAsPass))
             pass(0, wr, wg, wb, wa, zwrite);
         else if (known == 1)
             pass(1, wr, wg, wb, wa, zwrite); // the fail pass would draw nothing
