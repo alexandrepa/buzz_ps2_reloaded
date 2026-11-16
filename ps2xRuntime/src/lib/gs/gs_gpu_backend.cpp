@@ -4139,13 +4139,106 @@ void GSGpuBackend::TextureFlush()
     command.kind = Impl::Command::Kind::TextureFlush;
     m->enqueue(std::move(command));
 }
-void GSGpuBackend::Sync(GSSyncReason) { m->drain(); }
+namespace
+{
+    // buzz-native: presentation that never blocks the window's thread for long (PS2X_PRESENT_ASYNC, on by default on
+    // Android). The main loop also polls the input and the activity's lifecycle: waiting there for a GsGpu stuck in
+    // the driver (Mali-G52 of the TCL TV) made Android kill the game (ANR). The present runs on the GsGpu as before;
+    // the caller waits for it PS2X_PRESENT_WAIT_MS at most, and shows the previous frame again while it is late.
+    bool presentAsync()
+    {
+        static const bool on = []
+        {
+            const char *env = std::getenv("PS2X_PRESENT_ASYNC");
+#if defined(__ANDROID__)
+            return !env || std::atoi(env) != 0;
+#else
+            return env && std::atoi(env) != 0;
+#endif
+        }();
+        return on;
+    }
+    struct AsyncPresent
+    {
+        std::mutex mutex;
+        bool done = false;
+        PresentationFrame frame;
+    };
+    std::shared_ptr<AsyncPresent> g_inflightPresent;
+    PresentationFrame g_lastPresent; // its fence was handed out already
+    uint64_t g_latePresents = 0, g_presents = 0;
+}
+
+void GSGpuBackend::Sync(GSSyncReason reason)
+{
+    // the asynchronous present is queued after everything already submitted: no drain to wait for
+    if (reason == GSSyncReason::Presentation && presentAsync())
+        return;
+    m->drain();
+}
 
 PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
 {
+    if (request.cpuPixels || !presentAsync())
+    {
+        PresentationFrame frame;
+        m->call([&] { frame = m->glReady ? m->present(request) : m->cpu.Present(request); });
+        return frame;
+    }
+    static const auto waitBudget = std::chrono::milliseconds([]
+    {
+        const char *env = std::getenv("PS2X_PRESENT_WAIT_MS");
+        return env ? std::atoi(env) : 4;
+    }());
+    auto take = [](AsyncPresent &slot, PresentationFrame &out)
+    {
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        if (!slot.done)
+            return false;
+        out = std::move(slot.frame);
+        return true;
+    };
     PresentationFrame frame;
-    m->call([&] { frame = m->glReady ? m->present(request) : m->cpu.Present(request); });
-    return frame;
+    bool fresh = false;
+    if (g_inflightPresent && take(*g_inflightPresent, frame))
+        g_inflightPresent.reset(), fresh = true;
+    if (!g_inflightPresent && !fresh)
+    {
+        auto slot = std::make_shared<AsyncPresent>();
+        g_inflightPresent = slot;
+        Impl *impl = m.get();
+        Impl::Command command;
+        command.kind = Impl::Command::Kind::Call;
+        command.fn = [impl, slot, request]
+        {
+            PresentationFrame result = impl->glReady ? impl->present(request) : impl->cpu.Present(request);
+            std::lock_guard<std::mutex> lock(slot->mutex);
+            slot->frame = std::move(result);
+            slot->done = true;
+        };
+        m->enqueue(std::move(command));
+        const auto deadline = std::chrono::steady_clock::now() + waitBudget;
+        while (!take(*slot, frame))
+        {
+            if (std::chrono::steady_clock::now() >= deadline)
+                break;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        if (frame)
+            g_inflightPresent.reset(), fresh = true;
+    }
+    ++g_presents;
+    if (fresh)
+    {
+        g_lastPresent = frame;
+        g_lastPresent.gpuFence = nullptr; // the caller takes this one
+        g_lastPresent.pixels.clear();
+        return frame;
+    }
+    if ((++g_latePresents & 1023u) == 1u)
+        std::fprintf(stderr, "[gs-gpu] present late: previous frame shown again (%llu of %llu)\n",
+                     (unsigned long long)g_latePresents, (unsigned long long)g_presents);
+    return g_lastPresent;
 }
 
 bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
