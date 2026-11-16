@@ -626,6 +626,15 @@ endif()
 if(PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE src/lib/ps2_android_runtime.cpp)
     target_include_directories(ps2EntryRunner PRIVATE ${ANDROID_NDK}/sources/android/native_app_glue)
+    # buzz-native: Mali hardware counters (PS2X_MALI_COUNTERS=1), only when tools/android/build.sh fetched libGPUCounters
+    set(PS2X_MALI_COUNTERS_DIR "" CACHE PATH "libGPUCounters source tree (Android only)")
+    if(PS2X_MALI_COUNTERS_DIR)
+        set(HWCPIPE_WERROR OFF CACHE BOOL "" FORCE)
+        add_subdirectory(${PS2X_MALI_COUNTERS_DIR} ${CMAKE_BINARY_DIR}/libGPUCounters EXCLUDE_FROM_ALL)
+        target_sources(ps2EntryRunner PRIVATE src/lib/ps2_mali_counters.cpp)
+        target_link_libraries(ps2EntryRunner PRIVATE hwcpipe)
+        set_property(SOURCE src/lib/ps2_android_runtime.cpp APPEND PROPERTY COMPILE_DEFINITIONS PS2X_HAVE_MALI_COUNTERS=1)
+    endif()
 endif()
 
 install(TARGETS ps2_runtime ps2EntryRunner

@@ -232,7 +232,7 @@ using BuzzGetQueryObjectui64v = void (*)(GLuint, GLenum, uint64_t *);
     // shader sources are written for GLSL 3.30; GLSL ES 3.00 gets precisions, no noperspective (every vertex has
     // w = 1, so perspective-correct interpolation is the same) and dual-source outputs from EXT_blend_func_extended
     // (BUZZ_DUAL 0 without it: one output, the blend factor in its alpha, see setBlend)
-    std::string shaderSource(const char *body, bool es, bool dual)
+    std::string shaderSource(const char *body, bool es, bool dual, const std::string &spec = {})
     {
         std::string header = es ? "#version 300 es\n" : "#version 330 core\n";
         if (es && dual)
@@ -241,7 +241,7 @@ using BuzzGetQueryObjectui64v = void (*)(GLuint, GLenum, uint64_t *);
             header += "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n";
         header += es ? "#define NOPERSPECTIVE\n" : "#define NOPERSPECTIVE noperspective\n";
         header += dual ? "#define BUZZ_DUAL 1\n" : "#define BUZZ_DUAL 0\n";
-        return header + body;
+        return header + spec + body;
     }
 
     const char *kVertexShader = R"(layout(location = 0) in vec3 aPos;   // x, y in render target pixels, z in [0, 1]
@@ -270,8 +270,13 @@ NOPERSPECTIVE in float vFog;
 flat in vec4 vFlat;
 uniform sampler2D uTex;
 uniform sampler2D uDest;
+#ifndef BUZZ_SPEC // PS2X_GS_SPEC=1: constants given by the program's state (specProgram)
 uniform int uDate, uDatm;
-uniform int uTme, uFst, uTfx, uTcc, uIip, uLinear, uFge, uFba, uPabe, uAtst, uAref, uAtPass;
+uniform int uTme, uFst, uTfx, uTcc, uIip, uLinear, uFge, uFba, uPabe, uAtst, uAtPass;
+#define uTexaMode uTexa.x
+#define uFixOn (uFix >= 0.0)
+#endif
+uniform int uAref;
 uniform ivec2 uTexSize;  // 1 << tw, 1 << th: the space the wrap modes work in
 uniform ivec2 uTexLimit; // size of the bound texture
 uniform ivec2 uTexScale; // render targets sampled as textures are stored at the internal scale (x, y)
@@ -300,12 +305,12 @@ vec4 texelAt(int u, int v, ivec2 sub)
     u = wrapc(u, uTexSize.x, uWrap.x, uRegion.x, uRegion.y);
     v = wrapc(v, uTexSize.y, uWrap.y, uRegion.z, uRegion.w);
     vec4 t = texelFetch(uTex, clamp(ivec2(u, v), ivec2(0), uTexLimit - 1) * uTexScale + sub, 0) * 255.0;
-    if (uTexa.x == 0) return t;
+    if (uTexaMode == 0) return t;
     // what a write-back then a CPU decode give: 5 bits per component kept, alpha from TEXA
     t = floor(t + 0.5);
-    if (uTexa.x == 2) t.rgb = floor(t.rgb / 8.0) * 8.0;
+    if (uTexaMode == 2) t.rgb = floor(t.rgb / 8.0) * 8.0;
     bool zero = all(equal(t.rgb, vec3(0.0)));
-    t.a = uTexa.x == 2 && t.a >= 128.0 ? float(uTexa.z) : (uTexa.w != 0 && zero ? 0.0 : float(uTexa.y));
+    t.a = uTexaMode == 2 && t.a >= 128.0 ? float(uTexa.z) : (uTexa.w != 0 && zero ? 0.0 : float(uTexa.y));
     return t;
 }
 vec4 texel(int u, int v) { return texelAt(u, v, uTexScale / 2); }
@@ -320,7 +325,7 @@ vec4 sampleTexture()
     float q = abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0;
     vec2 uv = uFst != 0 ? vTex.xy : vTex.xy / q * vec2(uTexSize);
     // an RGB16 / RGB24 target is sampled like its native write-back: the centre of each texel, filtered natively
-    if (uLinear == 0 && uTexa.x != 0)
+    if (uLinear == 0 && uTexaMode != 0)
         return texel(int(uv.x), int(uv.y));
     // PS2X_GS_HWLINEAR=1: the driver's bilinear filter (a GL_LINEAR sampler bound by flushBatch), for decoded RGBA
     // textures whose wrap modes GL has (repeat over the whole texture, clamp to its edge)
@@ -328,7 +333,7 @@ vec4 sampleTexture()
         return floor(texture(uTex, uv / vec2(uTexLimit)) * 255.0 + 0.5);
     if (uLinear == 0) // an upscaled render target is sampled at the fragment's own sub-texel
         return texelAt(int(uv.x), int(uv.y), min(ivec2(fract(uv) * vec2(uTexScale)), uTexScale - 1));
-    if (uTexScale != ivec2(1) && uTexa.x == 0) // bilinear on the upscaled grid
+    if (uTexScale != ivec2(1) && uTexaMode == 0) // bilinear on the upscaled grid
     {
         vec2 fs = uv * vec2(uTexScale) - 0.5;
         ivec2 q0 = ivec2(floor(fs));
@@ -400,7 +405,7 @@ void main()
         discard;
     float alpha = uFba != 0 ? float(int(o.a) | 128) : o.a;
     oColor = vec4(o.rgb, alpha) / 255.0;
-    float factor = uFix >= 0.0 ? uFix : o.a / 128.0;
+    float factor = uFixOn ? uFix : o.a / 128.0;
     if (uPabe != 0 && o.a < 128.0)
         factor = 1.0;
 #if BUZZ_DUAL
@@ -667,33 +672,62 @@ struct GSGpuBackend::Impl
             return b;
         }
     } uc, uco, urc; // main program, object program, run program
+    // PS2X_GS_SPEC=1: a batch's uniforms are recorded (locations are the field indices of Uniforms), then given to
+    // the program of its state when it draws (useSpecProgram)
+    struct Recorded
+    {
+        uint8_t kind = 0; // 1 int, 2 ivec2, 3 ivec4, 4 float, 5 vec2, 6 vec3
+        std::array<uint32_t, 4> v{};
+    };
+    bool recording = false;
+    std::array<Recorded, 32> rec{};
+    bool recorded(GLint loc, uint8_t kind, uint32_t a, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0)
+    {
+        if (!recording)
+            return false;
+        if (loc >= 0 && loc < static_cast<GLint>(rec.size()))
+            rec[loc] = {kind, {a, b, c, d}};
+        return true;
+    }
     void setI(GLint loc, int v)
     {
+        if (recorded(loc, 1, static_cast<uint32_t>(v)))
+            return;
         if (cuc->changed(loc, static_cast<uint32_t>(v)))
             gl.Uniform1i(loc, v);
     }
     void setI2(GLint loc, int a, int b)
     {
+        if (recorded(loc, 2, static_cast<uint32_t>(a), static_cast<uint32_t>(b)))
+            return;
         if (cuc->changed(loc, static_cast<uint32_t>(a), static_cast<uint32_t>(b)))
             gl.Uniform2i(loc, a, b);
     }
     void setI4(GLint loc, int a, int b, int c, int d)
     {
+        if (recorded(loc, 3, static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<uint32_t>(c), static_cast<uint32_t>(d)))
+            return;
         if (cuc->changed(loc, static_cast<uint32_t>(a), static_cast<uint32_t>(b), static_cast<uint32_t>(c), static_cast<uint32_t>(d)))
             gl.Uniform4i(loc, a, b, c, d);
     }
     void setF(GLint loc, float a)
     {
+        if (recorded(loc, 4, UniformCache::bits(a)))
+            return;
         if (cuc->changed(loc, UniformCache::bits(a)))
             gl.Uniform1f(loc, a);
     }
     void setF2(GLint loc, float a, float b)
     {
+        if (recorded(loc, 5, UniformCache::bits(a), UniformCache::bits(b)))
+            return;
         if (cuc->changed(loc, UniformCache::bits(a), UniformCache::bits(b)))
             gl.Uniform2f(loc, a, b);
     }
     void setF3(GLint loc, float a, float b, float c)
     {
+        if (recorded(loc, 6, UniformCache::bits(a), UniformCache::bits(b), UniformCache::bits(c)))
+            return;
         if (cuc->changed(loc, UniformCache::bits(a), UniformCache::bits(b), UniformCache::bits(c)))
             gl.Uniform3f(loc, a, b, c);
     }
@@ -708,6 +742,21 @@ struct GSGpuBackend::Impl
     } u{}, uo{}, ur{}; // main program, object program, run program (fragment uniforms only)
     Uniforms *cu = &u; // the program being drawn with, and its cache
     UniformCache *cuc = &uc;
+    static constexpr size_t kUniformFields = sizeof(Uniforms) / sizeof(GLint);
+    static_assert(kUniformFields <= 32, "Recorded array too small");
+    // PS2X_GS_SPEC=1 (step P): batches drawn with a fragment shader compiled for their state, whose state uniforms are
+    // constants (no discard where neither DATE nor the alpha test pass needs one, no branch on the state)
+    bool specOn = false;
+    Uniforms recU{}; // field i at location i: what the batch's uniforms are recorded under
+    struct SpecProgram
+    {
+        GLuint program = 0;
+        Uniforms u{};
+        UniformCache cache;
+    };
+    std::unordered_map<uint32_t, std::unique_ptr<SpecProgram>> specPrograms;
+    GLuint specBound = 0;
+    uint64_t specLinkFailures = 0;
 
     struct RenderTarget
     {
@@ -1651,6 +1700,11 @@ struct GSGpuBackend::Impl
 #undef BUZZ_UNIFORM
         gl.Uniform1i(u.tex, 0);
         gl.Uniform1i(u.dest, 1);
+        specOn = std::getenv("PS2X_GS_SPEC") && std::atoi(std::getenv("PS2X_GS_SPEC")) != 0;
+        for (size_t i = 0; i < kUniformFields; ++i)
+            reinterpret_cast<GLint *>(&recU)[i] = static_cast<GLint>(i);
+        if (specOn)
+            std::fprintf(stderr, "[gs-gpu] specialised fragment programs for batches (PS2X_GS_SPEC)\n");
         if (std::getenv("PS2X_RWGPU") && std::atoi(std::getenv("PS2X_RWGPU")) != 0)
         {
             objects = std::make_unique<buzz::rwrender::ObjectRenderer>();
@@ -3374,6 +3428,7 @@ struct GSGpuBackend::Impl
                     locateUniforms(runProgram, ur);
             }
         uc = uco = urc = UniformCache{};
+        specOn = false;
         std::fprintf(stderr, "[gs-gpu] trivial fragment shader from now on (PS2X_GS_GPU_TRIVIAL)\n");
     }
     // the current key's state, then the batch's vertices or the object
@@ -3459,9 +3514,13 @@ struct GSGpuBackend::Impl
         shadowScissor(k.sx0 * scale, k.sy0 * scaleY, std::max(0, static_cast<int>(k.sx1) - static_cast<int>(k.sx0) + 1) * scale,
                    std::max(0, static_cast<int>(k.sy1) - static_cast<int>(k.sy0) + 1) * scaleY);
         const bool runDraw = object && object->run >= 0 && objects->runSize(object->run) > 1u;
-        cu = runDraw ? &ur : object ? &uo : &u;
+        const bool specDraw = specOn && !object;
+        cu = runDraw ? &ur : object ? &uo : specDraw ? &recU : &u;
         cuc = runDraw ? &urc : object ? &uco : &uc;
-        gl.UseProgram(runDraw ? runProgram : object ? objectProgram : program);
+        recording = specDraw;
+        specBound = 0;
+        if (!specDraw)
+            gl.UseProgram(runDraw ? runProgram : object ? objectProgram : program);
         if (!object)
             setF2(cu->viewport, static_cast<float>(rt.width), static_cast<float>(rt.height));
         setI(cu->tme, k.tme);
@@ -3634,6 +3693,8 @@ struct GSGpuBackend::Impl
                 }
             }
             setI(cu->atPass, atPass);
+            if (specDraw)
+                useSpecProgram();
             shadowMasks(r, g, b, a, depth ? GL_TRUE : GL_FALSE);
             shadow.valid = true;
             if (object)
@@ -3706,6 +3767,97 @@ struct GSGpuBackend::Impl
         }
         else
             watch(k, rt, count);
+        if (specDraw)
+        {
+            recording = false;
+            cu = &u;
+            cuc = &uc;
+        }
+    }
+
+    // PS2X_GS_SPEC=1: the program of the recorded state (compiled the first time), then the recorded uniforms it has
+    void useSpecProgram()
+    {
+        const auto value = [&](GLint field) { return rec[field].kind ? static_cast<int>(rec[field].v[0]) : 0; };
+        const int tme = value(recU.tme) != 0, atPass = value(recU.atPass), date = value(recU.date) != 0;
+        const int texaMode = tme ? static_cast<int>(rec[recU.texa].v[0] & 3u) : 0;
+        float fix = -1.0f;
+        if (rec[recU.fix].kind)
+            std::memcpy(&fix, &rec[recU.fix].v[0], sizeof(fix));
+        const int c[14] = {tme, tme ? value(recU.fst) : 0, tme ? value(recU.tfx) & 3 : 0, tme ? value(recU.tcc) != 0 : 0,
+                           value(recU.iip) != 0, tme ? value(recU.linear) & 3 : 0, value(recU.fge) != 0, value(recU.fba) != 0,
+                           value(recU.pabe) != 0, atPass ? value(recU.atst) & 7 : 1, atPass & 3, date,
+                           date ? value(recU.datm) != 0 : 0, texaMode};
+        uint32_t key = fix >= 0.0f ? 1u : 0u;
+        static const int bits[14] = {1, 1, 2, 1, 1, 2, 1, 1, 1, 3, 2, 1, 1, 2};
+        for (int i = 0, shift = 1; i < 14; shift += bits[i++])
+            key |= static_cast<uint32_t>(c[i]) << shift;
+        std::unique_ptr<SpecProgram> &slot = specPrograms[key];
+        if (!slot)
+        {
+            slot = std::make_unique<SpecProgram>();
+            char spec[512];
+            std::snprintf(spec, sizeof(spec),
+                          "#define BUZZ_SPEC 1\nconst int uTme = %d, uFst = %d, uTfx = %d, uTcc = %d, uIip = %d, uLinear = %d, "
+                          "uFge = %d, uFba = %d, uPabe = %d, uAtst = %d, uAtPass = %d, uDate = %d, uDatm = %d, uTexaMode = %d;\n"
+                          "const bool uFixOn = %s;\n",
+                          c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], (key & 1u) ? "true" : "false");
+            const auto shader = [&](GLenum type, const std::string &text)
+            {
+                const GLuint sh = gl.CreateShader(type);
+                const char *source = text.c_str();
+                gl.ShaderSource(sh, 1, &source, nullptr);
+                gl.CompileShader(sh);
+                return sh;
+            };
+            const GLuint p = gl.CreateProgram();
+            gl.AttachShader(p, shader(GL_VERTEX_SHADER, shaderSource(kVertexShader, es, dual)));
+            gl.AttachShader(p, shader(GL_FRAGMENT_SHADER, shaderSource(kFragmentShader, es, dual, spec)));
+            gl.LinkProgram(p);
+            GLint linked = 0;
+            gl.GetProgramiv(p, GL_LINK_STATUS, &linked);
+            if (linked)
+            {
+                slot->program = p;
+                locateUniforms(p, slot->u);
+                std::fprintf(stderr, "[gs-gpu] specialised program %zu: state %x\n", specPrograms.size(), key);
+            }
+            else if (specLinkFailures++ == 0)
+            {
+                char log[2048];
+                gl.GetProgramInfoLog(p, sizeof(log), nullptr, log);
+                std::fprintf(stderr, "[gs-gpu] specialised program %x: link failed, general program instead: %s\n", key, log);
+            }
+            specBound = 0;
+        }
+        SpecProgram general{program, u, {}};
+        SpecProgram &sp = slot->program ? *slot : general;
+        UniformCache &cache = slot->program ? slot->cache : uc;
+        if (sp.program != specBound)
+            gl.UseProgram(specBound = sp.program);
+        recording = false;
+        cu = &sp.u;
+        cuc = &cache;
+        const GLint *locations = reinterpret_cast<const GLint *>(&sp.u);
+        for (size_t i = 0; i < kUniformFields; ++i)
+        {
+            const Recorded &r = rec[i];
+            float f[3];
+            std::memcpy(f, r.v.data(), sizeof(f));
+            switch (r.kind)
+            {
+            case 1: setI(locations[i], static_cast<int>(r.v[0])); break;
+            case 2: setI2(locations[i], static_cast<int>(r.v[0]), static_cast<int>(r.v[1])); break;
+            case 3: setI4(locations[i], static_cast<int>(r.v[0]), static_cast<int>(r.v[1]), static_cast<int>(r.v[2]), static_cast<int>(r.v[3])); break;
+            case 4: setF(locations[i], f[0]); break;
+            case 5: setF2(locations[i], f[0], f[1]); break;
+            case 6: setF3(locations[i], f[0], f[1], f[2]); break;
+            default: break;
+            }
+        }
+        cu = &recU;
+        cuc = &uc;
+        recording = true;
     }
 
     // PS2X_GPU_MERGE >= 2: the vertex alpha range of a token as the vertex stage of rw/rw_render.cpp computes it

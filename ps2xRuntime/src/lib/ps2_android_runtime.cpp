@@ -150,6 +150,10 @@ namespace buzz
         app->onInputEvent = inputCallback;
     }
 
+#ifdef PS2X_HAVE_MALI_COUNTERS
+    void maliCountersStart(const std::filesystem::path &filesDir); // ps2_mali_counters.cpp
+#endif
+
     // main.cpp, before the runtime: <files>/env, then the defaults
     void androidLoadEnvironment(const std::filesystem::path &filesDir)
     {
@@ -166,6 +170,9 @@ namespace buzz
             std::fprintf(stderr, "[android] env %s\n", line.c_str());
         }
         setenv("PS2X_CONTROL", "@buzz-control", 0);
+#ifdef PS2X_HAVE_MALI_COUNTERS
+        maliCountersStart(filesDir); // PS2X_MALI_COUNTERS=1
+#endif
     }
 }
 #endif // __ANDROID__
