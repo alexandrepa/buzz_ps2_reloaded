@@ -1241,15 +1241,20 @@ struct GSGpuBackend::Impl
     // Internal resolution (PS2X_GS_SCALE, 1-8, 2 by default): render targets, depth buffers and their copies are scale times larger
     // than the GS's; vertices stay in GS pixels (the viewport scales them). VRAM keeps native pixels: write-backs
     // sample one pixel of each scale x scale block, uploads replicate each pixel.
-    const uint32_t scale = []
+    // `scale` is the horizontal factor, `scaleV` the vertical one before PS2X_GS_PROGRESSIVE (the same by default).
+    static uint32_t scaleFromEnv(const char *name, uint32_t fallback)
     {
-        const char *env = std::getenv("PS2X_GS_SCALE");
-        return env ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, static_cast<uint32_t>(std::atoi(env)))) : 2u;
-    }();
+        const char *env = std::getenv(name);
+        return env && env[0] ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, static_cast<uint32_t>(std::atoi(env)))) : fallback;
+    }
+    const uint32_t scaleV = scaleFromEnv("PS2X_GS_SCALE", 2u);
+    // PS2X_GS_SCALE_X (netteté 4K, docs/NETTETE_4K_20261117.md): the horizontal scale alone, e.g. 6 with PS2X_GS_SCALE=4
+    // for 3840-wide targets (a 16:9 frame on a 4K screen without horizontal resampling) and 1792 presented lines
+    const uint32_t scale = scaleFromEnv("PS2X_GS_SCALE_X", scaleV);
     // PS2X_GS_PROGRESSIVE (on by default, =0 disables): twice the vertical scale. Buzz renders a 640x512 frame and filters it down into a
     // 640x256 field (a 2:1 bilinear copy) that the display line-doubles: with twice the rows, the field keeps every
     // line of the frame and is presented at full height.
-    const uint32_t scaleY = scale * (std::getenv("PS2X_GS_PROGRESSIVE") && std::atoi(std::getenv("PS2X_GS_PROGRESSIVE")) == 0 ? 1u : 2u);
+    const uint32_t scaleY = scaleV * (std::getenv("PS2X_GS_PROGRESSIVE") && std::atoi(std::getenv("PS2X_GS_PROGRESSIVE")) == 0 ? 1u : 2u);
     // PS2X_GS_HWLINEAR=1 (off by default; chantier 2, step C): bilinear filtering by a GL_LINEAR sampler object instead
     // of four texelFetch, when the GS state allows it (see flushBatch)
     const bool hwLinear = std::getenv("PS2X_GS_HWLINEAR") && std::atoi(std::getenv("PS2X_GS_HWLINEAR")) != 0;
@@ -2998,11 +3003,11 @@ struct GSGpuBackend::Impl
                 vv1 = v1.t / q1;
             }
         }
-        // Progressive presentation (scaleY = 2 scale): a 2:1 vertical bilinear copy of a render target (Buzz filters
+        // Progressive presentation (scaleY = 2 scaleV): a 2:1 vertical bilinear copy of a render target (Buzz filters
         // its 640x512 frame into the 640x256 field this way) alternates its first source row between fields, the
         // interlaced output's flicker filter; on a progressive display that is a one-line jitter. The first row is
         // snapped to an even one, the same for both phases.
-        if (scaleY == 2u * scale && k.tme && k.texScale && k.linear && spanY > 0)
+        if (scaleY == 2u * scaleV && k.tme && k.texScale && k.linear && spanY > 0)
         {
             const float texH = static_cast<float>(k.texH);
             const float unit = k.fst ? 1.0f : texH; // texels per t unit
@@ -4338,7 +4343,7 @@ struct GSGpuBackend::Impl
 
         const unsigned i = presentNext;
         presentNext = (presentNext + 1u) % kPresentRing;
-        if (!presentTex[i] || presentW[i] != width * scale || presentH[i] != height * scale)
+        if (!presentTex[i] || presentW[i] != width * scale || presentH[i] != height * scaleV)
         {
             if (!presentTex[i])
             {
@@ -4351,12 +4356,12 @@ struct GSGpuBackend::Impl
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, scale != 1u ? GL_LINEAR : GL_NEAREST);
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width * scale, height * scale, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width * scale, height * scaleV, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
             currentTexture = 0;
             bindFbo(GL_FRAMEBUFFER, presentFbo[i]);
             gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, presentTex[i], 0);
             presentW[i] = width * scale;
-            presentH[i] = height * scale;
+            presentH[i] = height * scaleV;
         }
         bindFramebuffer(rt->tex, 0);
         bindFbo(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
@@ -4374,13 +4379,13 @@ struct GSGpuBackend::Impl
         }();
         const GLint fieldW = static_cast<GLint>(width * scale), fieldH = static_cast<GLint>(readHeight * scaleY);
         const GLint srcX = static_cast<GLint>(ox * scale), srcY = static_cast<GLint>(oy * scaleY);
-        // (a progressive field, scaleY = 2 scale, already has the full height: no weave)
-        const bool weave = halfHeight && scaleY == scale && deinterlace != 0 && presentProgram != 0 && fieldValid &&
+        // (a progressive field, scaleY = 2 scaleV, already has the full height: no weave)
+        const bool weave = halfHeight && scaleY == scaleV && scale == scaleV && deinterlace != 0 && presentProgram != 0 && fieldValid &&
                            fieldHalfLine != rt->halfLine && fieldW0 == fieldW && fieldH0 == fieldH;
         if (weave)
         {
             bindFbo(GL_FRAMEBUFFER, presentFbo[i]);
-            gl.Viewport(0, 0, static_cast<GLint>(width * scale), static_cast<GLint>(height * scale));
+            gl.Viewport(0, 0, static_cast<GLint>(width * scale), static_cast<GLint>(height * scaleV));
             gl.Disable(GL_BLEND);
             gl.Disable(GL_DEPTH_TEST);
             gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -4406,9 +4411,9 @@ struct GSGpuBackend::Impl
             bindFramebuffer(rt->tex, 0);
             bindFbo(GL_DRAW_FRAMEBUFFER, presentFbo[i]);
             gl.BlitFramebuffer(srcX, srcY, srcX + fieldW, srcY + fieldH, 0, 0, static_cast<GLint>(width * scale),
-                               static_cast<GLint>(height * scale), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                               static_cast<GLint>(height * scaleV), GL_COLOR_BUFFER_BIT, GL_NEAREST);
         }
-        if (halfHeight && scaleY == scale && deinterlace != 0 && presentProgram != 0)
+        if (halfHeight && scaleY == scaleV && scale == scaleV && deinterlace != 0 && presentProgram != 0)
         {
             // this field, for the next presentation
             if (!fieldTex || fieldW0 != fieldW || fieldH0 != fieldH)
@@ -4441,7 +4446,7 @@ struct GSGpuBackend::Impl
         gl.Flush(); // the fence must reach the GPU before another context waits for it
         frame.gpuTexture = presentTex[i];
         frame.width = width * scale;
-        frame.height = height * scale;
+        frame.height = height * scaleV;
         frame.displayFbp = fbp;
         frame.sourceFbp = fbp;
         ++gpuPresents;

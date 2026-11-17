@@ -208,8 +208,13 @@ static void applyDefaultEnvironment()
     // internal scale 4 (2560x2048 targets: a 16:9 picture on a 4K television is 2560 -> 3840 wide instead of 1920,
     // still 60 Hz with GS_SPEC=2 at about 1.7 of 2.7 GHz; scale 3 was the first above a 1200-line screen). The replay
     // tools keep the backend's own defaults (scale 2, no specialization), which their captures were made with.
+    // Presentation (docs/NETTETE_4K_20261117.md): a bicubic of sharpness C = 0.75 clamped to its 2 x 2 texels when the
+    // frame is enlarged (4K: +6 % of GPU cycles, 60 Hz kept), a 4-tap footprint filter when it is reduced (a 1080- or
+    // 1200-line screen: free) instead of the bilinear quad
     setenv("PS2X_GS_SPEC", "2", 0);
     setenv("PS2X_GS_SCALE", "4", 0);
+    setenv("PS2X_PRESENT_FILTER", "1", 0);
+    setenv("PS2X_PRESENT_SHARP", "0.5", 0);
 #endif
     const char *legacy = std::getenv("PS2X_LEGACY");
     if (legacy && legacy[0] && legacy[0] != '0')

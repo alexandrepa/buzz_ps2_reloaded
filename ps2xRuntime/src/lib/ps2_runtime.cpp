@@ -42,6 +42,9 @@
 #include <thread>
 #include <unordered_map>
 #include <sstream>
+#include <mutex>
+#include <condition_variable>
+#include <cmath>
 
 namespace ps2_stubs
 {
@@ -390,10 +393,318 @@ namespace
 }
 
 
+// buzz-native (netteté 4K, docs/NETTETE_4K_20261117.md): the final presentation of the GS frame to the window.
+//   PS2X_PRESENT_FILTER  0: raylib's bilinear quad (no mipmaps; the historical path), 1: a bicubic resampler with an
+//                        anti-ringing clamp when enlarging (5 bilinear taps, the corners left out), a 4-tap footprint
+//                        filter when reducing (see kResample); 2: the same with the full 9-tap bicubic
+//   PS2X_PRESENT_SHARP   0 to 1: the bicubic's sharpness, C = 0.5 (Catmull-Rom) to 1.0; one pass either way (an
+//                        RCAS pass at the output size cost 3 ms of GPU per image in 4K and amplified polygon seams)
+//   PS2X_PRESENT_AA      1: a post-process anti-aliasing pass (FXAA, the compact form of FXAA 3.11's console path) on the
+//                        GS frame at its own size, before the resampler: softens the stair-steps of 3D edges that the
+//                        GS rasterizer leaves at the internal resolution (no MSAA there)
+//   PS2X_PRESENT_SIZE    WxH: compose the frame offscreen at that size (e.g. 3840x2160, the 4K television) and show
+//                        it scaled in the window; with the `pshot` command of the control socket, to look at the image
+//                        a larger screen would get
+// `pshot <path>` (PS2X_CONTROL) saves the composed frame (the window's, or PS2X_PRESENT_SIZE's) as PPM; `pfilter F S [A]`
+// changes the filter, the sharpening and the anti-aliasing while the game runs (comparisons on the same scene).
+
+namespace buzz_present
+{
+    struct Settings
+    {
+        int filter = 0;
+        float sharp = 0.0f;
+        int aa = 0;
+        int sizeW = 0, sizeH = 0;
+    };
+    Settings &settings()
+    {
+        static Settings s = []
+        {
+            Settings r;
+            if (const char *e = std::getenv("PS2X_PRESENT_FILTER"))
+                r.filter = std::atoi(e);
+            if (const char *e = std::getenv("PS2X_PRESENT_SHARP"))
+                r.sharp = std::min(1.0f, std::max(0.0f, static_cast<float>(std::atof(e))));
+            if (const char *e = std::getenv("PS2X_PRESENT_AA"))
+                r.aa = std::atoi(e);
+            if (const char *e = std::getenv("PS2X_PRESENT_SIZE"))
+                if (std::sscanf(e, "%dx%d", &r.sizeW, &r.sizeH) != 2 || r.sizeW < 64 || r.sizeH < 64 || r.sizeW > 8192 || r.sizeH > 8192)
+                    r.sizeW = r.sizeH = 0;
+            return r;
+        }();
+        return s;
+    }
+
+    std::mutex g_shotMutex;
+    std::atomic<int> g_setFilter{-1};
+    std::atomic<float> g_setSharp{-1.0f};
+    std::atomic<int> g_setAa{-1};
+    std::condition_variable g_shotCv;
+    std::string g_shotPath;
+    bool g_shotPending = false;
+    std::string g_shotReply;
+
+    // control socket thread: wait (at most 5 s) for the presentation loop to save the next composed frame
+    std::string requestShot(const std::string &path)
+    {
+        std::unique_lock<std::mutex> lock(g_shotMutex);
+        g_shotPath = path;
+        g_shotReply.clear();
+        g_shotPending = true;
+        if (!g_shotCv.wait_for(lock, std::chrono::seconds(5), [] { return !g_shotPending; }))
+        {
+            g_shotPending = false;
+            return "none";
+        }
+        return g_shotReply;
+    }
+
+#if defined(__ANDROID__)
+    constexpr const char *kHeader = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+#else
+    constexpr const char *kHeader = "#version 330\n";
+#endif
+    // Upscaling: Catmull-Rom family (B = 0, C from PS2X_PRESENT_SHARP) in 9 bilinear taps (the two middle weights of
+    // each axis merged into one filtered fetch; 5 without the corners, PS2X_PRESENT_FILTER=1), then clamped to the 2 x 2 texels around the point, as FSR 1's EASU
+    // does: the steeper kernel cannot ring past its neighbours. Reducing (the 2560 x 1792 frame on a 1080-line
+    // screen): 4 bilinear taps spread over the output pixel's footprint, instead of one that skips source rows.
+    constexpr const char *kResample = R"(
+in vec2 fragTexCoord;
+in vec4 fragColor;
+out vec4 finalColor;
+uniform sampler2D texture0; // bilinear
+uniform vec2 dstSize;
+uniform float cubicC;
+uniform int taps9;
+vec2 k(vec2 x) // Keys cubic, a = -C
+{
+    float a = -cubicC;
+    x = abs(x);
+    vec2 n = ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    vec2 f = ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a;
+    return mix(f, n, step(x, vec2(1.0)));
+}
+vec3 at(vec2 uv) { return texture(texture0, uv).rgb; }
+void main()
+{
+    vec2 size = vec2(textureSize(texture0, 0));
+    vec2 ratio = size / dstSize;
+    vec2 uv = fragTexCoord;
+    if (max(ratio.x, ratio.y) > 1.0)
+    {
+        vec2 o = 0.25 * max(ratio, vec2(1.0)) / size;
+        finalColor = vec4(0.25 * (at(uv - o) + at(uv + o) + at(uv + vec2(o.x, -o.y)) + at(uv + vec2(-o.x, o.y))), 1.0);
+        return;
+    }
+    vec2 pos = uv * size;
+    vec2 t1 = floor(pos - 0.5) + 0.5; // the top-left texel centre of the 2 x 2 around pos
+    vec2 f = pos - t1;
+    vec2 w0 = k(1.0 + f), w1 = k(f), w2 = k(1.0 - f), w3 = k(2.0 - f);
+    vec2 w12 = w1 + w2;
+    vec2 p0 = (t1 - 1.0) / size, p3 = (t1 + 2.0) / size, p12 = (t1 + w2 / w12) / size;
+    vec3 c;
+    if (taps9 != 0)
+    {
+        c = (at(vec2(p0.x, p0.y)) * w0.x + at(vec2(p12.x, p0.y)) * w12.x + at(vec2(p3.x, p0.y)) * w3.x) * w0.y
+          + (at(vec2(p0.x, p12.y)) * w0.x + at(vec2(p12.x, p12.y)) * w12.x + at(vec2(p3.x, p12.y)) * w3.x) * w12.y
+          + (at(vec2(p0.x, p3.y)) * w0.x + at(vec2(p12.x, p3.y)) * w12.x + at(vec2(p3.x, p3.y)) * w3.x) * w3.y;
+        c /= (w0.x + w12.x + w3.x) * (w0.y + w12.y + w3.y);
+    }
+    else // the four corners left out (their weights are products of two outer lobes, the smallest)
+    {
+        float wc = w12.x * w12.y, wl = w0.x * w12.y, wr = w3.x * w12.y, wt = w12.x * w0.y, wb = w12.x * w3.y;
+        c = (at(p12) * wc + at(vec2(p0.x, p12.y)) * wl + at(vec2(p3.x, p12.y)) * wr + at(vec2(p12.x, p0.y)) * wt
+             + at(vec2(p12.x, p3.y)) * wb) / (wc + wl + wr + wt + wb);
+    }
+    ivec2 b = clamp(ivec2(t1 - 0.5), ivec2(0), ivec2(size) - 2);
+    vec3 a0 = texelFetch(texture0, b, 0).rgb, a1 = texelFetch(texture0, b + ivec2(1, 0), 0).rgb;
+    vec3 a2 = texelFetch(texture0, b + ivec2(0, 1), 0).rgb, a3 = texelFetch(texture0, b + ivec2(1, 1), 0).rgb;
+    finalColor = vec4(clamp(c, min(min(a0, a1), min(a2, a3)), max(max(a0, a1), max(a2, a3))), 1.0);
+}
+)";
+
+    constexpr const char *kFxaa = R"(
+in vec2 fragTexCoord;
+in vec4 fragColor;
+out vec4 finalColor;
+uniform sampler2D texture0; // bilinear
+uniform vec2 texelSize;
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+vec3 at(vec2 uv) { return texture(texture0, uv).rgb; }
+void main()
+{
+    vec2 uv = fragTexCoord;
+    vec3 m = at(uv);
+    float lNW = luma(at(uv + vec2(-1.0, -1.0) * texelSize)), lNE = luma(at(uv + vec2(1.0, -1.0) * texelSize));
+    float lSW = luma(at(uv + vec2(-1.0, 1.0) * texelSize)), lSE = luma(at(uv + vec2(1.0, 1.0) * texelSize));
+    float lM = luma(m);
+    float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE))), lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    if (lMax - lMin < max(0.0312, lMax * 0.125)) // no edge: the pixel unchanged
+    {
+        finalColor = vec4(m, 1.0);
+        return;
+    }
+    // the edge's direction from the diagonal gradients; a blend along it, at most 8 texels long
+    vec2 dir = vec2(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));
+    float reduce = max((lNW + lNE + lSW + lSE) * (0.25 * 0.125), 1.0 / 128.0);
+    dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), vec2(-8.0), vec2(8.0)) * texelSize;
+    vec3 a = 0.5 * (at(uv + dir * (1.0 / 3.0 - 0.5)) + at(uv + dir * (2.0 / 3.0 - 0.5)));
+    vec3 b = a * 0.5 + 0.25 * (at(uv - dir * 0.5) + at(uv + dir * 0.5));
+    float lB = luma(b);
+    finalColor = vec4((lB < lMin || lB > lMax) ? a : b, 1.0);
+}
+)";
+
+    struct State
+    {
+        bool ready = false, ok = false;
+        Shader resample{};
+        Shader fxaa{};
+        int dstSizeLoc = -1, cubicLoc = -1, tapsLoc = -1, fxaaLoc = -1;
+        RenderTexture2D smoothed{}, composed{};
+    };
+    State &state()
+    {
+        static State s;
+        if (!s.ready)
+        {
+            s.ready = true;
+            s.resample = LoadShaderFromMemory(nullptr, (std::string(kHeader) + kResample).c_str());
+            // (a shader that does not compile is replaced by raylib's default one, without these uniforms)
+            s.dstSizeLoc = GetShaderLocation(s.resample, "dstSize");
+            s.cubicLoc = GetShaderLocation(s.resample, "cubicC");
+            s.tapsLoc = GetShaderLocation(s.resample, "taps9");
+            s.fxaa = LoadShaderFromMemory(nullptr, (std::string(kHeader) + kFxaa).c_str());
+            s.fxaaLoc = GetShaderLocation(s.fxaa, "texelSize");
+            s.ok = s.dstSizeLoc >= 0 && s.cubicLoc >= 0 && s.tapsLoc >= 0 && s.fxaaLoc >= 0;
+            if (!s.ok)
+                std::fprintf(stderr, "[present] filter shaders failed: bilinear presentation\n");
+        }
+        return s;
+    }
+
+    void fitTarget(RenderTexture2D &rt, int w, int h)
+    {
+        if (rt.id != 0 && rt.texture.width == w && rt.texture.height == h)
+            return;
+        if (rt.id != 0)
+            UnloadRenderTexture(rt);
+        rt = LoadRenderTexture(w, h);
+        SetTextureFilter(rt.texture, TEXTURE_FILTER_BILINEAR);
+    }
+
+    // the frame `src` (srcW x srcH texels, display aspect `aspect`) into `target` (null: the window) of size outW x outH
+    void compose(const Texture2D &src, float srcW, float srcH, float aspect, float outW, float outH, RenderTexture2D *target)
+    {
+        const Settings &cfg = settings();
+        const float dstHeight = std::min(outW / aspect, outH);
+        const float dstWidth = dstHeight * aspect;
+        Rectangle srcRect{0.0f, 0.0f, srcW, srcH};
+        const Rectangle dstRect{(outW - dstWidth) * 0.5f, (outH - dstHeight) * 0.5f, dstWidth, dstHeight};
+        State &s = state();
+        Texture2D source = src;
+        if (cfg.aa && s.ok)
+        {
+            fitTarget(s.smoothed, static_cast<int>(srcW), static_cast<int>(srcH));
+            const Vector2 texel{1.0f / static_cast<float>(src.width), 1.0f / static_cast<float>(src.height)};
+            SetShaderValue(s.fxaa, s.fxaaLoc, &texel, SHADER_UNIFORM_VEC2);
+            BeginTextureMode(s.smoothed);
+            BeginShaderMode(s.fxaa);
+            DrawTexturePro(src, srcRect, Rectangle{0.0f, 0.0f, srcW, srcH}, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            EndShaderMode();
+            EndTextureMode();
+            if (target)
+                BeginTextureMode(*target);
+            source = s.smoothed.texture;
+            srcRect.height = -srcH; // (a render texture's rows are upside down)
+        }
+        if (cfg.filter == 0 || !s.ok)
+        {
+            DrawTexturePro(source, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            return;
+        }
+        const int iw = std::max(1, static_cast<int>(dstWidth + 0.5f)), ih = std::max(1, static_cast<int>(dstHeight + 0.5f));
+        const Vector2 dstSize{static_cast<float>(iw), static_cast<float>(ih)};
+        SetShaderValue(s.resample, s.dstSizeLoc, &dstSize, SHADER_UNIFORM_VEC2);
+        const float cubicC = 0.5f + 0.5f * cfg.sharp;
+        SetShaderValue(s.resample, s.cubicLoc, &cubicC, SHADER_UNIFORM_FLOAT);
+        const int taps9 = cfg.filter >= 2 ? 1 : 0;
+        SetShaderValue(s.resample, s.tapsLoc, &taps9, SHADER_UNIFORM_INT);
+        BeginShaderMode(s.resample);
+        DrawTexturePro(source, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        EndShaderMode();
+    }
+
+    void writeShot(const RenderTexture2D &rt)
+    {
+        std::lock_guard<std::mutex> lock(g_shotMutex);
+        if (!g_shotPending)
+            return;
+        g_shotReply = "none";
+        Image img = LoadImageFromTexture(rt.texture); // bottom-up: the render texture's rows
+        if (img.data)
+        {
+            ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8);
+            if (FILE *f = std::fopen(g_shotPath.c_str(), "wb"))
+            {
+                std::fprintf(f, "P6\n%d %d\n255\n", img.width, img.height);
+                const auto *px = static_cast<const uint8_t *>(img.data);
+                for (int y = img.height - 1; y >= 0; --y)
+                    std::fwrite(px + static_cast<size_t>(y) * img.width * 3u, 1, static_cast<size_t>(img.width) * 3u, f);
+                std::fclose(f);
+                g_shotReply = "ok " + std::to_string(img.width) + " " + std::to_string(img.height);
+            }
+            UnloadImage(img);
+        }
+        g_shotPending = false;
+        g_shotCv.notify_all();
+    }
+
+    bool shotPending()
+    {
+        std::lock_guard<std::mutex> lock(g_shotMutex);
+        return g_shotPending;
+    }
+
+    // between BeginDrawing / ClearBackground and the debug UI: the frame to the window
+    void present(const Texture2D &src, float srcW, float srcH, float aspect)
+    {
+        if (const int f = g_setFilter.exchange(-1); f >= 0)
+            settings().filter = f;
+        if (const float sh = g_setSharp.exchange(-1.0f); sh >= 0.0f)
+            settings().sharp = std::min(1.0f, sh);
+        if (const int a = g_setAa.exchange(-1); a >= 0)
+            settings().aa = a;
+        const Settings &cfg = settings();
+        const float screenW = static_cast<float>(GetScreenWidth()), screenH = static_cast<float>(GetScreenHeight());
+        const bool offscreen = cfg.sizeW != 0 || shotPending();
+        if (!offscreen)
+        {
+            compose(src, srcW, srcH, aspect, screenW, screenH, nullptr);
+            return;
+        }
+        State &s = state();
+        const int ow = cfg.sizeW ? cfg.sizeW : static_cast<int>(screenW), oh = cfg.sizeW ? cfg.sizeH : static_cast<int>(screenH);
+        fitTarget(s.composed, ow, oh);
+        BeginTextureMode(s.composed);
+        ClearBackground(BLACK);
+        compose(src, srcW, srcH, aspect, static_cast<float>(ow), static_cast<float>(oh), &s.composed);
+        EndTextureMode();
+        writeShot(s.composed);
+        // the composed frame, shown in the window (bilinear: a view of the larger image, not the image itself)
+        const float h = std::min(screenW * oh / ow, screenH), w = h * ow / oh;
+        DrawTexturePro(s.composed.texture, Rectangle{0.0f, 0.0f, static_cast<float>(ow), -static_cast<float>(oh)},
+                       Rectangle{(screenW - w) * 0.5f, (screenH - h) * 0.5f, w, h}, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+    }
+}
+
 // buzz-native: PS2X_CONTROL=<unix socket path> lets a test harness drive the game (tools/dev/native_play.py). One
 // command per line, one reply line each. A path starting with @ is an abstract socket name (Android). 
 //   press p1.red [ms]   hold a buzzer button (default 300 ms)      -> ok
 //   shot <path>         save the last presented frame as PPM       -> ok W H | none
+//   pshot <path>        save the next composed window frame (or PS2X_PRESENT_SIZE's) as PPM -> ok W H | none
+//   pfilter F S [A]     PS2X_PRESENT_FILTER, _SHARP and _AA from now on                         -> ok
 //   read <addr> <n>     n bytes of EE RAM at a virtual address     -> hex
 //   tick                VBlank counter                              -> number
 //   regs                running thread pc + 32 GPRs (low words)     -> pc=X r0 .. r31
@@ -466,6 +777,23 @@ namespace
                             buzz::g_controlButtons.fetch_and(~bit);
                             reply = "ok";
                         }
+                    }
+                    else if (cmd == "pfilter")
+                    {
+                        int f = -1;
+                        float sh = -1.0f;
+                        int a = -1;
+                        line >> f >> sh >> a;
+                        buzz_present::g_setAa.store(a);
+                        buzz_present::g_setFilter.store(f);
+                        buzz_present::g_setSharp.store(sh);
+                        reply = "ok";
+                    }
+                    else if (cmd == "pshot")
+                    {
+                        std::string out;
+                        line >> out;
+                        reply = out.empty() ? "none" : buzz_present::requestShot(out);
                     }
                     else if (cmd == "shot")
                     {
@@ -2970,24 +3298,14 @@ void PS2Runtime::run()
         ClearBackground(BLACK);
         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
-        const float screenWidth = static_cast<float>(GetScreenWidth());
-        const float screenHeight = static_cast<float>(GetScreenHeight());
         // GS buffers use non-square TV pixels (e.g. PAL 640x512). Fit the
         // console's display aspect rather than the ratio of stored samples.
         const float aspect = ps2_syscalls::getOsdDisplayAspectRatio();
-        const float dstHeight = std::min(screenWidth / aspect, screenHeight);
-        const float dstWidth = dstHeight * aspect;
-        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
-        const Rectangle dstRect{
-            (screenWidth - dstWidth) * 0.5f,
-            (screenHeight - dstHeight) * 0.5f,
-            dstWidth,
-            dstHeight};
         Texture2D drawTexture = frameTex;
         if (gpuFrameTexture != 0u)
             drawTexture = Texture2D{gpuFrameTexture, static_cast<int>(presentWidth), static_cast<int>(presentHeight), 1,
                                     PIXELFORMAT_UNCOMPRESSED_R8G8B8};
-        DrawTexturePro(drawTexture, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        buzz_present::present(drawTexture, srcWidth, srcHeight, aspect); // PS2X_PRESENT_FILTER, _SHARP, _SIZE
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
