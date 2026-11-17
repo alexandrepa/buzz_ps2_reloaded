@@ -205,10 +205,11 @@ static void applyDefaultEnvironment()
     }
 #if !defined(__ANDROID__)
     // PC (17 November, docs/ETAT_PERF_PC_20261117.md): specialized fragment programs (same image, GPU -29 %) and the
-    // internal scale 3 (1920 wide: a 4:3 picture fills a 1080- or 1200-line screen without upscaling). The replay
+    // internal scale 4 (2560x2048 targets: a 16:9 picture on a 4K television is 2560 -> 3840 wide instead of 1920,
+    // still 60 Hz with GS_SPEC=2 at about 1.7 of 2.7 GHz; scale 3 was the first above a 1200-line screen). The replay
     // tools keep the backend's own defaults (scale 2, no specialization), which their captures were made with.
     setenv("PS2X_GS_SPEC", "2", 0);
-    setenv("PS2X_GS_SCALE", "3", 0);
+    setenv("PS2X_GS_SCALE", "4", 0);
 #endif
     const char *legacy = std::getenv("PS2X_LEGACY");
     if (legacy && legacy[0] && legacy[0] != '0')
