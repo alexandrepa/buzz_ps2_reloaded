@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cctype>
 
+#include "runtime/ps2_mod_overlay.h"
+
 namespace
 {
     constexpr uint32_t kCdSectorSize = 2048;
@@ -294,12 +296,20 @@ namespace
             return;
         }
 
-        for (const auto &entry : std::filesystem::recursive_directory_iterator(
-                 root, std::filesystem::directory_options::skip_permission_denied, ec))
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec);
+             it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
         {
             if (ec)
             {
                 break;
+            }
+            const auto &entry = *it;
+            // buzz-native: <root>/mods holds the overlays of PS2X_MOD_DIR (ps2_mod_overlay.h), never disc files
+            if (it.depth() == 0 && entry.is_directory() && toLowerAscii(entry.path().filename().string()) == "mods")
+            {
+                it.disable_recursion_pending();
+                continue;
             }
             if (!entry.is_regular_file())
             {
@@ -342,7 +352,12 @@ namespace
         const std::filesystem::path root = getCdRootPath();
         std::filesystem::path path = cdHostPath(ps2Path);
         std::error_code ec;
-        if (!std::filesystem::exists(path, ec) || ec || !std::filesystem::is_regular_file(path, ec))
+        std::filesystem::path overlay;
+        if (ps2x::modOverlayResolve(root, std::filesystem::path(normalizeCdPathNoPrefix(ps2Path)), overlay))
+        {
+            path = overlay; // buzz-native: PS2X_MOD_DIR
+        }
+        else if (!std::filesystem::exists(path, ec) || ec || !std::filesystem::is_regular_file(path, ec))
         {
             const std::filesystem::path relative(normalizeCdPathNoPrefix(ps2Path));
             std::filesystem::path resolvedCasePath;

@@ -216,6 +216,9 @@ static void applyDefaultEnvironment()
     setenv("PS2X_PRESENT_FILTER", "1", 0);
     setenv("PS2X_PRESENT_SHARP", "0.5", 0);
 #endif
+    // Mods (docs/MANCHES_8_JOUEURS.md): the disc overlay <disc>/mods/8p_all_rounds, made by tools/mods/8p_all_rounds.py
+    // (the 8-player games get the 7 rounds of the 4-player ones); PS2X_MOD_DIR=0 plays the original scripts
+    setenv("PS2X_MOD_DIR", "mods/8p_all_rounds", 0);
     const char *legacy = std::getenv("PS2X_LEGACY");
     if (legacy && legacy[0] && legacy[0] != '0')
         return;

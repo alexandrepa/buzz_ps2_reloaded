@@ -930,7 +930,8 @@ namespace
                         }
                     }
                     reply += '\n';
-                    if (::write(client, reply.data(), reply.size()) < 0)
+                    // MSG_NOSIGNAL: a client gone mid-reply must not kill the runner with SIGPIPE
+                    if (::send(client, reply.data(), reply.size(), MSG_NOSIGNAL) < 0)
                         break;
                 }
             }

@@ -391,6 +391,7 @@ add_library(ps2_runtime STATIC
     src/lib/phone/phone_server.cpp
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
+    src/lib/ps2_mod_overlay.cpp
     src/lib/ps2_runtime.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp

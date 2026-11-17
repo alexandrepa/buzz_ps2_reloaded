@@ -1,6 +1,7 @@
 #include "runtime/ps2_vfs.h"
 
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_mod_overlay.h"
 #include "runtime/ps2_rom_device.h"
 
 #include <algorithm>
@@ -297,6 +298,8 @@ bool PS2Vfs::resolveHostPath(std::string_view path, const PS2VfsMounts &mounts, 
     std::filesystem::path relative;
     if (base.empty() || !safeRelativePath(parsed.path, relative))
         return false;
+    if (parsed.device == ps2x::iop::Ps2PathDevice::Cdrom && ps2x::modOverlayResolve(base, relative, result))
+        return true; // buzz-native: PS2X_MOD_DIR
     result = (base / relative).lexically_normal();
     return true;
 }
