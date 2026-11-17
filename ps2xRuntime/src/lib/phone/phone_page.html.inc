@@ -34,13 +34,18 @@ header h1 { margin: 0; font-size: 20px; flex: 1; }
 .small { background: transparent; color: var(--dim); border: 1px solid #333344; border-radius: 8px;
   font: inherit; font-size: 14px; padding: 6px 10px; touch-action: manipulation; }
 /* choice of the buzzer */
-#choose { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 14px; }
+#choose { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 14px; min-height: 0; }
 #choose p { margin: 0 0 6px; text-align: center; color: var(--dim); }
+/* 4 buzzers: 2 x 2 squares; 8 buzzers (two sets): 2 columns x 4 rows filling the height */
 .slots { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.slots.eight { flex: 1; max-height: 640px; grid-auto-rows: 1fr; gap: 10px; min-height: 0; }
 .slot { aspect-ratio: 1; border: 0; border-radius: 22px; background: #23233a; color: var(--fg);
   font: 700 22px/1.2 inherit; font-family: inherit; touch-action: manipulation; display: flex;
   flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
 .slot b { font-size: 64px; line-height: 1; }
+.eight .slot { aspect-ratio: auto; min-height: 0; border-radius: 18px; gap: 2px; }
+.eight .slot b { font-size: 46px; }
+.eight .slot.set2 { background: #2a2340; }
 .slot:disabled { opacity: .28; }
 .slot small { font-size: 14px; font-weight: 400; color: var(--dim); }
 /* the buzzer: the big red button, then blue, orange, green, yellow as on the real controller */
@@ -62,6 +67,7 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
   .big { height: auto; width: 100%; max-height: 100%; }
   .slots { grid-template-columns: repeat(4, 1fr); }
   .slot b { font-size: 44px; }
+  .eight .slot b { font-size: 34px; }
 }
 #haptic { position: fixed; left: -100px; top: 0; width: 1px; height: 1px; opacity: 0; }
 #diag { position: fixed; left: 0; right: 0; bottom: 0; margin: 0; padding: 6px; background: #000; color: #0f0;
@@ -82,6 +88,10 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
       <button class="slot" data-slot="2" type="button"><b>2</b><small></small></button>
       <button class="slot" data-slot="3" type="button"><b>3</b><small></small></button>
       <button class="slot" data-slot="4" type="button"><b>4</b><small></small></button>
+      <button class="slot set2" data-slot="5" type="button" hidden><b>5</b><small></small></button>
+      <button class="slot set2" data-slot="6" type="button" hidden><b>6</b><small></small></button>
+      <button class="slot set2" data-slot="7" type="button" hidden><b>7</b><small></small></button>
+      <button class="slot set2" data-slot="8" type="button" hidden><b>8</b><small></small></button>
     </div>
   </section>
   <section id="pad" hidden>
@@ -101,7 +111,8 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
 // Buzz! phone buzzer (buzz-native, phone_server.cpp). Text protocol over one WebSocket on the page's own port:
 //   phone -> runner: hello TOKEN | join N | leave | d B | u B (B: 0 red, 1 yellow, 2 green, 3 orange, 4 blue)
 //                    | pong X (answer to ping) | ping X
-//   runner -> phone: state TAKEN MINE LIT (TAKEN: bit n-1 = buzzer n held by someone; MINE 0..4; LIT 0|1)
+//   runner -> phone: state TAKEN MINE LIT COUNT (TAKEN: bit n-1 = buzzer n held by someone; MINE 0..8; LIT 0|1;
+//                    COUNT 4 or 8 buzzers offered, 8 with the second Buzz! set; absent = 4)
 //                    | ping X | pong X
 // Sleep and reconnection follow quizzy's client/buzzer.js: wakeLock needs a secure context and does not exist over
 // plain HTTP, so the page keeps a silent looping video (helps on Android, not on iOS) and above all reconnects at
@@ -112,7 +123,7 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
   const WATCHDOG_MS = 5000;   // the runner pings every 2 s: silence for 5 s means a dead socket
   const $ = (id) => document.getElementById(id);
   const dot = $("dot"), title = $("title"), msg = $("msg"), choose = $("choose"), pad = $("pad"), change = $("change");
-  let socket = null, retries = 0, lastRx = 0, mine = 0, taken = 0, lit = false, wantSlot = 0, rtt = -1;
+  let socket = null, retries = 0, lastRx = 0, mine = 0, taken = 0, lit = false, wantSlot = 0, rtt = -1, count = 4;
   let wakeLock = null, video = null, wokeAt = 0, wakeReadyMs = -1;
   let profile = { token: "", slot: 0 };
   try { profile = Object.assign(profile, JSON.parse(localStorage.getItem(STORE) || "{}")); } catch (e) { }
@@ -122,7 +133,7 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
     else { for (let i = 0; i < a.length; i++) { a[i] = Math.random() * 256; } }
     profile.token = Array.from(a, (x) => x.toString(16).padStart(2, "0")).join("");
   }
-  const hint = /[?&#]p=?([1-4])/.exec(location.search + location.hash);
+  const hint = /[?&#]p=?([1-8])/.exec(location.search + location.hash);
   if (hint) { profile.slot = Number(hint[1]); }
   wantSlot = profile.slot || 0;
   function save() { try { localStorage.setItem(STORE, JSON.stringify(profile)); } catch (e) { } }
@@ -142,8 +153,10 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
     pad.hidden = !playing;
     change.hidden = !playing;
     title.textContent = playing ? "Buzzer " + mine : "Buzz!";
+    document.querySelector(".slots").classList.toggle("eight", count > 4);
     for (const b of document.querySelectorAll(".slot")) {
       const n = Number(b.dataset.slot);
+      b.hidden = n > count;
       const busy = (taken >> (n - 1)) & 1 && n !== mine;
       b.disabled = !!busy;
       b.querySelector("small").textContent = busy ? "pris" : (n === mine ? "le vôtre" : "libre");
@@ -156,12 +169,13 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
     if (p[0] === "ping") { send("pong " + p[1]); return; }
     if (p[0] === "pong") { rtt = performance.now() - Number(p[1]); return; }
     if (p[0] === "state") {
-      taken = Number(p[1]) | 0; mine = Number(p[2]) | 0; lit = p[3] === "1";
+      taken = Number(p[1]) | 0; mine = Number(p[2]) | 0; lit = p[3] === "1"; count = Number(p[4]) === 8 ? 8 : 4;
       if (wokeAt > 0) { wakeReadyMs = Math.round(performance.now() - wokeAt); wokeAt = 0; }
       if (mine > 0) { wantSlot = mine; if (profile.slot !== mine) { profile.slot = mine; save(); } msg.textContent = ""; }
       else if (wantSlot > 0) {
         // the remembered buzzer: taken again silently after a long sleep, unless someone else has it now
-        if ((taken >> (wantSlot - 1)) & 1) { msg.textContent = "Le buzzer " + wantSlot + " est pris."; wantSlot = 0; profile.slot = 0; save(); }
+        if (wantSlot > count) { msg.textContent = "Pas de buzzer " + wantSlot + " (un seul jeu de buzzers)."; wantSlot = 0; profile.slot = 0; save(); }
+        else if ((taken >> (wantSlot - 1)) & 1) { msg.textContent = "Le buzzer " + wantSlot + " est pris."; wantSlot = 0; profile.slot = 0; save(); }
         else { send("join " + wantSlot); }
       }
       render();

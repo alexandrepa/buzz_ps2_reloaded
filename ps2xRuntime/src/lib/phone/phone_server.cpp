@@ -44,12 +44,13 @@
 
 namespace ps2x::iop
 {
-    extern std::atomic<uint32_t> g_buzzerLeds; // buzzer.cpp: bit c = controller c lit
+    extern std::atomic<uint32_t> g_buzzerLeds; // buzzer.cpp: bit c = player c lit (c = 4 * port + controller)
+    int buzzerSets();                          // buzzer.cpp: 1 or 2 Buzz! sets (PS2X_BUZZ_SETS, 2 by default)
 }
 
 namespace
 {
-    constexpr int kSlots = 4;
+    constexpr int kSlots = 8; // players 1-8 (5-8 only with the second set, PS2X_BUZZ_SETS=2, the default)
     constexpr int64_t kMinPressMs = 120;   // a tap shorter than this is held until then (the game polls once a frame)
     constexpr int64_t kReserveMs = 60000;  // a buzzer stays its phone's this long after the socket drops
     constexpr int64_t kIdleCloseMs = 8000; // no frame for this long (pings every 2 s): the socket is dead
@@ -64,8 +65,10 @@ namespace
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
+    int activeSlots() { return std::min(kSlots, 4 * ps2x::iop::buzzerSets()); }
+
     // ---- buttons, shared with the game (any thread) ----
-    std::atomic<uint32_t> g_held{0};
+    std::atomic<uint64_t> g_held{0};
     std::atomic<int64_t> g_pressedAt[5 * kSlots]; // ns of the last press received, 0 never
 
     // ---- overlay snapshot (server thread -> window thread) ----
@@ -92,7 +95,7 @@ namespace
     struct LatencyStats
     {
         std::mutex m;
-        uint32_t lastBits = 0;
+        uint64_t lastBits = 0;
         uint64_t count = 0;
         double sumMs = 0, maxMs = 0;
     } g_latency;
@@ -385,7 +388,7 @@ namespace
 
         void releaseSlotButtons(int slot)
         {
-            g_held.fetch_and(~(0x1Fu << (5 * slot)), std::memory_order_relaxed);
+            g_held.fetch_and(~(uint64_t{0x1F} << (5 * slot)), std::memory_order_relaxed);
         }
 
         void detach(Conn &c, int64_t now, bool forget)
@@ -448,10 +451,10 @@ namespace
                 if (cmd == "d")
                 {
                     g_pressedAt[bit].store(now, std::memory_order_relaxed);
-                    g_held.fetch_or(1u << bit, std::memory_order_relaxed);
+                    g_held.fetch_or(uint64_t{1} << bit, std::memory_order_relaxed);
                 }
                 else
-                    g_held.fetch_and(~(1u << bit), std::memory_order_relaxed);
+                    g_held.fetch_and(~(uint64_t{1} << bit), std::memory_order_relaxed);
             }
             else if (cmd == "pong")
             {
@@ -472,7 +475,7 @@ namespace
             else if (cmd == "hello" && !arg.empty() && arg.size() <= 64)
             {
                 c.token = arg;
-                for (int s = 0; s < kSlots; ++s)
+                for (int s = 0; s < activeSlots(); ++s)
                     if (m_slots[s].token == c.token && slotFree(s, c, now))
                     {
                         attach(c, s, now);
@@ -484,7 +487,7 @@ namespace
             else if (cmd == "join" && !c.token.empty())
             {
                 const int s = std::atoi(arg.c_str()) - 1;
-                if (s >= 0 && s < kSlots && slotFree(s, c, now))
+                if (s >= 0 && s < activeSlots() && slotFree(s, c, now))
                     attach(c, s, now);
                 m_dirty = true;
                 c.sentState = ~0u;
@@ -519,11 +522,12 @@ namespace
                 if (!c.ws || c.closing || c.token.empty())
                     continue;
                 const uint32_t lit = c.slot >= 0 ? (leds >> c.slot) & 1u : 0u;
-                const uint32_t key = taken | (uint32_t(c.slot + 1) << 4) | (lit << 8);
+                const uint32_t key = taken | (uint32_t(c.slot + 1) << 8) | (lit << 12);
                 if (key == c.sentState)
                     continue;
                 c.sentState = key;
-                sendText(c, "state " + std::to_string(taken) + " " + std::to_string(c.slot + 1) + " " + std::to_string(lit));
+                sendText(c, "state " + std::to_string(taken) + " " + std::to_string(c.slot + 1) + " " + std::to_string(lit) +
+                                " " + std::to_string(activeSlots()));
             }
         }
 
@@ -610,22 +614,22 @@ namespace
 namespace buzz
 {
     // ps2_pad.cpp, at each buzzer poll of the game: the phones' buttons, a press lasting at least kMinPressMs
-    uint32_t phoneButtons()
+    uint64_t phoneButtons()
     {
         if (!g_enabled.load(std::memory_order_relaxed))
             return 0;
-        uint32_t bits = g_held.load(std::memory_order_relaxed);
+        uint64_t bits = g_held.load(std::memory_order_relaxed);
         const int64_t now = nowNs();
         int64_t pressed[5 * kSlots];
         for (int b = 0; b < 5 * kSlots; ++b)
         {
             pressed[b] = g_pressedAt[b].load(std::memory_order_relaxed);
             if (pressed[b] != 0 && now - pressed[b] < kMinPressMs * 1000000)
-                bits |= 1u << b;
+                bits |= uint64_t{1} << b;
         }
         // latency of the runner's own part: press received on the socket -> first poll of the game that sees it
         std::lock_guard<std::mutex> lock(g_latency.m);
-        const uint32_t fresh = bits & ~g_latency.lastBits;
+        const uint64_t fresh = bits & ~g_latency.lastBits;
         g_latency.lastBits = bits;
         for (int b = 0; b < 5 * kSlots; ++b)
             if (((fresh >> b) & 1u) && pressed[b] != 0)
@@ -748,12 +752,13 @@ namespace buzz
             o.qrUrl = v.url;
             o.init = true;
         }
-        // panel at the top right: title, QR code, address, the four buzzers
+        // panel at the top right: title, QR code, address, the buzzers (one column of 4, or two of 4 with 8 players)
+        const int n = activeSlots(), cols = n > 4 ? 2 : 1, rows = (n + cols - 1) / cols;
         const float unit = h / 100.0f;
         const float pw = std::min(w * 0.42f, 44.0f * unit), pad = 2.0f * unit;
         const float qrSide = std::floor((pw - 2 * pad) / o.qr.width) * o.qr.width; // whole pixels per module
         const float title = 3.2f * unit, small = 2.4f * unit, line = 3.6f * unit;
-        const float ph = pad + title + pad * 0.6f + qrSide + pad * 0.6f + small + pad * 0.6f + kSlots * line + small + pad;
+        const float ph = pad + title + pad * 0.6f + qrSide + pad * 0.6f + small + pad * 0.6f + rows * line + small + pad;
         const float px = w - pw - 2.0f * unit, py = 2.0f * unit;
         DrawRectangleRounded(Rectangle{px, py, pw, ph}, 0.06f, 8, Color{12, 12, 24, 225});
         float y = py + pad;
@@ -765,24 +770,40 @@ namespace buzz
         y += qrSide + pad * 0.6f;
         drawTextFit(v.url.c_str(), px + pad, y, small, Color{255, 214, 0, 255});
         y += small + pad * 0.6f;
-        static const Color kOn{61, 220, 132, 255}, kOff{150, 150, 165, 255};
-        for (int s = 0; s < kSlots; ++s)
+        static const Color kOn{61, 220, 132, 255}, kOff{150, 150, 165, 255}, kAway{255, 160, 0, 255};
+        const float colW = (pw - 2 * pad) / cols;
+        for (int s = 0; s < n; ++s)
         {
             char text[96];
             const SlotView &sv = v.slots[s];
-            if (sv.connected && sv.rttMs >= 0)
-                std::snprintf(text, sizeof(text), "Joueur %d : téléphone (%.0f ms)", s + 1, sv.rttMs);
-            else if (sv.connected)
-                std::snprintf(text, sizeof(text), "Joueur %d : téléphone", s + 1);
-            else if (sv.reserved)
-                std::snprintf(text, sizeof(text), "Joueur %d : en veille", s + 1);
-            else
-                std::snprintf(text, sizeof(text), "Joueur %d : libre", s + 1);
-            DrawCircle(static_cast<int>(px + pad + 0.8f * unit), static_cast<int>(y + 1.4f * unit), 0.8f * unit,
-                       sv.connected ? kOn : (sv.reserved ? Color{255, 160, 0, 255} : kOff));
-            drawTextFit(text, px + pad + 2.6f * unit, y, small, sv.connected ? RAYWHITE : kOff);
-            y += line;
+            if (cols == 1) // 4 players: one line each, in full
+            {
+                if (sv.connected && sv.rttMs >= 0)
+                    std::snprintf(text, sizeof(text), "Joueur %d : téléphone (%.0f ms)", s + 1, sv.rttMs);
+                else if (sv.connected)
+                    std::snprintf(text, sizeof(text), "Joueur %d : téléphone", s + 1);
+                else if (sv.reserved)
+                    std::snprintf(text, sizeof(text), "Joueur %d : en veille", s + 1);
+                else
+                    std::snprintf(text, sizeof(text), "Joueur %d : libre", s + 1);
+            }
+            else // 8 players: players 1-4 on the left, 5-8 (second set) on the right, short state
+            {
+                if (sv.connected && sv.rttMs >= 0)
+                    std::snprintf(text, sizeof(text), "J%d : %.0f ms", s + 1, sv.rttMs);
+                else if (sv.connected)
+                    std::snprintf(text, sizeof(text), "J%d : tél.", s + 1);
+                else if (sv.reserved)
+                    std::snprintf(text, sizeof(text), "J%d : veille", s + 1);
+                else
+                    std::snprintf(text, sizeof(text), "J%d : libre", s + 1);
+            }
+            const float cx = px + pad + (s / rows) * colW, cy = y + (s % rows) * line;
+            DrawCircle(static_cast<int>(cx + 0.8f * unit), static_cast<int>(cy + 1.4f * unit), 0.8f * unit,
+                       sv.connected ? kOn : (sv.reserved ? kAway : kOff));
+            drawTextFit(text, cx + 2.6f * unit, cy, small, sv.connected ? RAYWHITE : kOff);
         }
+        y += rows * line;
 #if defined(__ANDROID__)
         drawTextFit("Menu : afficher / masquer", px + pad, y, small * 0.85f, kOff);
 #else

@@ -704,7 +704,7 @@ void main()
 
 // buzz-native: PS2X_CONTROL=<unix socket path> lets a test harness drive the game (tools/dev/native_play.py). One
 // command per line, one reply line each. A path starting with @ is an abstract socket name (Android). 
-//   press p1.red [ms]   hold a buzzer button (default 300 ms)      -> ok
+//   press p1.red [ms]   hold a buzzer button, p1..p8 (default 300 ms)      -> ok
 //   shot <path>         save the last presented frame as PPM       -> ok W H | none
 //   pshot <path>        save the next composed window frame (or PS2X_PRESENT_SIZE's) as PPM -> ok W H | none
 //   pfilter F S [A]     PS2X_PRESENT_FILTER, _SHARP and _AA from now on                         -> ok
@@ -717,7 +717,7 @@ void main()
 //   rwcap <prefix> [n]  RenderWare calls + RDRAM of n images, VU + GS of the same interval (PS2X_RWTRACE=1;
 //                       tools/rwcap/rwtrace) -> ok|off; `rwcap` alone: none|busy|done|off
 namespace buzz { std::atomic<int> g_fps30Active{-1}; } // PS2X_FPS30: 30 images per second in use (ps2_mali_counters.cpp), -1 never on
-namespace buzz { extern std::atomic<uint32_t> g_controlButtons; extern std::atomic<uint32_t> g_pcTraceArm;
+namespace buzz { extern std::atomic<uint64_t> g_controlButtons; extern std::atomic<uint32_t> g_pcTraceArm;
                  void armGsCapture(const std::string &path, uint32_t frames, uint64_t tick); int gsCaptureStatus(); }
 namespace
 {
@@ -769,10 +769,10 @@ namespace
                         static const char *kNames[5] = {"red", "yellow", "green", "orange", "blue"};
                         const size_t dot = button.find('.');
                         const int c = (button.size() > 2 && button[0] == 'p') ? button[1] - '1' : -1;
-                        uint32_t bit = 0;
+                        uint64_t bit = 0;
                         for (int b = 0; b < 5 && dot != std::string::npos; ++b)
-                            if (button.substr(dot + 1) == kNames[b] && c >= 0 && c < 4)
-                                bit = 1u << (5 * c + b);
+                            if (button.substr(dot + 1) == kNames[b] && c >= 0 && c < 8)
+                                bit = uint64_t{1} << (5 * c + b);
                         if (bit)
                         {
                             buzz::g_controlButtons.fetch_or(bit);

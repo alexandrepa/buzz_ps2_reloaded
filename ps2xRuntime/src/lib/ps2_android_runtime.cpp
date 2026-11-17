@@ -1,5 +1,6 @@
 // buzz-native: Android (TV) side of the runner.
-// - Inputs: the TV remote and up to four gamepads become Buzz! buzzers (ps2_pad.cpp). raylib drops DPAD_CENTER (the
+// - Inputs: the TV remote and up to eight gamepads become Buzz! buzzers (ps2_pad.cpp; players 5-8 need the second set,
+//   PS2X_BUZZ_SETS, on by default). raylib drops DPAD_CENTER (the
 //   remote's OK button) and folds every gamepad into gamepad 0, so the NativeActivity input callback is wrapped here:
 //   each input device takes the next free controller slot on its first key press (remote or first pad = player 1).
 //   Colours: OK / Enter / A / Start = red, up / Y = blue, right / B = orange, left / X = green, down / L1 / R1 = yellow
@@ -14,6 +15,7 @@
 #include <android/input.h>
 #include <android/keycodes.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -26,18 +28,19 @@
 
 extern "C" struct android_app *GetAndroidApp(void); // raylib, rcore_android.c
 namespace buzz { void phoneToggleOverlay(); } // phone/phone_server.cpp
+namespace ps2x::iop { int buzzerSets(); }     // ps2xIOP buzzer.cpp: 1 or 2 Buzz! sets (4 or 8 players)
 
 namespace
 {
     enum Colour { kRed = 0, kYellow = 1, kGreen = 2, kOrange = 3, kBlue = 4 }; // bit 5*c + colour (ps2_pad.cpp)
-    constexpr int kSlots = 4;
+    constexpr int kSlots = 8;
     constexpr int64_t kMinPressMs = 200;
 
     int32_t (*g_raylibInput)(android_app *, AInputEvent *) = nullptr;
     std::mutex g_slotMutex;
     int32_t g_slotDevice[kSlots];
     int g_slotsUsed = 0;
-    std::atomic<uint32_t> g_held{0};
+    std::atomic<uint64_t> g_held{0};
     std::atomic<int64_t> g_pressedAt[5 * kSlots];
     uint32_t g_hatBits[kSlots]; // input thread only
 
@@ -53,7 +56,7 @@ namespace
         for (int i = 0; i < g_slotsUsed; ++i)
             if (g_slotDevice[i] == device)
                 return i;
-        if (!assign || g_slotsUsed == kSlots)
+        if (!assign || g_slotsUsed == std::min(kSlots, 4 * ps2x::iop::buzzerSets()))
             return -1;
         g_slotDevice[g_slotsUsed] = device;
         std::fprintf(stderr, "[android] input device %d -> player %d\n", device, g_slotsUsed + 1);
@@ -85,10 +88,10 @@ namespace
         if (down)
         {
             g_pressedAt[bit].store(nowMs(), std::memory_order_relaxed);
-            g_held.fetch_or(1u << bit, std::memory_order_relaxed);
+            g_held.fetch_or(uint64_t{1} << bit, std::memory_order_relaxed);
         }
         else
-            g_held.fetch_and(~(1u << bit), std::memory_order_relaxed);
+            g_held.fetch_and(~(uint64_t{1} << bit), std::memory_order_relaxed);
     }
 
     int32_t inputCallback(android_app *app, AInputEvent *event)
@@ -137,15 +140,15 @@ namespace
 namespace buzz
 {
     // ps2_pad.cpp: buzzer bits held on the remote and gamepads, a press lasting at least kMinPressMs
-    uint32_t androidButtons()
+    uint64_t androidButtons()
     {
-        uint32_t bits = g_held.load(std::memory_order_relaxed);
+        uint64_t bits = g_held.load(std::memory_order_relaxed);
         const int64_t now = nowMs();
         for (int b = 0; b < 5 * kSlots; ++b)
         {
             const int64_t at = g_pressedAt[b].load(std::memory_order_relaxed);
             if (at != 0 && now - at < kMinPressMs)
-                bits |= 1u << b;
+                bits |= uint64_t{1} << b;
         }
         return bits;
     }
