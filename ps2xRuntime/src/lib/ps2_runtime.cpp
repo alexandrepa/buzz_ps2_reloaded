@@ -408,6 +408,7 @@ namespace
 // `pshot <path>` (PS2X_CONTROL) saves the composed frame (the window's, or PS2X_PRESENT_SIZE's) as PPM; `pfilter F S [A]`
 // changes the filter, the sharpening and the anti-aliasing while the game runs (comparisons on the same scene).
 
+namespace buzz { void phoneOverlay(float w, float h); void phoneStart(); } // phone/phone_server.cpp
 namespace buzz_present
 {
     struct Settings
@@ -682,6 +683,7 @@ void main()
         if (!offscreen)
         {
             compose(src, srcW, srcH, aspect, screenW, screenH, nullptr);
+            buzz::phoneOverlay(screenW, screenH); // QR code of the phone buzzers, over the frame (not in the GS image)
             return;
         }
         State &s = state();
@@ -690,6 +692,7 @@ void main()
         BeginTextureMode(s.composed);
         ClearBackground(BLACK);
         compose(src, srcW, srcH, aspect, static_cast<float>(ow), static_cast<float>(oh), &s.composed);
+        buzz::phoneOverlay(static_cast<float>(ow), static_cast<float>(oh));
         EndTextureMode();
         writeShot(s.composed);
         // the composed frame, shown in the window (bilinear: a view of the larger image, not the image itself)
@@ -1368,6 +1371,7 @@ bool PS2Runtime::initialize(const char *title)
 #endif
         if (const char *control = std::getenv("PS2X_CONTROL"))
             std::thread(buzzControlServer, this, std::string(control)).detach();
+        buzz::phoneStart(); // the players' phones as buzzers (phone/phone_server.cpp; PS2X_PHONE_BUZZ=0 turns it off)
         if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);

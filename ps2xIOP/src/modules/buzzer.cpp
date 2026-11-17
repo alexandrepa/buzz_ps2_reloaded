@@ -15,6 +15,7 @@
 #include "module_factories.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -24,8 +25,9 @@ namespace ps2x::iop
 {
     // Returns the 20 button bits (bit 5*c + b, b: 0 red, 1 yellow, 2 green, 3 orange, 4 blue). Set by the host.
     uint32_t (*g_buzzerButtons)() = nullptr;
-    // Last LED state written by the game (bit c = controller c lit), readable by the host.
-    uint32_t g_buzzerLeds = 0;
+    // Last LED state written by the game (bit c = controller c lit), readable by the host (the phone buzzers,
+    // ps2xRuntime/src/lib/phone/phone_server.cpp, light the screen of the matching phone).
+    std::atomic<uint32_t> g_buzzerLeds{0};
 }
 
 namespace ps2x::iop::detail
@@ -103,7 +105,7 @@ namespace ps2x::iop::detail
                         uint32_t leds = 0;
                         for (int c = 0; c < 4; ++c)
                             leds |= (send[1 + c] ? 1u : 0u) << c;
-                        g_buzzerLeds = leds;
+                        g_buzzerLeds.store(leds, std::memory_order_relaxed);
                     }
                     reply[0] = 0u;
                     break;
@@ -124,7 +126,7 @@ namespace ps2x::iop::detail
                 std::lock_guard<std::mutex> lock(m_mutex);
                 metrics.push_back({"calls", m_calls, false});
                 metrics.push_back({"buttons", m_lastReported == ~0u ? 0u : m_lastReported, true});
-                metrics.push_back({"leds", g_buzzerLeds, true});
+                metrics.push_back({"leds", g_buzzerLeds.load(std::memory_order_relaxed), true});
             }
 
         private:

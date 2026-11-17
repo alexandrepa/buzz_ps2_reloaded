@@ -5,6 +5,7 @@
 //   Colours: OK / Enter / A / Start = red, up / Y = blue, right / B = orange, left / X = green, down / L1 / R1 = yellow
 //   (D-pad hats too). A press stays visible for at least 200 ms, so `adb shell input keyevent` (down and up in the same
 //   millisecond) reaches the buzzer poll. BACK is eaten by raylib: the game never quits behind the players' back.
+// - Menu, Info, Guide or Select (remote or pad) shows or hides the QR code of the phone buzzers (phone/phone_server.cpp).
 // - Environment: <files>/env (next to disc/), one VAR=value per line, read before the runtime starts; PS2X_CONTROL
 //   defaults to the abstract socket @buzz-control (adb forward localfilesystem:/tmp/x.sock localabstract:buzz-control).
 // TODO: on-screen touch joystick / button overlay.
@@ -24,6 +25,7 @@
 #include <string>
 
 extern "C" struct android_app *GetAndroidApp(void); // raylib, rcore_android.c
+namespace buzz { void phoneToggleOverlay(); } // phone/phone_server.cpp
 
 namespace
 {
@@ -94,8 +96,16 @@ namespace
         const int32_t device = AInputEvent_getDeviceId(event);
         if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY)
         {
-            const int colour = colourOf(AKeyEvent_getKeyCode(event));
+            const int32_t keycode = AKeyEvent_getKeyCode(event);
+            const int colour = colourOf(keycode);
             const int32_t action = AKeyEvent_getAction(event);
+            if (keycode == AKEYCODE_MENU || keycode == AKEYCODE_INFO || keycode == AKEYCODE_GUIDE ||
+                keycode == AKEYCODE_BUTTON_SELECT)
+            {
+                if (action == AKEY_EVENT_ACTION_DOWN && AKeyEvent_getRepeatCount(event) == 0)
+                    buzz::phoneToggleOverlay();
+                return 1;
+            }
             if (colour >= 0 && (action == AKEY_EVENT_ACTION_DOWN || action == AKEY_EVENT_ACTION_UP))
             {
                 const int slot = slotOf(device, action == AKEY_EVENT_ACTION_DOWN);

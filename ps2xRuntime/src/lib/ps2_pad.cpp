@@ -144,6 +144,7 @@ namespace buzz
 #if defined(__ANDROID__)
     uint32_t androidButtons(); // TV remote and gamepads (ps2_android_runtime.cpp)
 #endif
+    uint32_t phoneButtons(); // the players' phones (phone/phone_server.cpp, PS2X_PHONE_BUZZ)
 }
 namespace
 {
@@ -196,6 +197,7 @@ namespace
 #if defined(__ANDROID__)
         bits |= buzz::androidButtons();
 #endif
+        bits |= buzz::phoneButtons();
         return bits | buzz::g_controlButtons.load(std::memory_order_relaxed);
     }
     struct BuzzKeyboardInstaller
