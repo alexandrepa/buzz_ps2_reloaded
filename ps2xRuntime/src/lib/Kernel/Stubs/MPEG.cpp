@@ -2276,6 +2276,10 @@ namespace ps2_stubs
                     std::cerr << "[MPEG:DemuxPss:BACKPRESSURE] mpeg=0x" << std::hex << mpegAddr << std::dec << " decoded=" << decodedCount << std::endl;
                 });
             }
+            // buzz-native: libmpeg offers a rejected audio packet again on every demux call, also while the video side
+            // is full. Retrying only on demux calls that consume (every ~460 ms here, when the decoded pictures drop below
+            // kMaxDecodedPicturesAhead) let the game's PSS audio buffer run dry between them: holes in movie sound.
+            pumpAllAudioQueues(rdram, runtime);
             setReturnS32(ctx, 0);
             return;
         }
@@ -2369,6 +2373,10 @@ namespace ps2_stubs
                               << " avail=" << availableBytes << std::endl;
                 });
             }
+            // buzz-native: libmpeg offers a rejected audio packet again on every demux call, also while the video side
+            // is full. Retrying only on demux calls that consume (every ~460 ms here, when the decoded pictures drop below
+            // kMaxDecodedPicturesAhead) let the game's PSS audio buffer run dry between them: holes in movie sound.
+            pumpAllAudioQueues(rdram, runtime);
             setReturnS32(ctx, 0);
             return;
         }

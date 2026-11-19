@@ -65,9 +65,14 @@ namespace buzz_spu2
             // 0x400-aligned pieces that often straddle the two halves, so per-half bookkeeping misjudged freshness.
             std::atomic<uint32_t> freshChunks{0};
             uint32_t stallFrames = 0;
+            // BlockTransStatus polls seen during the current stall. A writer that polled twice and still did not refill
+            // the chunk only writes behind the read position (it waits for the chunk to be consumed): waiting cannot
+            // help, so the chunk plays stale as on the console instead of after the full kMaxStallFrames.
+            uint32_t stallPolls = 0;
         };
 
         constexpr uint32_t kMaxStallFrames = kSampleRate / 4;
+        constexpr uint32_t kMinPolledStallFrames = kSampleRate / 50; // 20 ms: a polling writer's chance to refill
 
         struct Core
         {
@@ -346,7 +351,8 @@ namespace buzz_spu2
                         // entering a chunk: was it rewritten since it last played?
                         const uint32_t bit = 1u << (a.pos / 0x400u);
                         const uint32_t fresh = a.freshChunks.load(std::memory_order_acquire);
-                        if ((fresh & bit) == 0u && a.stallFrames < kMaxStallFrames)
+                        const bool writerGaveUp = a.stallPolls >= 2u && a.stallFrames >= kMinPolledStallFrames;
+                        if ((fresh & bit) == 0u && a.stallFrames < kMaxStallFrames && !writerGaveUp)
                         {
                             if (a.stallFrames == 0u && stallLogOn())
                                 std::fprintf(stderr, "[spu-stall] %.1f c%d stall at chunk %u fresh=%x\n", stallLogMs(), c,
@@ -357,10 +363,11 @@ namespace buzz_spu2
                         else
                         {
                             if (a.stallFrames != 0u && stallLogOn())
-                                std::fprintf(stderr, "[spu-stall] %.1f c%d resume chunk %u after %u frames\n", stallLogMs(), c,
-                                             a.pos / 0x400u, a.stallFrames);
+                                std::fprintf(stderr, "[spu-stall] %.1f c%d resume chunk %u after %u frames%s\n", stallLogMs(), c,
+                                             a.pos / 0x400u, a.stallFrames, (fresh & bit) ? "" : " (stale)");
                             a.freshChunks.fetch_and(~bit, std::memory_order_acq_rel);
                             a.stallFrames = 0;
+                            a.stallPolls = 0;
                         }
                     }
                     if (a.active && a.size >= 0x400u && g.runtime && !stalled)
@@ -672,6 +679,7 @@ namespace buzz_spu2
                 a.pos = (p4 > p2 && p4 - p2 < p3) ? ((p4 - p2) & ~1u) : 0u;
                 a.freshChunks.store(~0u, std::memory_order_release); // data written before the start counts as fresh
                 a.stallFrames = 0;
+                a.stallPolls = 0;
                 a.active = true;
                 if (logOn())
                     std::fprintf(stderr, "[SPU2] BlockTrans c%u mode=%x iop=%06x size=%x start=%06x\n", p0 & 1u, p1, p2, p3, p4);
@@ -680,9 +688,11 @@ namespace buzz_spu2
         }
         case 0x8100: // BlockTransStatus(channel, flag): current IOP address, bit 24 = half being played
         {
-            const Adma &a = g.cores[p0 & 1u].adma;
+            Adma &a = g.cores[p0 & 1u].adma;
             if (!a.active || a.size == 0u)
                 return false;
+            if (a.stallFrames != 0u)
+                ++a.stallPolls;
             if (logOn())
             {
                 static uint32_t n = 0;
