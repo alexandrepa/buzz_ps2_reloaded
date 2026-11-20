@@ -246,8 +246,8 @@ namespace gameprofile
         }
     };
 
-    // the profile file of an ELF: PS2X_GAME_PROFILE, else games/<ELF>.profile (or <ELF>.profile) next to the ELF, in
-    // the working directory, the executable's directory or one of their parents
+    // the profile file of an ELF: PS2X_GAME_PROFILE, else games/<family>/<ELF>.profile, games/<ELF>.profile (or
+    // <ELF>.profile) next to the ELF, in the working directory, the executable's directory or one of their parents
     inline std::string findProfile(const std::string &elfPath, const std::string &elf)
     {
         namespace fs = std::filesystem;
@@ -264,6 +264,10 @@ namespace gameprofile
                 for (const fs::path &p : {base / "games" / (elf + ".profile"), base / (elf + ".profile")})
                     if (fs::is_regular_file(p, ec))
                         return p.string();
+                if (fs::is_directory(base / "games", ec)) // one folder per game family (games/schools-quiz/…)
+                    for (const fs::directory_entry &d : fs::directory_iterator(base / "games", ec))
+                        if (d.is_directory(ec) && fs::is_regular_file(d.path() / (elf + ".profile"), ec))
+                            return (d.path() / (elf + ".profile")).string();
                 if (base == base.parent_path())
                     break;
             }
