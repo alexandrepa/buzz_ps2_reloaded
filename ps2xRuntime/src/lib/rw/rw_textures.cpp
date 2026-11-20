@@ -7,6 +7,7 @@
 #include "rw_textures.h"
 #include "rw_trace_format.h"
 #include "ps2_runtime.h"
+#include "../game_profile.h"
 
 #include <algorithm>
 #include <chrono>
@@ -19,7 +20,7 @@
 namespace
 {
     using namespace rwtrace;
-    constexpr uint32_t kUploadRaster = 0x00354218u, kShowRaster = 0x0032f3e0u; // rw_trace_format.h
+    uint32_t kUploadRaster = 0, kShowRaster = 0; // rw._skyTexCacheUploadRaster, rw.RwCameraShowRaster (game_profile.h)
 
     enum Class { CIdentical, CChanged, CNew, CNewSeen, CUnread, CCount };
     const char *kClassNames[CCount] = {"identiques", "modifiés", "nouveaux", "nouveaux au contenu déjà vu", "illisibles"};
@@ -164,7 +165,11 @@ namespace buzz::rwtextures
     void install(PS2Runtime &runtime)
     {
         const char *env = std::getenv("PS2X_RWTEXSTAT");
-        if (!env || std::atoi(env) == 0 || !runtime.hasFunction(kUploadRaster) || !runtime.hasFunction(kShowRaster))
+        if (!env || std::atoi(env) == 0 || !gameprofile::require("PS2X_RWTEXSTAT", {"rw._skyTexCacheUploadRaster", "rw.RwCameraShowRaster"}))
+            return;
+        kUploadRaster = gameprofile::addr("rw._skyTexCacheUploadRaster");
+        kShowRaster = gameprofile::addr("rw.RwCameraShowRaster");
+        if (!runtime.hasFunction(kUploadRaster) || !runtime.hasFunction(kShowRaster))
             return;
         g_rt = &runtime;
         g_skipIdentical = std::atoi(env) == 2;

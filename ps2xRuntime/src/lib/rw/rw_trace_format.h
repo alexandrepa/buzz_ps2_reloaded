@@ -48,7 +48,9 @@ namespace rwtrace
         Kind kind;
         const char *name;
     };
-    // port/rw_symbols.csv; PS2AllMat callbacks missing here are found at run time in the pipelines' nodes
+    // port/rw_symbols.csv; PS2AllMat callbacks missing here are found at run time in the pipelines' nodes. Addresses of
+    // the reference game (SCES-553.86), for the offline readers of its captures: the runtime hooks the game's own,
+    // read by name ("rw." + name) in its address profile (game_profile.h; tests/run_game_profile.sh checks they agree)
     inline constexpr Hook kHooks[] = {
         {0x0032f398u, kCamBegin, "RwCameraBeginUpdate"},
         {0x0032f3b8u, kCamEnd, "RwCameraEndUpdate"},
@@ -80,7 +82,8 @@ namespace rwtrace
         {0x00352e98u, kIm2DIdx, "SkyIm2DRenderIndexedPrimitive"},
         {0x00354218u, kUpload, "_skyTexCacheUploadRaster"},
     };
-    // RxNodeDefinition of the PS2All and PS2AllMat nodes (nodePS2AllCSL.22, nodePS2AllMatCSL.43 in port/rw_data.csv)
+    // RxNodeDefinition of the PS2All and PS2AllMat nodes (nodePS2AllCSL.22, nodePS2AllMatCSL.43 in port/rw_data.csv),
+    // reference game; the runtime reads rw.nodePS2AllCSL / rw.nodePS2AllMatCSL in the game's profile
     constexpr uint32_t kNodeDefPS2All = 0x004bd1e0u, kNodeDefPS2AllMat = 0x004bd230u;
     // plugin extension offsets read in game (docs/RW_LAYOUT.md): skin of RpGeometry and RpAtomic
     constexpr uint32_t kSkinGeometryExt = 0x8cu, kSkinAtomicExt = 0x70u;

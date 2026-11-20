@@ -6,28 +6,26 @@
 #include "rw_raster.h"
 #include "rw_trace_format.h"
 #include "ps2_runtime.h"
+#include "../game_profile.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <unordered_map>
 
 namespace
 {
     using namespace rwtrace;
-    constexpr uint32_t kUploadRaster = 0x00354218u; // _skyTexCacheUploadRaster(RwRaster *, ...)
+    uint32_t kUploadRaster = 0; // rw._skyTexCacheUploadRaster(RwRaster *, ...)
     // functions after which a raster's content may differ: (void *, RwRaster *, flags) driver entries, and
     // _rwSkyRasterSetImage(RwRaster *, RwImage *, flags); both a0 and a1 count as rasters (an extra version is harmless)
-    constexpr uint32_t kVersionHooks[] = {
-        0x00343098u, // SkyRasterLock
-        0x00343968u, // SkyRasterUnlock
-        0x00347a00u, // SkyRasterLockPalette
-        0x00347ab8u, // SkyRasterUnlockPalette
-        0x0033fdf0u, // SkyRasterCreate
-        0x00342150u, // SkyRasterDestroy
-        0x0034fec0u, // _rwSkyRasterSetImage
+    constexpr const char *kVersionHookNames[] = {
+        "rw.SkyRasterLock", "rw.SkyRasterUnlock", "rw.SkyRasterLockPalette", "rw.SkyRasterUnlockPalette",
+        "rw.SkyRasterCreate", "rw.SkyRasterDestroy", "rw._rwSkyRasterSetImage",
     };
+    uint32_t kVersionHooks[std::size(kVersionHookNames)] = {};
 
     constexpr uint32_t kBlockHeader = 0x50u; // A+D tag, TRXPOS, TRXREG, TRXDIR, IMAGE tag before the pixels (palette)
     constexpr uint32_t kMaxParts = 4u;      // IMAGE packets in one block
@@ -190,7 +188,15 @@ namespace buzz::rwraster
     void install(PS2Runtime &runtime)
     {
         const char *env = std::getenv("PS2X_RWRASTER");
-        if (!env || std::atoi(env) == 0 || !runtime.hasFunction(kUploadRaster))
+        if (!env || std::atoi(env) == 0 ||
+            !gameprofile::require("PS2X_RWRASTER", {"rw._skyTexCacheUploadRaster", kVersionHookNames[0], kVersionHookNames[1],
+                                                    kVersionHookNames[2], kVersionHookNames[3], kVersionHookNames[4],
+                                                    kVersionHookNames[5], kVersionHookNames[6]}))
+            return;
+        kUploadRaster = gameprofile::addr("rw._skyTexCacheUploadRaster");
+        for (size_t i = 0; i < std::size(kVersionHookNames); ++i)
+            kVersionHooks[i] = gameprofile::addr(kVersionHookNames[i]);
+        if (!runtime.hasFunction(kUploadRaster))
             return;
         for (uint32_t addr : kVersionHooks)
             if (!runtime.hasFunction(addr))

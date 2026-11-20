@@ -5,6 +5,7 @@
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
 #include "Syscalls/System.h"
+#include "../game_profile.h"
 
 #include <algorithm>
 #include <cassert>
@@ -15,6 +16,29 @@
 
 namespace
 {
+    // buzz-native: RenderWare addresses of the game (game_profile.h), read again when an ELF is loaded. 0: unknown
+    // (the code that needs them stays off)
+    uint32_t g_rwVblHandler = 0, g_rwDmacHandler = 0; // rw.rwDMAVSYNCHandler, rw.rwDMAHandler
+    // the DMA flush loop of _rwDMAForceBufferSwap (idle skip): its head, its first word (lw v1, rwDMADispatchPtr(gp)),
+    // its back edge, and the $gp offsets of the queue variables it polls
+    uint32_t g_rwFlushLoop = 0, g_rwFlushLoopWord = 0, g_rwFlushLoopBranch = 0;
+    uint32_t g_rwOffYield = 0, g_rwOffDispatchPtr = 0, g_rwOffDispatchEnd = 0, g_rwOffDispatching = 0;
+    const gameprofile::OnSelect g_rwAddrs([]
+    {
+        using namespace gameprofile;
+        g_rwVblHandler = addr("rw.rwDMAVSYNCHandler");
+        g_rwDmacHandler = addr("rw.rwDMAHandler");
+        g_rwOffYield = gpOffset("rw.rwDMAHYieldFunc");
+        g_rwOffDispatchPtr = gpOffset("rw.rwDMADispatchPtr");
+        g_rwOffDispatchEnd = gpOffset("rw.rwDMADispatchEnd");
+        g_rwOffDispatching = gpOffset("rw.rwDMADispatching");
+        const bool loop = addr("rw._rwDMAForceBufferSwap.loop") && addr("rw._rwDMAForceBufferSwap.loopBranch") && g_rwOffYield &&
+                          g_rwOffDispatchPtr && g_rwOffDispatchEnd && g_rwOffDispatching;
+        g_rwFlushLoop = loop ? addr("rw._rwDMAForceBufferSwap.loop") : 0u;
+        g_rwFlushLoopBranch = loop ? addr("rw._rwDMAForceBufferSwap.loopBranch") : 0u;
+        g_rwFlushLoopWord = 0x8f830000u | ((0u - g_rwOffDispatchPtr) & 0xFFFFu); // SCES-553.86: 0x8f838e80
+    });
+
     // buzz-native debug (PS2X_RWQ_TRACE=tick): RenderWare DMA queue state around its VBlank/DMAC handlers
     int g_rwTraceCount = 0;
     int g_rwTracking = 0;
@@ -27,14 +51,17 @@ namespace
         }();
         if (tick < s_from || g_rwTraceCount > 60)
             return;
+        if (!gameprofile::require("PS2X_RWQ_TRACE", {"rw.rwDMADispatchPtr", "rw.rwDMADispatchEnd", "rw._rwDMAFlipPending",
+                                                     "rw.rwDMAVsyncCnt", "rw.rwDMADispatching"}))
+            return;
         ++g_rwTraceCount;
-        const uint32_t gpv = 0x517bf0u;
+        using gameprofile::addr;
         uint32_t cur = 0, end = 0;
-        std::memcpy(&cur, ram + gpv - 0x7180u, 4);
-        std::memcpy(&end, ram + gpv - 0x717cu, 4);
+        std::memcpy(&cur, ram + addr("rw.rwDMADispatchPtr"), 4);
+        std::memcpy(&end, ram + addr("rw.rwDMADispatchEnd"), 4);
         std::fprintf(stderr, "[rwq] tick=%llu %s a0=%u paused=%u vbl=%u inflight=%u cur=0x%x end=0x%x\n",
-                     static_cast<unsigned long long>(tick), what, a0, ram[gpv - 0x71e9u], ram[gpv - 0x7177u],
-                     ram[gpv - 0x7188u], cur, end);
+                     static_cast<unsigned long long>(tick), what, a0, ram[addr("rw._rwDMAFlipPending")], ram[addr("rw.rwDMAVsyncCnt")],
+                     ram[addr("rw.rwDMADispatching")], cur, end);
     }
 }
 
@@ -264,7 +291,7 @@ void EeScheduler::run()
                 GuestThread *owner = &acquireInvocationThread();
                 GuestInvocation invocation = std::move(m_pendingInvocations.front());
                 m_pendingInvocations.pop_front();
-                if (invocation.context.pc == 0x33a218u)
+                if (invocation.context.pc == g_rwVblHandler)
                     ++buzz::g_vblHandlerStarts;
                 owner->status = EeThreadStatus::Running;
                 m_currentThreadId = owner->id;
@@ -348,13 +375,13 @@ void EeScheduler::run()
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
-            if (invocation.context.pc == 0x33a218u || invocation.context.pc == 0x339ca8u)
+            if (invocation.context.pc == g_rwVblHandler || invocation.context.pc == g_rwDmacHandler)
             {
-                rwTrace(m_rdram, m_vsyncTick, invocation.context.pc == 0x33a218u ? "vbl-start" : "dmac-start",
+                rwTrace(m_rdram, m_vsyncTick, invocation.context.pc == g_rwVblHandler ? "vbl-start" : "dmac-start",
                         getRegU32(&invocation.context, 4));
-                g_rwTracking = invocation.context.pc == 0x33a218u ? 1 : 2;
+                g_rwTracking = invocation.context.pc == g_rwVblHandler ? 1 : 2;
             }
-            if (invocation.context.pc == 0x33a218u)
+            if (invocation.context.pc == g_rwVblHandler)
             {
                 ++buzz::g_vblHandlerStarts;
                 if (getRegU32(&invocation.context, 4) != 2u)
@@ -368,10 +395,10 @@ void EeScheduler::run()
             continue;
         }
 
-        // buzz-native: RenderWare's DMA flush loop (FUN_0033a900, 0x33a9d8-0x33aa10) only polls the queue cursor and
+        // buzz-native: RenderWare's DMA flush loop (in _rwDMAForceBufferSwap; 0x33a9d8-0x33aa10 in SCES-553.86) only polls the queue cursor and
         // the in-flight count, which change in interrupt handlers. While it would keep spinning, jump the EE clock
         // to the next event (or the end of the time slice) instead of emulating every turn. PS2X_IDLE_SKIP=0 disables.
-        if (context.pc == 0x33a9d8u && running->invocations.empty() && m_pendingInvocations.empty() &&
+        if (context.pc == g_rwFlushLoop && g_rwFlushLoop != 0u && running->invocations.empty() && m_pendingInvocations.empty() &&
             !m_checkpointPending.load(std::memory_order_acquire))
         {
             static const bool s_idleSkip = !(std::getenv("PS2X_IDLE_SKIP") && std::atoi(std::getenv("PS2X_IDLE_SKIP")) == 0);
@@ -382,9 +409,9 @@ void EeScheduler::run()
                 std::memcpy(&value, m_rdram + (address & 0x1FFFFFCu), sizeof(value));
                 return value;
             };
-            const bool isRwFlushLoop = word(0x33a9d8u) == 0x8f838e80u && word(0x33aa10u) == 0x1600fff1u;
-            if (s_idleSkip && isRwFlushLoop && word(gp - 0x78C8u) == 0u &&
-                (word(gp - 0x7180u) != word(gp - 0x717Cu) || (word(gp - 0x7188u) & 0xFFu) != 0u))
+            const bool isRwFlushLoop = word(g_rwFlushLoop) == g_rwFlushLoopWord && word(g_rwFlushLoopBranch) == 0x1600fff1u;
+            if (s_idleSkip && isRwFlushLoop && word(gp - g_rwOffYield) == 0u &&
+                (word(gp - g_rwOffDispatchPtr) != word(gp - g_rwOffDispatchEnd) || (word(gp - g_rwOffDispatching) & 0xFFu) != 0u))
             {
                 // PS2X_WAIT_BLOCK=1 (chantier 1, voie V17, rw_wait.cpp): asleep until the next event or deadline
                 static const bool s_waitBlock = std::getenv("PS2X_WAIT_BLOCK") && std::atoi(std::getenv("PS2X_WAIT_BLOCK")) != 0;
@@ -556,7 +583,7 @@ void EeScheduler::run()
             while (s_fastResume && !m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u &&
                    !m_stopRequested.load(std::memory_order_acquire) && !m_rescheduleRequested &&
                    m_currentThreadId == runningId && !running->resumeCompletion && &running->activeContext() == &context &&
-                   m_debugPublishCountdown != 0u && context.pc != 0u && context.pc != 0x33a9d8u &&
+                   m_debugPublishCountdown != 0u && context.pc != 0u && context.pc != g_rwFlushLoop &&
                    m_pendingInvocations.empty() && s_pcTraceFrom == 0u &&
                    buzz::g_pcTraceArm.load(std::memory_order_relaxed) == 0u && !buzz::g_recompStatOn)
             {
@@ -2396,29 +2423,37 @@ void EeScheduler::processEvent(const EeEvent &event)
                     std::fprintf(stderr, "[threads] id=%d status=%d wait=%d waitId=%d prio=%d pc=0x%x ra=0x%x inv=%u\n", t.id,
                                  static_cast<int>(t.status), static_cast<int>(t.waitReason), t.waitId, t.currentPriority, t.pc,
                                  t.ra, t.invocationDepth);
-                { // Buzz / RenderWare sky DMA queue: in-flight count, read/write cursors; DMAC state
+                // Buzz / RenderWare sky DMA queue: in-flight count, read/write cursors; DMAC state
+                if (gameprofile::require("PS2X_THREAD_DUMP (file DMA de RenderWare)",
+                                         {"game.gp", "rw.rwDMADispatchPtr", "rw.rwDMADispatchEnd", "rw.rwDMADispatching",
+                                          "rw._rwDMAFlipPending", "rw._rwDMAFlipId", "rw._rwDMANumFlipsInQueue", "rw.rwDMAVsyncCnt",
+                                          "rw.rwDMAMinVsyncCnt", "rw.rwDMASavedGP"}))
+                {
+                    using gameprofile::addr, gameprofile::gpOffset;
                     PS2Memory &mem = m_runtime.memory();
                     const uint8_t *ram = mem.getRDRAM();
                     uint32_t cur = 0, end = 0;
-                    std::memcpy(&cur, ram + 0x510a70u, 4);
-                    std::memcpy(&end, ram + 0x510a74u, 4);
+                    std::memcpy(&cur, ram + addr("rw.rwDMADispatchPtr"), 4);
+                    std::memcpy(&end, ram + addr("rw.rwDMADispatchEnd"), 4);
                     uint32_t entry[4] = {};
                     if ((cur & 0x1FFFFFFu) + 16u <= PS2_RAM_SIZE)
                         std::memcpy(entry, ram + (cur & 0x1FFFFFFu), 16);
-                    const uint32_t gpv = 0x517bf0u;
-                    std::fprintf(stderr, "[threads] rwq entry=%08x %08x %08x %08x paused(-71e9)=%u flip(-71e8)=%u -71ea=%u vbl(-7177)=%u min(-78c4)=%u intcMask=0x%x dmacMask=0x%x pending=%zu\n",
-                                 entry[0], entry[1], entry[2], entry[3], ram[gpv - 0x71e9u], ram[gpv - 0x71e8u], ram[gpv - 0x71eau],
-                                 ram[gpv - 0x7177u], ram[gpv - 0x78c4u], m_enabledIntcMask, m_enabledDmacMask, m_pendingInvocations.size());
+                    const uint32_t offFlipPending = gpOffset("rw._rwDMAFlipPending"), offVsync = gpOffset("rw.rwDMAVsyncCnt"),
+                                   offMin = gpOffset("rw.rwDMAMinVsyncCnt");
+                    std::fprintf(stderr, "[threads] rwq entry=%08x %08x %08x %08x paused=%u flip=%u flips=%u vbl=%u min=%u intcMask=0x%x dmacMask=0x%x pending=%zu\n",
+                                 entry[0], entry[1], entry[2], entry[3], ram[addr("rw._rwDMAFlipPending")], ram[addr("rw._rwDMAFlipId")],
+                                 ram[addr("rw._rwDMANumFlipsInQueue")], ram[addr("rw.rwDMAVsyncCnt")], ram[addr("rw.rwDMAMinVsyncCnt")],
+                                 m_enabledIntcMask, m_enabledDmacMask, m_pendingInvocations.size());
                     {
                         uint32_t base = 0;
-                        std::memcpy(&base, ram + gpv - 0x716cu, 4);
+                        std::memcpy(&base, ram + addr("rw.rwDMASavedGP"), 4);
                         const uint32_t b = base & 0x1FFFFFFu;
                         std::fprintf(stderr, "[threads] vbl base=0x%x vbl=%u min=%u paused=%u csr=0x%llx\n", base,
-                                     b > 0x8000u ? ram[b - 0x7177u] : 0u, b > 0x8000u ? ram[b - 0x78c4u] : 0u,
-                                     b > 0x8000u ? ram[b - 0x71e9u] : 0u,
+                                     b > 0x8000u ? ram[b - offVsync] : 0u, b > 0x8000u ? ram[b - offMin] : 0u,
+                                     b > 0x8000u ? ram[b - offFlipPending] : 0u,
                                      static_cast<unsigned long long>(m_runtime.memory().gs().csr.load()));
                         for (const auto &[hid, h] : m_intcHandlers)
-                            if (h.handler == 0x33a218u)
+                            if (h.handler == g_rwVblHandler)
                                 std::fprintf(stderr, "[threads] vbl handler gp=0x%x arg=0x%x\n", h.gp, h.argument);
                     }
                     std::fprintf(stderr, "[threads] vbl handler starts=%llu badA0=%llu\n", static_cast<unsigned long long>(buzz::g_vblHandlerStarts),
@@ -2427,7 +2462,7 @@ void EeScheduler::processEvent(const EeEvent &event)
                         std::fprintf(stderr, "[threads] intc handler id=%d cause=%u fn=0x%x enabled=%d known=%d\n", hid, h.cause,
                                      h.handler, h.enabled ? 1 : 0, m_runtime.hasFunction(h.handler) ? 1 : 0);
                     std::fprintf(stderr, "[threads] rwdma inflight=%u cur=0x%x end=0x%x D_STAT=0x%x VIF1_CHCR=0x%x GIF_CHCR=0x%x GIF_STAT=0x%x VIF1_STAT=0x%x\n",
-                                 ram[0x510a68u], cur, end, mem.readIORegister(0x1000E010u), mem.readIORegister(0x10009000u),
+                                 ram[addr("rw.rwDMADispatching")], cur, end, mem.readIORegister(0x1000E010u), mem.readIORegister(0x10009000u),
                                  mem.readIORegister(0x1000A000u), mem.readIORegister(0x10003020u), mem.readIORegister(0x10003C00u));
                 }
                 for (const EeSemaphoreSnapshot &sema : snap.semaphores)

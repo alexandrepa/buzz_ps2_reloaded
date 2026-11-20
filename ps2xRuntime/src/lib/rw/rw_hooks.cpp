@@ -12,6 +12,7 @@
 #include "rw_mesh.h"
 #include "rw_trace_format.h"
 #include "ps2_runtime.h"
+#include "../game_profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -52,12 +53,13 @@ namespace
     bool g_skin = false; // PS2X_RWSKIN=1: Skin layout meshes too (skinned tokens), never marked
     bool g_xd = false;   // PS2X_RWXD=1: Xd layout meshes too (G3xd tokens, rw_native)
 
-    // PS2X_RWGPU=3
-    constexpr uint32_t kMeshBridge = 0x003be358u, kMatfxBridge = 0x003963a8u, kUvaBridge = 0x00396cd0u; // rw_trace_format.h
-    constexpr uint32_t kXdBridge = 0x0039be30u; // RpPDS_G3x_Gem_MeshPS2AllBridgeCallBack: the G3xd meshes (PS2X_RWXD)
+    // PS2X_RWGPU=3. The game's addresses (game_profile.h), set by install; 0: unknown (never a pc)
+    uint32_t kMeshBridge = 0, kMatfxBridge = 0, kUvaBridge = 0; // rw.RpMeshPS2AllBridgeCallBack, rw.RpPDS_G3_{Matfx,Uva}_...
+    uint32_t kXdBridge = 0; // rw.RpPDS_G3x_Gem_MeshPS2AllBridgeCallBack: the G3xd meshes (PS2X_RWXD)
     // PS2X_RWXD=2 (chantier 2, étape N): the G3x bridge of A4DSkinGenericPER too (no name in port/rw_symbols.csv; the
     // same as the Gem one without the environment pass), whose meshes were unknown to the registry
-    constexpr uint32_t kXdGenericBridge = 0x00397460u;
+    uint32_t kXdGenericBridge = 0; // rw.G3xGenericBridgeCallBack (0x397460 in SCES-553.86)
+    uint32_t kShowRaster = 0;      // rw.RwCameraShowRaster
     int g_tokenMode = 0; // 1: markers, 2: verify (the call stays)
     // instance data (DMA chain) -> its mesh when the bridges that call it are GenericPER ones, 0 for good once a Uva
     // bridge calls it too (its Matfx pass reads the UVs the Uva pass animated in VU memory); under g_mutex
@@ -280,7 +282,7 @@ namespace
     {
         const uint32_t pc = ctx->pc;
         Timed &t = g_timed.at(pc);
-        if (pc == 0x0032f3e0u) // RwCameraShowRaster: an image
+        if (pc == kShowRaster) // RwCameraShowRaster: an image
             statReport();
         const uint64_t t0 = nowNs();
         t.original(rdram, ctx, runtime);
@@ -300,11 +302,19 @@ namespace
     //   q1018..q1023: the bridge's strip tag (gifTag128 as it leaves it), material colour and surface properties
     //     scaled, skyClipVect1, skyClipVect2, the switch word (pipeData + 0x28 & 7);
     //   q982..q990 (Gem bridge): the A+D registers and tags of its passes, the environment frame's LTM, its coefficient.
-    constexpr uint32_t kXdSkinSetup = 0x00397ef8u, kSkinMatrixUpdating = 0x00398810u, kA4dLightingUpload = 0x00395610u;
-    constexpr uint32_t kOpenVU1SetupPktNew = 0x00350180u, kOpenVIFPkt = 0x0033b328u;
-    constexpr uint32_t kSkinGeometryOffset = 0x004bb0a8u; // RpSkin's offset in RpGeometry (read by the setup)
-    constexpr uint32_t kCurrentCamera = 0x00526588u, kGifTag128 = 0x003f8e90u, kClipVect1 = 0x003f8f10u, kXMaxYMax = 0x003f8f70u;
-    constexpr uint32_t kEnvConstants = 0x004ba380u; // q990 of the Gem bridge
+    // the game's addresses (game_profile.h), set by install when PS2X_RWDIRECT(_VERIFY) is on: rw.G3xSkinAtomicSetup,
+    // rw._rpSkinMatrixUpdating, rw.RpPDS_G3x_A4D_LightingUpload, rw.openVU1SetupPktNew, rw._rwDMAOpenVIFPkt
+    uint32_t kXdSkinSetup = 0, kSkinMatrixUpdating = 0, kA4dLightingUpload = 0, kOpenVU1SetupPktNew = 0, kOpenVIFPkt = 0;
+    uint32_t kSkinGeometryOffset = 0; // rw.skinGeometryExtOffset: RpSkin's offset in RpGeometry (read by the setup)
+    // rw.ourGlobals (the current camera first), rw.gifTag128, rw.skyClipVect1, rw.xMaxYMax128
+    uint32_t kCurrentCamera = 0, kGifTag128 = 0, kClipVect1 = 0, kXMaxYMax = 0;
+    uint32_t kEnvConstants = 0; // rw.gemEnvConstants: q990 of the Gem bridge
+    // variables read through $gp, as offsets (gp - offset; SCES-553.86 in brackets): rw._rwDMAPktPtr (0x71f8),
+    // rw.g3xGemColourScales (0x7c10), rw.g3xColourScales (0x7c60), rw.skyPrim_State (0x7828), rw.skyUserSwitch2
+    // (0x77cc), rw.MatFXMaterialDataOffset (0x75f8), rw.skyRasterExt (0x7160), rw.skyFogcol (0x7850, then + 4),
+    // rw.skyUploadedCode (0x77d4)
+    uint32_t kGpPktPtr = 0, kGpGemScales = 0, kGpScales = 0, kGpPrimState = 0, kGpUserSwitch2 = 0, kGpMatFxOffset = 0,
+             kGpRasterExt = 0, kGpFogcol = 0, kGpUploadedCode = 0;
     constexpr uint32_t kFrameLtm = 0x50u, kLightColour = 0x18u;
     uint8_t g_shadow[1024u * 16u]; // EE thread
     uint32_t g_shadowBones = 0, g_shadowAtomic = 0, g_boneMatrices = 0;
@@ -383,7 +393,7 @@ namespace
         {
             // the bridge's own packet (38 qwords for Gem, 18 for the generic one), not those of the texture cache it calls
             if (g_bridgePacket && a0 == 0u && a1 == g_bridgeQwords)
-                g_bridgePacket = m.r32(getRegU32(ctx, 28) - 0x71f8u);
+                g_bridgePacket = m.r32(getRegU32(ctx, 28) - kGpPktPtr);
         }
         else if (pc == kSkinMatrixUpdating)
             g_boneMatrices = getRegU32(ctx, 2);
@@ -453,8 +463,8 @@ namespace
             return b;
         };
         const bool gem = pc == kXdBridge;
-        const uint32_t k = gp - (gem ? 0x7c10u : 0x7c60u); // colour scale, textured colour scale, alpha scale, surface scale
-        const uint32_t primState = m.r32(gp - 0x7828u);
+        const uint32_t k = gp - (gem ? kGpGemScales : kGpScales); // colour scale, textured colour scale, alpha scale, surface scale
+        const uint32_t primState = m.r32(gp - kGpPrimState);
         const float colourScale = f32((primState & 0x10u) ? k + 4u : k), alphaScale = f32(k + 8u), surfaceScale = f32(k + 12u);
         shadowPut(1018u, m.at(kGifTag128, 16u));
         shadowWords(1019u, bits(static_cast<float>(m.r8(pipeData + 0x44u)) * colourScale), bits(static_cast<float>(m.r8(pipeData + 0x45u)) * colourScale),
@@ -463,11 +473,11 @@ namespace
         shadowWords(1020u, bits(f32(surface) * surfaceScale), bits(f32(surface + 4u) * surfaceScale), bits(f32(surface + 8u) * surfaceScale),
                     m.r32(pipeData + 0x1cu));
         shadowPut(1021u, m.at(kClipVect1, 32u), 32u);
-        shadowWords(1023u, m.r8(pipeData + 0x28u) & 7u, 0u, 0u, m.r32(gp - 0x77ccu));
+        shadowWords(1023u, m.r8(pipeData + 0x28u) & 7u, 0u, 0u, m.r32(gp - kGpUserSwitch2));
         if (gem)
         {
-            const uint32_t material = m.r32(m.r32(pipeData + 0x2cu) + 8u), fx = m.r32(material + m.r32(gp - 0x75f8u));
-            const uint32_t texture = m.r32(material), envTexture = m.r32(fx + 4u), rasterExt = m.r32(gp - 0x7160u);
+            const uint32_t material = m.r32(m.r32(pipeData + 0x2cu) + 8u), fx = m.r32(material + m.r32(gp - kGpMatFxOffset));
+            const uint32_t texture = m.r32(material), envTexture = m.r32(fx + 4u), rasterExt = m.r32(gp - kGpRasterExt);
             const auto tex0 = [&](uint32_t tex, uint32_t reg, uint32_t row)
             {
                 const uint32_t ext = tex ? m.r32(tex) + rasterExt : 0u;
@@ -479,7 +489,7 @@ namespace
             shadowWords(982u, 1u, 0x20000000u, 0xeeu, 0u);
             shadowWords(983u, m.r32(fx + 0x30u), m.r32(fx + 0x34u), 0x3du, 0u);
             tex0(envTexture, 7u, 984u);
-            shadowWords(985u, m.r32(gp - 0x7850u), m.r32(gp - 0x784cu), 0x3du, 0u);
+            shadowWords(985u, m.r32(gp - kGpFogcol), m.r32(gp - kGpFogcol + 4u), 0x3du, 0u);
             tex0(texture, 6u, 986u);
             shadowWords(987u, 0u, ((((m.r8(pipeData + 0x28u) & 1u) << 5) | m.r8(pipeData + 0x29u) | 0x258u) << 15) | 0x30004000u, 0x412u, 0u);
             shadowPut(988u, m.at(frame + kFrameLtm, 16u));
@@ -525,12 +535,12 @@ namespace
     bool directRewrite(const Mem &m, uint32_t pc, uint32_t gp, uint32_t packet, uint32_t chain, uint32_t lastProgram)
     {
         const bool gem = pc == kXdBridge;
-        const uint32_t head = gem ? 33u : 16u, tail = gem ? 3u : 0u, end = m.r32(gp - 0x71f8u);
+        const uint32_t head = gem ? 33u : 16u, tail = gem ? 3u : 0u, end = m.r32(gp - kGpPktPtr);
         if (end <= packet || ((end - packet) & 15u) != 0u)
             return false;
         const uint32_t n = (end - packet) / 16u, code = n - head - 1u - tail;
         uint8_t *q = n >= head + 1u + tail && code <= 1u ? const_cast<uint8_t *>(m.at(packet, n * 16u)) : nullptr;
-        uint8_t *pointer = const_cast<uint8_t *>(m.at(gp - 0x71f8u, 4u)), *program = const_cast<uint8_t *>(m.at(gp - 0x77d4u, 4u));
+        uint8_t *pointer = const_cast<uint8_t *>(m.at(gp - kGpPktPtr, 4u)), *program = const_cast<uint8_t *>(m.at(gp - kGpUploadedCode, 4u));
         if (!q || !pointer || !program)
             return false;
         const auto word = [&](uint32_t qword, uint32_t i)
@@ -628,7 +638,7 @@ namespace
         }
         const uint32_t ra = getRegU32(ctx, 31), gp = getRegU32(ctx, 28);
         const bool tryDirect = g_direct && xdMarked && markerMesh;
-        const uint32_t lastProgram = tryDirect ? m.r32(gp - 0x77d4u) : 0u;
+        const uint32_t lastProgram = tryDirect ? m.r32(gp - kGpUploadedCode) : 0u;
         g_bridgePacket = tryDirect ? 1u : 0u;
         g_bridgeQwords = pc == kXdBridge ? 0x26u : 0x12u;
         original(rdram, ctx, runtime);
@@ -647,7 +657,7 @@ namespace
         {
             if (g_directLayout.fetch_add(1, std::memory_order_relaxed) < 12u)
             {
-                const uint32_t end = m.r32(gp - 0x71f8u);
+                const uint32_t end = m.r32(gp - kGpPktPtr);
                 std::fprintf(stderr, "[rwhooks] DIRECT LAYOUT pc %08x packet %08x end %08x (%d qwords) chain %08x:", pc, packet, end,
                              static_cast<int>(end - packet) / 16, chain);
                 for (uint32_t a = packet; a < end && a < packet + 44u * 16u && packet > 1u; a += 16u)
@@ -665,11 +675,22 @@ namespace buzz::rwhooks
         const char *env = std::getenv("PS2X_RWGPU");
         if (!env || std::atoi(env) < 2)
             return;
+        if (!gameprofile::require("PS2X_RWGPU>=2 (jetons)", {"rw.RpMeshPS2AllBridgeCallBack", "rw.RpPDS_G3_Matfx_PS2AllMatBridgeCallBack",
+                                                              "rw.RpPDS_G3_Uva_PS2AllMatBridgeCallBack",
+                                                              "rw.RpPDS_G3x_Gem_MeshPS2AllBridgeCallBack"}))
+            return;
+        using gameprofile::addr;
+        kMeshBridge = addr("rw.RpMeshPS2AllBridgeCallBack");
+        kMatfxBridge = addr("rw.RpPDS_G3_Matfx_PS2AllMatBridgeCallBack");
+        kUvaBridge = addr("rw.RpPDS_G3_Uva_PS2AllMatBridgeCallBack");
+        kXdBridge = addr("rw.RpPDS_G3x_Gem_MeshPS2AllBridgeCallBack");
+        kXdGenericBridge = addr("rw.G3xGenericBridgeCallBack");
+        kShowRaster = addr("rw.RwCameraShowRaster");
         g_rt = &runtime;
         g_stat = std::getenv("PS2X_RWDIRECT_STAT") && std::atoi(std::getenv("PS2X_RWDIRECT_STAT")) != 0;
         const auto timed = [&](uint32_t addr, const char *name)
         {
-            if (!g_stat || !runtime.hasFunction(addr) || g_timed.count(addr))
+            if (!g_stat || !addr || !runtime.hasFunction(addr) || g_timed.count(addr))
                 return;
             g_timed[addr] = Timed{name, runtime.lookupFunction(addr)};
             runtime.replaceFunction(addr, &onTimed);
@@ -677,14 +698,16 @@ namespace buzz::rwhooks
         for (const Hook &h : kHooks)
         {
             // Im3D: client vertices of the image, no persistent mesh
-            if (h.kind != kBridge || h.addr == 0x00323188u || !runtime.hasFunction(h.addr))
+            const uint32_t at = addr(std::string("rw.") + h.name);
+            if (h.kind != kBridge || std::string_view(h.name) == "RwIm3DPS2AllBridgeCallBack" || !at || !runtime.hasFunction(at))
                 continue;
-            g_original[h.addr] = runtime.lookupFunction(h.addr); // the trace's entry when it is on: chained
-            runtime.replaceFunction(h.addr, &onBridge);
+            g_original[at] = runtime.lookupFunction(at); // the trace's entry when it is on: chained
+            runtime.replaceFunction(at, &onBridge);
         }
         // PS2X_RWDIRECT=1 implies PS2X_RWXD=2 (and PS2X_RWXDSETUP=2, rw_native)
         const bool directWanted = std::getenv("PS2X_RWDIRECT") && std::atoi(std::getenv("PS2X_RWDIRECT")) != 0;
-        if (((std::getenv("PS2X_RWXD") && std::atoi(std::getenv("PS2X_RWXD")) >= 2) || directWanted) && runtime.hasFunction(kXdGenericBridge))
+        if (((std::getenv("PS2X_RWXD") && std::atoi(std::getenv("PS2X_RWXD")) >= 2) || directWanted) &&
+            gameprofile::require("PS2X_RWXD=2", {"rw.G3xGenericBridgeCallBack"}) && runtime.hasFunction(kXdGenericBridge))
         {
             g_original[kXdGenericBridge] = runtime.lookupFunction(kXdGenericBridge);
             runtime.replaceFunction(kXdGenericBridge, &onBridge);
@@ -693,8 +716,27 @@ namespace buzz::rwhooks
         g_direct = directWanted && std::getenv("PS2X_RWXD") && std::atoi(std::getenv("PS2X_RWXD")) != 0 && std::atoi(env) >= 3;
         g_directPackets = !g_direct && directVerify >= 2;
         g_directVerify = g_direct || directVerify != 0;
+        if (g_directVerify &&
+            !gameprofile::require("PS2X_RWDIRECT(_VERIFY)",
+                                  {"game.gp", "rw.G3xSkinAtomicSetup", "rw._rpSkinMatrixUpdating", "rw.RpPDS_G3x_A4D_LightingUpload",
+                                   "rw.openVU1SetupPktNew", "rw._rwDMAOpenVIFPkt", "rw.skinGeometryExtOffset", "rw.ourGlobals",
+                                   "rw.gifTag128", "rw.skyClipVect1", "rw.xMaxYMax128", "rw.gemEnvConstants", "rw._rwDMAPktPtr",
+                                   "rw.g3xGemColourScales", "rw.g3xColourScales", "rw.skyPrim_State", "rw.skyUserSwitch2",
+                                   "rw.MatFXMaterialDataOffset", "rw.skyRasterExt", "rw.skyFogcol", "rw.skyUploadedCode"}))
+            g_direct = g_directPackets = g_directVerify = false;
         if (g_directVerify)
         {
+            using gameprofile::gpOffset;
+            kXdSkinSetup = addr("rw.G3xSkinAtomicSetup"), kSkinMatrixUpdating = addr("rw._rpSkinMatrixUpdating");
+            kA4dLightingUpload = addr("rw.RpPDS_G3x_A4D_LightingUpload"), kOpenVU1SetupPktNew = addr("rw.openVU1SetupPktNew");
+            kOpenVIFPkt = addr("rw._rwDMAOpenVIFPkt"), kSkinGeometryOffset = addr("rw.skinGeometryExtOffset");
+            kCurrentCamera = addr("rw.ourGlobals"), kGifTag128 = addr("rw.gifTag128"), kClipVect1 = addr("rw.skyClipVect1");
+            kXMaxYMax = addr("rw.xMaxYMax128"), kEnvConstants = addr("rw.gemEnvConstants");
+            kGpPktPtr = gpOffset("rw._rwDMAPktPtr"), kGpGemScales = gpOffset("rw.g3xGemColourScales");
+            kGpScales = gpOffset("rw.g3xColourScales"), kGpPrimState = gpOffset("rw.skyPrim_State");
+            kGpUserSwitch2 = gpOffset("rw.skyUserSwitch2"), kGpMatFxOffset = gpOffset("rw.MatFXMaterialDataOffset");
+            kGpRasterExt = gpOffset("rw.skyRasterExt"), kGpFogcol = gpOffset("rw.skyFogcol");
+            kGpUploadedCode = gpOffset("rw.skyUploadedCode");
             for (const uint32_t addr : {kXdSkinSetup, kSkinMatrixUpdating, kA4dLightingUpload, kOpenVU1SetupPktNew, kOpenVIFPkt})
                 if (runtime.hasFunction(addr) && (g_direct || addr != kOpenVIFPkt))
                 {
@@ -709,15 +751,15 @@ namespace buzz::rwhooks
         // after the bridges: a bridge's time is its entry onBridge (mesh registry included)
         for (const Hook &h : kHooks)
             if (h.kind == kBridge || h.kind == kSetup || h.kind == kNode || h.kind == kShow || h.kind == kUpload)
-                timed(h.addr, h.name);
-        timed(0x00397460u, "fn_397460(G3x bridge)");
-        timed(0x00354d18u, "RpSkyTexCacheAccessRaster");
-        timed(0x00355850u, "RpSkyTexCacheAccessSpeculate");
-        timed(0x0033b328u, "_rwDMAOpenVIFPkt");
-        timed(0x0031fb18u, "WorldSectorRender");
-        timed(0x00315e18u, "RpClumpRender");
-        timed(0x00315c10u, "AtomicDefaultRenderCallBack");
-        timed(0x0031f8c8u, "RpWorldRender");
+                timed(addr(std::string("rw.") + h.name), h.name);
+        timed(kXdGenericBridge, "fn_397460(G3x bridge)");
+        timed(addr("rw.RpSkyTexCacheAccessRaster"), "RpSkyTexCacheAccessRaster");
+        timed(addr("rw.RpSkyTexCacheAccessSpeculate"), "RpSkyTexCacheAccessSpeculate");
+        timed(addr("rw._rwDMAOpenVIFPkt"), "_rwDMAOpenVIFPkt");
+        timed(addr("rw.WorldSectorRender"), "WorldSectorRender");
+        timed(addr("rw.RpClumpRender"), "RpClumpRender");
+        timed(addr("rw.AtomicDefaultRenderCallBack"), "AtomicDefaultRenderCallBack");
+        timed(addr("rw.RpWorldRender"), "RpWorldRender");
         rwobj::g_findMesh = &findMesh;
         rwobj::g_mesh = &mesh;
         g_skin = std::getenv("PS2X_RWSKIN") && std::atoi(std::getenv("PS2X_RWSKIN")) != 0;

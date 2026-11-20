@@ -6,6 +6,7 @@
 #include "rw_trace_format.h"
 #include "ps2_runtime.h"
 #include "runtime/ee_scheduler.h"
+#include "../game_profile.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -47,9 +48,11 @@ namespace
 
     void onEntry(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 
+    uint32_t g_nodeDefPS2AllMat = 0; // rw.nodePS2AllMatCSL of the game (kNodeDefPS2AllMat in SCES-553.86)
+
     void hookAddress(uint32_t addr, Kind kind)
     {
-        if (g_hooks.count(addr) || !g_rt->hasFunction(addr))
+        if (!addr || g_hooks.count(addr) || !g_rt->hasFunction(addr))
             return;
         g_hooks[addr] = {kind, g_rt->lookupFunction(addr)};
         g_rt->replaceFunction(addr, &onEntry);
@@ -65,7 +68,7 @@ namespace
         for (uint32_t i = 0; i < count; ++i)
         {
             const uint32_t node = nodes + 40u * i, pvt = m.r32(node + 20);
-            if (m.r32(node) != kNodeDefPS2AllMat || !pvt)
+            if (m.r32(node) != g_nodeDefPS2AllMat || !pvt)
                 continue;
             if (const uint32_t cb = m.r32(pvt + 8))
                 hookAddress(cb, kInstance);
@@ -227,8 +230,11 @@ namespace buzz::rwtrace
             if (const char *f = std::getenv("PS2X_RWTRACE_FRAMES"))
                 g_textFrameLimit = std::strtoull(f, nullptr, 10);
         }
+        // kHooks: the reference game's addresses (offline readers); the game's own come from its profile, by name
+        g_nodeDefPS2AllMat = gameprofile::addr("rw.nodePS2AllMatCSL");
         for (const Hook &h : kHooks)
-            hookAddress(h.addr, h.kind);
+            if (gameprofile::require("PS2X_RWTRACE (en partie)", {std::string("rw.") + h.name}))
+                hookAddress(gameprofile::addr(std::string("rw.") + h.name), h.kind);
         std::fprintf(stderr, "[rwtrace] %zu points d'entrée RenderWare tracés%s\n", g_hooks.size(),
                      g_text ? " (liste des appels écrite)" : "");
     }

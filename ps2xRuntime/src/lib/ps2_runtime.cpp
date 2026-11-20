@@ -15,6 +15,7 @@
 #include "rw/rw_raster.h"
 #include "rw/rw_cpu.h"
 #include "rw/rw_wait.h"
+#include "game_profile.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
@@ -1639,6 +1640,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
 
     m_iopSubsystem->reset();
 
+    gameprofile::select(elfPath, m_cpuContext.pc); // buzz-native: the game's addresses (game_profile.h)
     ps2_game_overrides::applyMatching(*this,
                                       elfPath,
                                       m_cpuContext.pc,
@@ -3663,11 +3665,12 @@ namespace
     } g_buzzProfiler;
 }
 
-// buzz-native: Buzz! (SCES-553.86) game-specific overrides.
+// buzz-native: Buzz! game-specific overrides, for every game with an address profile (game_profile.h): the reference
+// game (SCES-553.86) and the other games of the same engine (games/<ELF>.profile).
 #include "game_overrides.h"
 namespace
 {
-    // Video player ring (0x525d08 + 0x48): FUN_002d1f48(ring, n) is called by the demux stream callback after it
+    // Video player ring (ring + 0x48): buzz.videoRingAdvance (FUN_002d1f48 in SCES-553.86)(ring, n) is called by the demux stream callback after it
     // copied n bytes of video stream into the ring. On a PS2 the bytes are later DMA'd to the IPU by the
     // sceMpegCbNodata callback, which frees the ring. The native sceMpeg decoder consumes the demuxed data
     // directly and never calls that callback, so the ring filled up and the player hung at the end of the
@@ -3684,26 +3687,27 @@ namespace
         ctx->pc = getRegU32(ctx, 31);
     }
 
-    // FUN_0023aaf8(type) stores the display type (0 = PAL, 1 = NTSC) that the boot script sets with
+    // buzz.setDisplayType (FUN_0023aaf8)(type) stores the display type (buzz.displayType) (0 = PAL, 1 = NTSC) that the boot script sets with
     // SetDisplayTypeName("PAL"). The PAL build keeps the NTSC code paths: the game picks the GS mode
     // (SetGsCrt 2, 640x448) and its tick rates (60 instead of 50 per second) from this type. Pinning it
     // to NTSC runs the game at 60 Hz at its normal speed. PS2X_NTSC=0 keeps the PAL build.
+    uint32_t g_displayType = 0; // buzz.displayType
     void buzzSetDisplayType(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)runtime;
         const uint32_t ntsc = 1u;
-        std::memcpy(rdram + 0x003F625Cu, &ntsc, sizeof(ntsc));
+        std::memcpy(rdram + g_displayType, &ntsc, sizeof(ntsc));
         ctx->pc = getRegU32(ctx, 31);
     }
 
     // PS2X_FPS30=1 (chantier 2, step C; off by default): 30 images per second, the game keeps its 60 Hz pace.
     // Everything in the game counts frames (fixed step of 1 / 60 s, loadings and waits in frames), so the logic
     // must still run 60 times per second: the main loop (FUN_00105640) runs unchanged, but its two render calls,
-    // FUN_0023ab18 (clear, camera begin) and FUN_0023ac00 (scene render, camera end, flip), are skipped every
-    // other pass. The guest VBlank stays at 60 Hz; RenderWare's VBlank handler (rwDMAVSYNCHandler, 0x33a218)
-    // only flips once its VBlank count reaches _rwDMAMinVsyncCnt (gp - 0x78c4, a byte the game leaves at 0):
-    // 2 makes every rendered frame last two VBlanks, so two logic passes fit in each.
-    constexpr uint32_t kRwDmaMinVsyncCnt = 0x00517BF0u - 0x78C4u;
+    // buzz.beginRender (FUN_0023ab18: clear, camera begin) and buzz.endRender (FUN_0023ac00: scene render, camera end,
+    // flip), are skipped every other pass. The guest VBlank stays at 60 Hz; RenderWare's VBlank handler
+    // (rwDMAVSYNCHandler) only flips once its VBlank count reaches rwDMAMinVsyncCnt (gp - 0x78c4 in SCES-553.86, a
+    // byte the game leaves at 0): 2 makes every rendered frame last two VBlanks, so two logic passes fit in each.
+    uint32_t g_rwDmaMinVsyncCnt = 0; // rw.rwDMAMinVsyncCnt
     // PS2X_FPS30_AB=N (measurement): 30 then 60 images per second alternately, N seconds each, within one scene;
     // the state in use goes to buzz::g_fps30Active (fps30 column of PS2X_MALI_COUNTERS)
     PS2Runtime::RecompiledFunction g_fps30Begin = nullptr, g_fps30End = nullptr;
@@ -3719,7 +3723,7 @@ namespace
             on = (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - s_start).count() / g_fps30AbSeconds) % 2 != 0;
         }
         buzz::g_fps30Active.store(on ? 1 : 0, std::memory_order_relaxed);
-        rdram[kRwDmaMinVsyncCnt] = on ? 2u : 0u;
+        rdram[g_rwDmaMinVsyncCnt] = on ? 2u : 0u;
         g_fps30Skip = on && !g_fps30Skip;
         if (g_fps30Skip)
             ctx->pc = getRegU32(ctx, 31);
@@ -3737,20 +3741,32 @@ namespace
 
     void applyBuzzOverrides(PS2Runtime &runtime)
     {
-        runtime.replaceFunction(0x002D1F48u, &buzzVideoRingAdvance);
+        if (!gameprofile::known())
+            return; // no address profile for this game (message from gameprofile::select)
+        if (gameprofile::require("anneau vidéo", {"buzz.videoRingAdvance"}))
+            runtime.replaceFunction(gameprofile::addr("buzz.videoRingAdvance"), &buzzVideoRingAdvance);
         const char *ntsc = std::getenv("PS2X_NTSC");
-        if (!ntsc || std::atoi(ntsc) != 0)
-            runtime.replaceFunction(0x0023AAF8u, &buzzSetDisplayType);
+        bool ntscOn = !ntsc || std::atoi(ntsc) != 0;
+        if (ntscOn && gameprofile::require("PS2X_NTSC", {"buzz.setDisplayType", "buzz.displayType"}))
+        {
+            g_displayType = gameprofile::addr("buzz.displayType");
+            runtime.replaceFunction(gameprofile::addr("buzz.setDisplayType"), &buzzSetDisplayType);
+        }
+        else
+            ntscOn = false;
         const char *fps30 = std::getenv("PS2X_FPS30");
         g_fps30AbSeconds = std::getenv("PS2X_FPS30_AB") ? std::max(0, std::atoi(std::getenv("PS2X_FPS30_AB"))) : 0;
-        if (((fps30 && std::atoi(fps30) != 0) || g_fps30AbSeconds > 0) && (!ntsc || std::atoi(ntsc) != 0))
+        if (((fps30 && std::atoi(fps30) != 0) || g_fps30AbSeconds > 0) && ntscOn &&
+            gameprofile::require("PS2X_FPS30", {"buzz.beginRender", "buzz.endRender", "rw.rwDMAMinVsyncCnt"}))
         {
-            g_fps30Begin = runtime.lookupFunction(0x0023AB18u);
-            g_fps30End = runtime.lookupFunction(0x0023AC00u);
+            const uint32_t begin = gameprofile::addr("buzz.beginRender"), end = gameprofile::addr("buzz.endRender");
+            g_rwDmaMinVsyncCnt = gameprofile::addr("rw.rwDMAMinVsyncCnt");
+            g_fps30Begin = runtime.lookupFunction(begin);
+            g_fps30End = runtime.lookupFunction(end);
             if (g_fps30Begin && g_fps30End)
             {
-                runtime.replaceFunction(0x0023AB18u, &buzzFps30BeginRender);
-                runtime.replaceFunction(0x0023AC00u, &buzzFps30EndRender);
+                runtime.replaceFunction(begin, &buzzFps30BeginRender);
+                runtime.replaceFunction(end, &buzzFps30EndRender);
                 std::fprintf(stderr, "[buzz] PS2X_FPS30: 30 images per second (logic at 60 Hz, one pass in two rendered)\n");
             }
         }
@@ -3766,7 +3782,8 @@ namespace
         buzz::rwraster::install(runtime); // PS2X_RWRASTER=1 (chantier 1, voie V14)
         buzz::rwcpu::install(runtime);    // PS2X_RWCPU=1 (chantier 1, voie V24)
         buzz::rwwait::install(runtime); // PS2X_WAIT_BLOCK=1 (chantier 1, voie V17)
-        std::fprintf(stderr, "[buzz] game overrides applied (video ring%s)\n", !ntsc || std::atoi(ntsc) != 0 ? ", NTSC 60 Hz" : "");
+        std::fprintf(stderr, "[buzz] game overrides applied (video ring%s)\n", ntscOn ? ", NTSC 60 Hz" : "");
     }
 }
-PS2_REGISTER_GAME_OVERRIDE("Buzz! Le Plus Malin des Francais", "SCES_553.86", 0x100008u, 0u, &applyBuzzOverrides)
+// every ELF: applyBuzzOverrides returns at once without an address profile (gameprofile::known)
+PS2_REGISTER_GAME_OVERRIDE("Buzz! (profil d'adresses)", "", 0u, 0u, &applyBuzzOverrides)

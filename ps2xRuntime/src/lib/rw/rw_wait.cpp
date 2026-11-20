@@ -2,14 +2,15 @@
 #include "rw_wait.h"
 #include "ps2_runtime.h"
 #include "runtime/ee_scheduler.h"
+#include "../game_profile.h"
 
 #include <cstdio>
 #include <cstdlib>
 
 namespace
 {
-    constexpr uint32_t kForceBufferSwap = 0x0033a900u; // _rwDMAForceBufferSwap
-    constexpr uint32_t kWaitLoop = 0x0033a9d8u;        // its loop's head, the target of its back edge (bnez at 0x33aa10)
+    uint32_t kForceBufferSwap = 0; // rw._rwDMAForceBufferSwap
+    uint32_t kWaitLoop = 0;        // rw._rwDMAForceBufferSwap.loop: its loop's head, the target of its back edge
 
     PS2Runtime::RecompiledFunction g_swap = nullptr;
 
@@ -26,7 +27,11 @@ namespace buzz::rwwait
     void install(PS2Runtime &runtime)
     {
         const char *env = std::getenv("PS2X_WAIT_BLOCK");
-        if (!env || std::atoi(env) == 0 || !runtime.hasFunction(kForceBufferSwap))
+        if (!env || std::atoi(env) == 0 || !gameprofile::require("PS2X_WAIT_BLOCK", {"rw._rwDMAForceBufferSwap", "rw._rwDMAForceBufferSwap.loop"}))
+            return;
+        kForceBufferSwap = gameprofile::addr("rw._rwDMAForceBufferSwap");
+        kWaitLoop = gameprofile::addr("rw._rwDMAForceBufferSwap.loop");
+        if (!runtime.hasFunction(kForceBufferSwap))
             return;
         g_swap = runtime.lookupFunction(kForceBufferSwap);
         runtime.replaceFunction(kForceBufferSwap, &onSwap);
