@@ -23,7 +23,7 @@ namespace
     uint32_t kUploadRaster = 0, kShowRaster = 0; // rw._skyTexCacheUploadRaster, rw.RwCameraShowRaster (game_profile.h)
 
     enum Class { CIdentical, CChanged, CNew, CNewSeen, CUnread, CCount };
-    const char *kClassNames[CCount] = {"identiques", "modifiés", "nouveaux", "nouveaux au contenu déjà vu", "illisibles"};
+    const char *kClassNames[CCount] = {"identical", "changed", "new", "new with already seen content", "unreadable"};
 
     struct Raster
     {
@@ -77,8 +77,8 @@ namespace
         uint64_t total = 0, bytes = 0;
         for (int c = 0; c < CCount; ++c)
             total += g_count[c], bytes += g_bytes[c];
-        std::fprintf(stderr, "[rwtex] %llu images (%llu avec envoi) : %.1f envois/image (max %llu), %.0f Kio/image, "
-                             "%llu rasters distincts, %.2f µs EE/envoi\n",
+        std::fprintf(stderr, "[rwtex] %llu frames (%llu with uploads): %.1f uploads/frame (max %llu), %.0f KiB/frame, "
+                             "%llu distinct rasters, %.2f µs EE/upload\n",
                      static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(g_framesWithUpload),
                      g_frames ? static_cast<double>(total) / g_frames : 0.0, static_cast<unsigned long long>(g_maxPerFrame),
                      g_frames ? static_cast<double>(bytes) / g_frames / 1024.0 : 0.0,
@@ -87,11 +87,11 @@ namespace
         for (int c = 0; c < CCount; ++c)
         {
             char b[128];
-            std::snprintf(b, sizeof(b), "%s%s %.1f %% (%.1f %% des octets)", c ? ", " : "", kClassNames[c],
+            std::snprintf(b, sizeof(b), "%s%s %.1f %% (%.1f %% of the bytes)", c ? ", " : "", kClassNames[c],
                           total ? 100.0 * g_count[c] / total : 0.0, bytes ? 100.0 * g_bytes[c] / bytes : 0.0);
             line += b;
         }
-        std::fprintf(stderr, "[rwtex] envois : %s ; rasters distincts par image %.1f\n", line.c_str(),
+        std::fprintf(stderr, "[rwtex] uploads: %s; distinct rasters per frame %.1f\n", line.c_str(),
                      g_frames ? static_cast<double>(g_distinct) / g_frames : 0.0);
         std::vector<std::pair<uint32_t, const Raster *>> top;
         for (const auto &[addr, r] : g_rasters)
@@ -105,7 +105,7 @@ namespace
                           top[i].second->depth, static_cast<unsigned long long>(top[i].second->uploads));
             line += b;
         }
-        std::fprintf(stderr, "[rwtex] plus renvoyés à l'identique : %s\n", line.c_str());
+        std::fprintf(stderr, "[rwtex] most often resent unchanged: %s\n", line.c_str());
     }
 
     void onShow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -181,7 +181,7 @@ namespace buzz::rwtextures
         g_original[kShowRaster] = runtime.lookupFunction(kShowRaster);
         runtime.replaceFunction(kUploadRaster, &onUpload);
         runtime.replaceFunction(kShowRaster, &onShow);
-        std::fprintf(stderr, "[rwtex] relevé des envois de textures (toutes les %llu images)%s\n", static_cast<unsigned long long>(g_report),
-                     g_skipIdentical ? ", envois identiques sautés (mesure seulement)" : "");
+        std::fprintf(stderr, "[rwtex] texture upload survey (every %llu frames)%s\n", static_cast<unsigned long long>(g_report),
+                     g_skipIdentical ? ", identical uploads skipped (measurement only)" : "");
     }
 }

@@ -1,4 +1,4 @@
-// buzz-native: native RenderWare meshes in game (chantier 1, voie V5).
+// buzz-native: native RenderWare meshes in game.
 #pragma once
 
 #include <cstdint>

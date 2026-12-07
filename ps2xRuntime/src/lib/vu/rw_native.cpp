@@ -10,7 +10,7 @@
 // Batches with vertices outside the clip volume are clipped here (not as the VU1's clipper: the triangles wholly inside
 // are exact, the new vertices of the clipped ones differ; checked as images by tools/rwnative/rwclipcmp.py);
 // PS2X_RWNATIVE_CLIP=0 leaves them to the VU1. Also the skinning pass of the G3xd skin pipelines (A4DSkinGenericPER,
-// A4DSkinGemPER), after which their VU1 program goes on (PS2X_RWNATIVE_SKIN=0 leaves it to the VU1). Voie V20:
+// A4DSkinGemPER), after which their VU1 program goes on (PS2X_RWNATIVE_SKIN=0 leaves it to the VU1). Also
 // G3_SkinGemGenericPER (PS2X_RWSKINGEM=1, runGemNative after the skinning pass) and the G3xd setups with one vertex
 // (PS2X_RWXDSETUP=1). Everything else runs on the VU1. Reference model and microcode
 // walk-through: tools/rwnative/generic_ref.py.
@@ -118,7 +118,7 @@ namespace
         {"G3_UvaPER", 0x7cd53dc43390320aull, 0x2b60u, 0x2b50u, 750u, 544u, 21, true, false, false},
         {"G3_SkinUvaPER", 0x0bf5d3840ff68c34ull, 0x2d88u, 0x2d78u, 565u, 430u, 90, false, true, false},
         {"G3_GemGenericPER", 0x07c0cf309ebf2a35ull, 0x2b70u, 0x28a8u, 786u, 617u, 0, false, false, true},
-        // voie V20, PS2X_RWSKINGEM=1: GemGenericPER whose conversion passes are G3_SkinUvaPER's skinning passes (the
+        // PS2X_RWSKINGEM=1: GemGenericPER whose conversion passes are G3_SkinUvaPER's skinning passes (the
         // unlit one also skins the normals, for the environment pass): code 76 instructions further from 0x1e0
         // (variants 520 / 722), buffers 360, 473 / 436, 586 / 512; the rest as GemGenericPER (runGemNative)
         {"G3_SkinGemGenericPER", 0xc1adbbc0f4812223ull, 0x2dd0u, 0x2b08u, 586u, 473u, 76, false, true, true},
@@ -804,7 +804,7 @@ namespace
         return 1;
     }
 
-    // V16: the G3xd batches by second pass (0 A4DSkinGenericPER, 1 A4DSkinGemPER, 2 neither) and by path (0 native,
+    // The G3xd batches by second pass (0 A4DSkinGenericPER, 1 A4DSkinGemPER, 2 neither) and by path (0 native,
     // 1 no native pass, 2 fog vi11, 3 generic culling vi12, 4 Gem culling: native), batches and vertices; those with an
     // ADC in a position's w; the highest palette row and bone count seen
     struct XdStats
@@ -1120,7 +1120,7 @@ namespace
 
 namespace
 {
-    // PS2X_RWXD=1 (voie V16): the whole G3xd batches (A4DSkinGenericPER, A4DSkinGemPER without fog) of a guest mesh in
+    // PS2X_RWXD=1: the whole G3xd batches (A4DSkinGenericPER, A4DSkinGemPER without fog) of a guest mesh in
     // the Xd layout (rw/rw_mesh.h) as skinned tokens (gs_rw_object.h, FXd): the bone palette of rows 721 + offset, the
     // A4D lighting constants and the projection registers vf28..vf31, vf2 the setup left; skinning, lighting and
     // projection in the vertex stage (rw/rw_render.cpp, or rwobj::vertices on the CPU). A4DSkinGemPER's batch is
@@ -1131,7 +1131,7 @@ namespace
         return s_on;
     }
 
-    // PS2X_RWVU0 (voie V26): a G3xd batch of the culling variant that straddles its volume goes as a token whose
+    // PS2X_RWVU0: a G3xd batch of the culling variant that straddles its volume goes as a token whose
     // triangles with a vertex out of it the GPU drops (FXdCull, gl_ClipDistance) instead of being skinned here or run by
     // the VU1: A4DSkinGemPER's and A4DSkinGenericPER's batches (PS2X_RWVU0_GENERIC=0: Gem's only)
     bool xdCullTokens(bool gem)
@@ -1188,7 +1188,7 @@ namespace
         return true;
     }
 
-    // PS2X_RWXDSETUP=2 (chantier 2, étape N): the setup of the G3xd skin pipelines (0x0000 to the skinning pass at
+    // PS2X_RWXDSETUP=2: the setup of the G3xd skin pipelines (0x0000 to the skinning pass at
     // 0x288, A4DSkinGenericPER, or 0x350, A4DSkinGemPER) computed here from the constants in VU memory, the VU1 not
     // run: the object -> screen rows vf28..vf31 (camera q1008..q1011 with z halved, by the object's matrix q991..q994;
     // xy - z, scaled by q1015), the offset vf2 (q1016 + q1017.xy), fog and culling vi11, vi12 (q1023.x), the packet
@@ -1385,9 +1385,9 @@ namespace
         }
     }
 
-    // PS2X_RWDIRECT_VERIFY=1 (chantier 2, étape N): at the marker of a G3xd mesh, the constants rw_hooks computed on
+    // PS2X_RWDIRECT_VERIFY=1: at the marker of a G3xd mesh, the constants rw_hooks computed on
     // the GameThread from the RenderWare structures (rwobj::g_xdShadow) against VU memory, by group of rows
-    // PS2X_RWXDPAL=1 (chantier 2): the tokens of a G3xd object name its bone palette (rwobj::FPalette) instead of each
+    // PS2X_RWXDPAL=1: the tokens of a G3xd object name its bone palette (rwobj::FPalette) instead of each
     // carrying up to 65 bones (4 KiB a token, about 1 MiB of packets per character and image): registered when the
     // rows differ from the last one's, or the batch names more entries than it holds
     bool xdPaletteWanted()
@@ -1847,7 +1847,7 @@ namespace
             xdAppend(t_xdOwnPackets, packet);
         memory->submitGifPacket(GifPathId::Path1, packet.data(), static_cast<uint32_t>(packet.size()));
     }
-    // PS2X_RWDIRECT (chantier 2, étape N): the batches of a G3xd mesh planned on the GameThread, from the constants
+    // PS2X_RWDIRECT: the batches of a G3xd mesh planned on the GameThread, from the constants
     // rw_hooks computed (d: VU memory as the object's batches would find it; state: an XdSetup kept from a bridge call
     // to the next, the registers the VU1 would hold): the setup (xdSetup), then each batch as the marker's loop of
     // runRwNative does, its packet appended to packets (a word of size before each). False when a batch could not be
@@ -2749,7 +2749,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
                         g_tokenStats.lost.fetch_add(1);
                         continue;
                     }
-                    // PS2X_RWXDSETUP=1 (voie V20): the setup with the batch's first vertex only (a strip of one
+                    // PS2X_RWXDSETUP=1: the setup with the batch's first vertex only (a strip of one
                     // vertex draws nothing), then the batch as the following ones (token, or the VU1 from where it stopped)
                     static const bool s_lean = std::getenv("PS2X_RWXDSETUP") && std::atoi(std::getenv("PS2X_RWXDSETUP")) != 0;
                     // PS2X_RWXDSETUP=2: the setup computed here (xdSetup), the VU1 not run
@@ -2994,7 +2994,7 @@ bool VU1Interpreter::runRwNative(uint8_t *vuCode, uint32_t codeSize, uint8_t *vu
     const int m = mode();
     if (m == 0 || m_unit != Unit::VU1 || codeSize != 0x4000u || dataSize != 0x4000u || !memory || m_reference)
         return false;
-    // PS2X_RWXDSETUP=1 (voie V20): the MSCAL 0 of a G3xd skin pipeline (its skinning pass at 0x288) outside markers:
+    // PS2X_RWXDSETUP=1: the MSCAL 0 of a G3xd skin pipeline (its skinning pass at 0x288) outside markers:
     // the setup with the first vertex only (its input kept: the pass compacts the vertices in place), then the batch
     // from where the VU1 stopped, as an MSCNT (the skinning pass below, native)
     static const bool s_xdLean = std::getenv("PS2X_RWXDSETUP") && std::atoi(std::getenv("PS2X_RWXDSETUP")) != 0;
@@ -3727,7 +3727,7 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
                                     prog.skin ? skinned : vuData, prog.skin ? 0u : t, col);
     g_progStats[progIdx].ns.fetch_add(static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - progTimeStart).count()));
-    // PS2X_RWSKINGEM=2 with PS2X_RWCLIP=1 (voie V20): a SkinGem batch that needs clipping as objects the GPU clips (FClip;
+    // PS2X_RWSKINGEM=2 with PS2X_RWCLIP=1: a SkinGem batch that needs clipping as objects the GPU clips (FClip;
     // FNear when it crosses a w plane and the vertex stage can cut it; the VU1 leaves the same buffers as unclipped).
     // Not exact: GemGenericPER's clipper draws otherwise (the same for GemGenericPER: 100 px > 8 on q2rw), so level 1
     // leaves these batches to the VU1
@@ -3985,7 +3985,7 @@ bool VU1Interpreter::runGemNative(const void *program, uint8_t *vuCode, uint32_t
 // where the VU1 had stopped before the last MSCAL (ps2_vu1_core.cpp's execute): a G3xd marker resumes there
 thread_local uint32_t g_rwNativeStopPc = 0;
 
-// [rwnative] left on the VuWorker (voie V16): the programs the VU1 still runs (interpreter or JIT) after
+// [rwnative] left on the VuWorker: the programs the VU1 still runs (interpreter or JIT) after
 // runRwNative declined them, by entry (start address, MSCNT continuation, FNV-1a of the 64 bytes of code there):
 // runs, vertices (ITOP) and time. ps2_vu1_core.cpp calls it after each VU1 run; printed with the other counts.
 void rwNativeLeftOnVu(const uint8_t *vuCode, uint32_t codeSize, uint32_t startPC, bool continuation, uint32_t itop, uint64_t ns)

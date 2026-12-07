@@ -393,7 +393,7 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    // buzz-native (chantier 2, R1): inlined in the generated code (built at -O1, hence the attribute): cycles counted
+    // buzz-native: inlined in the generated code (built at -O1, hence the attribute): cycles counted
     // and two tests while the EE clock is quiet, see EeScheduler::checkpointDue, which shares m_eeClock.
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((always_inline))
@@ -409,7 +409,7 @@ public:
         return eeCheckpointSlow();
     }
     bool eeCheckpointSlow() noexcept;
-    // chantier 2, étape R2 (ps2_r2.h): the fast half of eeCheckpointDue; false when eeCheckpointSlow must run, after
+    // (ps2_r2.h) the fast half of eeCheckpointDue; false when eeCheckpointSlow must run, after
     // the rewritten code has put pc and its changed registers back in the context (the slow path reads pc)
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((always_inline))

@@ -1,4 +1,4 @@
-// buzz-native: blocking waits in place of RenderWare's busy-wait on its DMA queue (chantier 1, voie V17).
+// buzz-native: blocking waits in place of RenderWare's busy-wait on its DMA queue.
 #pragma once
 
 class PS2Runtime;

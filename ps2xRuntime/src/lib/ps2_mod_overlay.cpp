@@ -84,7 +84,7 @@ namespace
             }
             else
             {
-                std::cerr << "[mod] overlay " << dir.string() << " absent, ignored" << std::endl;
+                std::cerr << "[mod] overlay " << dir.string() << " missing, ignored" << std::endl;
             }
         }
         return dirs;

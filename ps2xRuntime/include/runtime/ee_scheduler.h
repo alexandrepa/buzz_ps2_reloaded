@@ -278,7 +278,7 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
-    // buzz-native (chantier 2, R1): a checkpoint only counts its cycles while the EE clock stays below
+    // buzz-native: a checkpoint only counts its cycles while the EE clock stays below
     // m_quietUntilCycle, the first cycle at which the full accounting would do anything (EE timer horizon, IOP batch,
     // next deadline, end of the time slice); checkpointSlow then hands the cycles counted since m_syncedCycle to the
     // timers and the IOP in one step, at the checkpoint where the step-by-step accounting would have acted.
@@ -299,7 +299,7 @@ public:
     // The next checkpoint takes the full path (a threshold moved earlier, or a register the accounting resets changed).
     void endQuiet() noexcept { m_quietUntilCycle.store(0u, std::memory_order_relaxed); }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
-    // buzz-native (chantier 1, voie V17, rw_wait.cpp): a guest busy-wait loop whose back edge is a checkpoint at pc.
+    // buzz-native (rw_wait.cpp): a guest busy-wait loop whose back edge is a checkpoint at pc.
     // Armed, the next checkpoint reached at pc on ctx, outside an interrupt, hands control back to this scheduler
     // (once), where the loop is recognised; blockGuestSpin then sleeps until an event is posted or the next deadline,
     // instead of letting the guest spin, and counts the host time elapsed as EE cycles (false: not now).

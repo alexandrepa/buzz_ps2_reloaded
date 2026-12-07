@@ -1,4 +1,4 @@
-// buzz-native: game address profile (docs/NOUVEAU_JEU.md, « Profil d'adresses »).
+// buzz-native: game address profile (docs/NEW_GAME.md, "Address profile").
 //
 // Every guest address of the game the runtime hooks or reads (Buzz overrides, RenderWare entry points and variables)
 // has a stable symbolic name ("rw.RwCameraShowRaster", "buzz.videoRingAdvance", ...). The reference game, Buzz! Le
@@ -127,7 +127,7 @@ namespace gameprofile
     {
         struct State
         {
-            std::string elf = kReferenceElf, source = "défauts du runtime";
+            std::string elf = kReferenceElf, source = "runtime defaults";
             bool reference = true, known = true;
             std::unordered_map<std::string, uint32_t> table;
             std::unordered_set<std::string> warned;
@@ -188,7 +188,7 @@ namespace gameprofile
                 detail::State &s = detail::state();
                 std::lock_guard<std::mutex> lock(s.mutex);
                 if (s.warned.insert(feature).second)
-                    std::fprintf(stderr, "[profil] %s coupé : %.*s absent du profil d'adresses de %s\n", feature,
+                    std::fprintf(stderr, "[profile] %s disabled: %.*s missing from the address profile of %s\n", feature,
                                  static_cast<int>(n.size()), n.data(), s.elf.c_str());
                 return false;
             }
@@ -210,7 +210,7 @@ namespace gameprofile
             if (comma == std::string::npos)
             {
                 if (line.find_first_not_of(" \t\r") != std::string::npos && why)
-                    *why = "ligne " + std::to_string(n) + " sans virgule";
+                    *why = "line " + std::to_string(n) + " has no comma";
                 if (line.find_first_not_of(" \t\r") != std::string::npos)
                     return false;
                 continue;
@@ -226,13 +226,13 @@ namespace gameprofile
             if (name.empty() || value.empty() || *end != '\0' || a > 0xFFFFFFFFul)
             {
                 if (why)
-                    *why = "ligne " + std::to_string(n) + " illisible";
+                    *why = "line " + std::to_string(n) + " unreadable";
                 return false;
             }
             table[name] = static_cast<uint32_t>(a);
         }
         if (table.empty() && why)
-            *why = "aucune adresse";
+            *why = "no address";
         return !table.empty();
     }
 
@@ -290,7 +290,7 @@ namespace gameprofile
         if (path.empty() && detail::equalsIgnoreCase(s.elf, kReferenceElf) && entry == referenceEntry)
         {
             detail::fillDefaults(s);
-            s.reference = s.known = true, s.source = "défauts du runtime";
+            s.reference = s.known = true, s.source = "runtime defaults";
         }
         else
         {
@@ -298,24 +298,24 @@ namespace gameprofile
                 path = findProfile(elfPath, s.elf);
             s.table.clear();
             s.reference = s.known = false;
-            std::string why = "aucun fichier " + s.elf + ".profile";
+            std::string why = "no file " + s.elf + ".profile";
             std::ifstream in(path);
             if (!path.empty() && in && parse(in, s.table, &why))
             {
                 const auto e = s.table.find("game.entry");
                 if (e != s.table.end() && e->second != entry)
-                    why = "point d'entrée différent de l'ELF", s.table.clear();
+                    why = "entry point differs from the ELF", s.table.clear();
                 else
                     s.known = true, s.source = path;
             }
             else
                 s.table.clear();
             if (!s.known)
-                std::fprintf(stderr, "[profil] %s : pas de profil d'adresses (%s%s%s) : crochets du jeu coupés\n", s.elf.c_str(),
+                std::fprintf(stderr, "[profile] %s: no address profile (%s%s%s): game hooks disabled\n", s.elf.c_str(),
                              why.c_str(), path.empty() ? "" : ", ", path.c_str());
         }
         if (s.known)
-            std::fprintf(stderr, "[profil] %s : %zu adresses (%s)\n", s.elf.c_str(), s.table.size(), s.source.c_str());
+            std::fprintf(stderr, "[profile] %s: %zu addresses (%s)\n", s.elf.c_str(), s.table.size(), s.source.c_str());
         for (void (*fn)() : s.listeners)
             fn();
     }

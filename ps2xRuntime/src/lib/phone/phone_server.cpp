@@ -1,4 +1,4 @@
-// buzz-native: the players' phones as Buzz! buzzers (docs/BUZZERS_TELEPHONE.md).
+// buzz-native: the players' phones as Buzz! buzzers (docs/PHONE_BUZZERS.md).
 // - A small HTTP + WebSocket server on the local network (PS2X_PHONE_PORT, default 8282; PS2X_PHONE_BUZZ=0 turns it
 //   off), on its own thread: GET / serves the page (phone_page.html.inc, or PS2X_PHONE_DIR/index.html), GET /ws opens
 //   the WebSocket. Text protocol, described at the top of the page's script.
@@ -198,7 +198,7 @@ namespace
                     {
                         if (now - c.lastRxNs > kIdleCloseMs * 1000000)
                         {
-                            std::fprintf(stderr, "[phone] %s silencieux depuis %lld ms : fermé\n", c.ip.c_str(),
+                            std::fprintf(stderr, "[phone] %s silent for %lld ms: closed\n", c.ip.c_str(),
                                          static_cast<long long>((now - c.lastRxNs) / 1000000));
                             c.closing = true;
                         }
@@ -404,7 +404,7 @@ namespace
                 if (forget)
                     s.token.clear();
             }
-            std::fprintf(stderr, "[phone] p%d %s %s\n", c.slot + 1, c.ip.c_str(), forget ? "libéré" : "déconnecté (réservé 60 s)");
+            std::fprintf(stderr, "[phone] p%d %s %s\n", c.slot + 1, c.ip.c_str(), forget ? "released" : "disconnected (reserved 60 s)");
             c.slot = -1;
             m_dirty = m_viewDirty = true;
         }
@@ -427,7 +427,7 @@ namespace
             std::lock_guard<std::mutex> lock(g_viewMutex);
             ++g_view.everJoined;
             g_view.lastJoinNs = now;
-            std::fprintf(stderr, "[phone] p%d %s connecté\n", slot + 1, c.ip.c_str());
+            std::fprintf(stderr, "[phone] p%d %s connected\n", slot + 1, c.ip.c_str());
             m_dirty = m_viewDirty = true;
         }
 
@@ -467,7 +467,7 @@ namespace
                     if (c.slot >= 0)
                         m_viewDirty = true;
                     if (++m_pongs % 30 == 0 && c.slot >= 0) // about once a minute per phone
-                        std::fprintf(stderr, "[phone] p%d %s aller-retour médian %.1f ms\n", c.slot + 1, c.ip.c_str(), median(c.rtt));
+                        std::fprintf(stderr, "[phone] p%d %s median round trip %.1f ms\n", c.slot + 1, c.ip.c_str(), median(c.rtt));
                 }
             }
             else if (cmd == "ping")
@@ -639,7 +639,7 @@ namespace buzz
                 g_latency.sumMs += ms;
                 g_latency.maxMs = std::max(g_latency.maxMs, ms);
                 if (g_latency.count <= 20 || g_latency.count % 100 == 0)
-                    std::fprintf(stderr, "[phone] p%d.%s vu par le jeu %.1f ms après réception (moyenne %.1f, max %.1f sur %llu)\n",
+                    std::fprintf(stderr, "[phone] p%d.%s seen by the game %.1f ms after receipt (mean %.1f, max %.1f over %llu)\n",
                                  b / 5 + 1, kColour[b % 5], ms, g_latency.sumMs / g_latency.count, g_latency.maxMs,
                                  static_cast<unsigned long long>(g_latency.count));
             }
@@ -682,7 +682,7 @@ namespace buzz
         }
         if (bound < 0)
         {
-            std::fprintf(stderr, "[phone] impossible d'écouter sur les ports %d à %d : buzzers téléphone coupés\n", port, port + 9);
+            std::fprintf(stderr, "[phone] cannot listen on ports %d to %d: phone buzzers disabled\n", port, port + 9);
             if (fd >= 0)
                 ::close(fd);
             return;
@@ -702,10 +702,10 @@ namespace buzz
                 else if (ips[i] != ips[0])
                     g_view.others.push_back(url);
             }
-            std::fprintf(stderr, "[phone] buzzers téléphone : %s%s\n", g_view.url.empty() ? "(aucune adresse locale) port " : g_view.url.c_str(),
+            std::fprintf(stderr, "[phone] phone buzzers: %s%s\n", g_view.url.empty() ? "(no local address) port " : g_view.url.c_str(),
                          g_view.url.empty() ? std::to_string(bound).c_str() : "");
             for (const std::string &u : g_view.others)
-                std::fprintf(stderr, "[phone]   aussi %s\n", u.c_str());
+                std::fprintf(stderr, "[phone]   also %s\n", u.c_str());
         }
         g_enabled.store(true);
         std::thread([fd, bound] { Server(fd, bound).run(); }).detach();
@@ -762,7 +762,7 @@ namespace buzz
         const float px = w - pw - 2.0f * unit, py = 2.0f * unit;
         DrawRectangleRounded(Rectangle{px, py, pw, ph}, 0.06f, 8, Color{12, 12, 24, 225});
         float y = py + pad;
-        drawTextFit("Buzzers sur téléphone", px + pad, y, title, RAYWHITE);
+        drawTextFit("Phone buzzers", px + pad, y, title, RAYWHITE);
         y += title + pad * 0.6f;
         const float qx = px + (pw - qrSide) * 0.5f;
         DrawTexturePro(o.qr, Rectangle{0, 0, static_cast<float>(o.qr.width), static_cast<float>(o.qr.height)},
@@ -779,24 +779,24 @@ namespace buzz
             if (cols == 1) // 4 players: one line each, in full
             {
                 if (sv.connected && sv.rttMs >= 0)
-                    std::snprintf(text, sizeof(text), "Joueur %d : téléphone (%.0f ms)", s + 1, sv.rttMs);
+                    std::snprintf(text, sizeof(text), "Player %d: phone (%.0f ms)", s + 1, sv.rttMs);
                 else if (sv.connected)
-                    std::snprintf(text, sizeof(text), "Joueur %d : téléphone", s + 1);
+                    std::snprintf(text, sizeof(text), "Player %d: phone", s + 1);
                 else if (sv.reserved)
-                    std::snprintf(text, sizeof(text), "Joueur %d : en veille", s + 1);
+                    std::snprintf(text, sizeof(text), "Player %d: standby", s + 1);
                 else
-                    std::snprintf(text, sizeof(text), "Joueur %d : libre", s + 1);
+                    std::snprintf(text, sizeof(text), "Player %d: free", s + 1);
             }
             else // 8 players: players 1-4 on the left, 5-8 (second set) on the right, short state
             {
                 if (sv.connected && sv.rttMs >= 0)
-                    std::snprintf(text, sizeof(text), "J%d : %.0f ms", s + 1, sv.rttMs);
+                    std::snprintf(text, sizeof(text), "P%d: %.0f ms", s + 1, sv.rttMs);
                 else if (sv.connected)
-                    std::snprintf(text, sizeof(text), "J%d : tél.", s + 1);
+                    std::snprintf(text, sizeof(text), "P%d: phone", s + 1);
                 else if (sv.reserved)
-                    std::snprintf(text, sizeof(text), "J%d : veille", s + 1);
+                    std::snprintf(text, sizeof(text), "P%d: standby", s + 1);
                 else
-                    std::snprintf(text, sizeof(text), "J%d : libre", s + 1);
+                    std::snprintf(text, sizeof(text), "P%d: free", s + 1);
             }
             const float cx = px + pad + (s / rows) * colW, cy = y + (s % rows) * line;
             DrawCircle(static_cast<int>(cx + 0.8f * unit), static_cast<int>(cy + 1.4f * unit), 0.8f * unit,
@@ -805,9 +805,9 @@ namespace buzz
         }
         y += rows * line;
 #if defined(__ANDROID__)
-        drawTextFit("Menu : afficher / masquer", px + pad, y, small * 0.85f, kOff);
+        drawTextFit("Menu: show / hide", px + pad, y, small * 0.85f, kOff);
 #else
-        drawTextFit("F9 : afficher / masquer", px + pad, y, small * 0.85f, kOff);
+        drawTextFit("F9: show / hide", px + pad, y, small * 0.85f, kOff);
 #endif
     }
 }

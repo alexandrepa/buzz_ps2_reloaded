@@ -1,4 +1,4 @@
-// buzz-native: texture uploads of RenderWare identified by their RwRaster (chantier 1, voie V14).
+// buzz-native: texture uploads of RenderWare identified by their RwRaster.
 #pragma once
 
 #include <atomic>

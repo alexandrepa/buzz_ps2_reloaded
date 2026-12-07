@@ -945,7 +945,7 @@ struct GSGpuBackend::Impl
     // Two runs: an additive pass right after its opaque base token (Gem: same mesh and placement) waits in run 1, drawn
     // after run 0, and the opaque tokens that follow join run 0 before it: they commute (see opaqueToken)
     const bool mergeRuns = mergeLevel >= 3;
-    // PS2X_GPU_LEAN=1: CPU of the GPU thread (chantier 1, V21): CLUT loads from cached source addresses and reused
+    // PS2X_GPU_LEAN=1: CPU of the GPU thread: CLUT loads from cached source addresses and reused
     // while their pages keep their content (gs_cpu_backend.cpp), the CLUT's hash only after a load, page hashes on four
     // lanes, texture rows for every format, vertices in a ring, redundant fixed-function state skipped (GlShadow), at
     // most one idle flush per 2 ms
@@ -1248,14 +1248,14 @@ struct GSGpuBackend::Impl
         return env && env[0] ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, static_cast<uint32_t>(std::atoi(env)))) : fallback;
     }
     const uint32_t scaleV = scaleFromEnv("PS2X_GS_SCALE", 2u);
-    // PS2X_GS_SCALE_X (netteté 4K, docs/NETTETE_4K_20261117.md): the horizontal scale alone, e.g. 6 with PS2X_GS_SCALE=4
+    // PS2X_GS_SCALE_X: the horizontal scale alone, e.g. 6 with PS2X_GS_SCALE=4
     // for 3840-wide targets (a 16:9 frame on a 4K screen without horizontal resampling) and 1792 presented lines
     const uint32_t scale = scaleFromEnv("PS2X_GS_SCALE_X", scaleV);
     // PS2X_GS_PROGRESSIVE (on by default, =0 disables): twice the vertical scale. Buzz renders a 640x512 frame and filters it down into a
     // 640x256 field (a 2:1 bilinear copy) that the display line-doubles: with twice the rows, the field keeps every
     // line of the frame and is presented at full height.
     const uint32_t scaleY = scaleV * (std::getenv("PS2X_GS_PROGRESSIVE") && std::atoi(std::getenv("PS2X_GS_PROGRESSIVE")) == 0 ? 1u : 2u);
-    // PS2X_GS_HWLINEAR=1 (off by default; chantier 2, step C): bilinear filtering by a GL_LINEAR sampler object instead
+    // PS2X_GS_HWLINEAR=1 (off by default): bilinear filtering by a GL_LINEAR sampler object instead
     // of four texelFetch, when the GS state allows it (see flushBatch)
     const bool hwLinear = std::getenv("PS2X_GS_HWLINEAR") && std::atoi(std::getenv("PS2X_GS_HWLINEAR")) != 0;
     GLuint linearSamplers[4] = {};
@@ -2019,7 +2019,7 @@ struct GSGpuBackend::Impl
         if (rasterVerifying)
         {
             if (rasterVerifyBytes != r.bytes && ++rasterCount[4] <= rasterDebug)
-                std::fprintf(stderr, "[gs-gpu] rwraster : écart id %d dbp %u psm %u %ux%u\n", id, transfer.bitbltbuf.dbp,
+                std::fprintf(stderr, "[gs-gpu] rwraster: mismatch id %d dbp %u psm %u %ux%u\n", id, transfer.bitbltbuf.dbp,
                              transfer.bitbltbuf.dpsm, transfer.trxreg.rrw, transfer.trxreg.rrh);
             // what a replay would have written: the kept image at this dbp, and the hashes at the same page offset
             if (!r.image.empty() && sameShape(r.transfer, transfer))
@@ -2034,7 +2034,7 @@ struct GSGpuBackend::Impl
                     }
                 ++rasterCompared;
                 if (!same && ++rasterCount[5] <= rasterDebug)
-                    std::fprintf(stderr, "[gs-gpu] rwraster : écart VRAM id %d dbp %u (enregistré à %u)\n", id, transfer.bitbltbuf.dbp,
+                    std::fprintf(stderr, "[gs-gpu] rwraster: VRAM mismatch id %d dbp %u (recorded at %u)\n", id, transfer.bitbltbuf.dbp,
                                  r.transfer.bitbltbuf.dbp);
             }
             r.bytes.swap(rasterVerifyBytes);
@@ -2054,8 +2054,8 @@ struct GSGpuBackend::Impl
         if (++rasterMarkers % 20000u == 0u)
             reportRasters();
         if (rasterMarkers <= rasterDebug)
-            std::fprintf(stderr, "[gs-gpu] rwraster : marqueur %u id %u (%s) dbp %u psm %u %ux%u\n", op, id,
-                         r.complete ? "enregistré" : "absent", transfer.bitbltbuf.dbp, transfer.bitbltbuf.dpsm, transfer.trxreg.rrw,
+            std::fprintf(stderr, "[gs-gpu] rwraster: marker %u id %u (%s) dbp %u psm %u %ux%u\n", op, id,
+                         r.complete ? "recorded" : "missing", transfer.bitbltbuf.dbp, transfer.bitbltbuf.dpsm, transfer.trxreg.rrw,
                          transfer.trxreg.rrh);
         if (op == buzz::rwraster::kRecord || op == buzz::rwraster::kVerify)
         {
@@ -2118,8 +2118,8 @@ struct GSGpuBackend::Impl
         uint64_t kept = 0;
         for (const RasterRecord &r : rasterRecords)
             kept += r.bytes.size() + r.image.size();
-        std::fprintf(stderr, "[gs-gpu] rwraster : %zu enregistrements (%.1f Mio), enregistrés %llu, rejoués en VRAM %llu "
-                             "(%.0f Mio copiés), renvoyés %llu, absents %llu, écarts vérifiés %llu (VRAM %llu sur %llu)\n",
+        std::fprintf(stderr, "[gs-gpu] rwraster: %zu records (%.1f MiB), recorded %llu, replayed into VRAM %llu "
+                             "(%.0f MiB copied), resent %llu, missing %llu, mismatches checked %llu (VRAM %llu of %llu)\n",
                      rasterRecords.size(), kept / 1048576.0, static_cast<unsigned long long>(rasterCount[0]),
                      static_cast<unsigned long long>(rasterCount[1]), rasterImageBytes / 1048576.0,
                      static_cast<unsigned long long>(rasterCount[2]), static_cast<unsigned long long>(rasterCount[3]),

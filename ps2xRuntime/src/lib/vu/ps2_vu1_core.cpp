@@ -11,7 +11,7 @@ namespace buzz { std::atomic<uint64_t> g_vu1Pairs{0}; std::atomic<uint64_t> g_vu
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
 
-// rw_native.cpp: the VU1 runs runRwNative declined, counted by entry (voie V16)
+// rw_native.cpp: the VU1 runs runRwNative declined, counted by entry
 void rwNativeLeftOnVu(const uint8_t *vuCode, uint32_t codeSize, uint32_t startPC, bool continuation, uint32_t itop, uint64_t ns);
 // rw_native.cpp: where the VU1 had stopped before an MSCAL (a G3xd marker resumes its batches there)
 extern thread_local uint32_t g_rwNativeStopPc;

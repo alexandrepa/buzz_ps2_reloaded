@@ -156,7 +156,7 @@ EeScheduler::EeScheduler(PS2Runtime &runtime)
     : m_runtime(runtime), m_eeCycle(runtime.m_eeClock.cycle), m_checkpointPending(runtime.m_eeClock.checkpointPending),
       m_quietUntilCycle(runtime.m_eeClock.quietUntilCycle)
 {
-    // buzz-native (chantier 1, voie V17): the IOP only runs once it has PS2X_IOP_BATCH IOP cycles (default 256) to
+    // buzz-native: the IOP only runs once it has PS2X_IOP_BATCH IOP cycles (default 256) to
     // run, eight EE cycles each (IopEmulator::runEeCycles keeps the rest until then); counting them here, as the EE
     // timers do, saves three calls into the IOP library at every checkpoint. Same batches, up to seven EE cycles later.
     const char *block = std::getenv("PS2X_WAIT_BLOCK");
@@ -413,7 +413,7 @@ void EeScheduler::run()
             if (s_idleSkip && isRwFlushLoop && word(gp - g_rwOffYield) == 0u &&
                 (word(gp - g_rwOffDispatchPtr) != word(gp - g_rwOffDispatchEnd) || (word(gp - g_rwOffDispatching) & 0xFFu) != 0u))
             {
-                // PS2X_WAIT_BLOCK=1 (chantier 1, voie V17, rw_wait.cpp): asleep until the next event or deadline
+                // PS2X_WAIT_BLOCK=1 (rw_wait.cpp): asleep until the next event or deadline
                 static const bool s_waitBlock = std::getenv("PS2X_WAIT_BLOCK") && std::atoi(std::getenv("PS2X_WAIT_BLOCK")) != 0;
                 uint64_t target = s_waitBlock && blockGuestSpin() ? m_eeCycle : m_sliceEndCycle;
                 const uint64_t nextEvent = m_nextDeadlineCycle.load(std::memory_order_acquire);
@@ -572,7 +572,7 @@ void EeScheduler::run()
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
             function(m_rdram, &context, &m_runtime);
-            // buzz-native (chantier 2, R1): a fragment that returned to resume at another one (3 270 times per image,
+            // buzz-native: a fragment that returned to resume at another one (3 270 times per image,
             // mostly returns after the host stack was unwound). While this loop's next turn would do nothing but
             // dispatch context.pc on the same thread and context (no event, timer interrupt, preemption, pending
             // invocation, snapshot or diagnostic), do just that here: same checkpoint charge, same debug records.
@@ -2424,7 +2424,7 @@ void EeScheduler::processEvent(const EeEvent &event)
                                  static_cast<int>(t.status), static_cast<int>(t.waitReason), t.waitId, t.currentPriority, t.pc,
                                  t.ra, t.invocationDepth);
                 // Buzz / RenderWare sky DMA queue: in-flight count, read/write cursors; DMAC state
-                if (gameprofile::require("PS2X_THREAD_DUMP (file DMA de RenderWare)",
+                if (gameprofile::require("PS2X_THREAD_DUMP (RenderWare DMA queue)",
                                          {"game.gp", "rw.rwDMADispatchPtr", "rw.rwDMADispatchEnd", "rw.rwDMADispatching",
                                           "rw._rwDMAFlipPending", "rw._rwDMAFlipId", "rw._rwDMANumFlipsInQueue", "rw.rwDMAVsyncCnt",
                                           "rw.rwDMAMinVsyncCnt", "rw.rwDMASavedGP"}))

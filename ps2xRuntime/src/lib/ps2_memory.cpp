@@ -472,7 +472,7 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
     return interrupts;
 }
 
-// buzz-native (chantier 2, R1): the EE scheduler counts cycles at its quiet checkpoints without handing them to the
+// buzz-native: the EE scheduler counts cycles at its quiet checkpoints without handing them to the
 // timers (EeScheduler::checkpointDue). Before a timer register is read or written it hands them over (sync), and its
 // next checkpoint takes the full path again; after GIF_STAT's FQC is set, only the latter (FQC lasts until then).
 namespace buzz
@@ -2104,7 +2104,7 @@ struct PS2Memory::VuWorker
     // cost a kernel sleep and wake-up. Written under the mutex, read without it while spinning.
     // _mm_pause iterations, a few hundred microseconds at most (experiment: PS2X_VUW_SPIN)
     static inline const int kSpin = std::getenv("PS2X_VUW_SPIN") ? std::atoi(std::getenv("PS2X_VUW_SPIN")) : 4000;
-    // PS2X_WAIT_BLOCK=1 (chantier 1, voie V17): no spinning for the next job, the push wakes the worker
+    // PS2X_WAIT_BLOCK=1: no spinning for the next job, the push wakes the worker
     static inline const int kIdleSpin = waitBlockWanted() ? 0 : kSpin;
     std::atomic<uint32_t> queued{0};   // jobs.size()
     std::atomic<bool> idle{true};      // jobs.empty() && !busy (drain's condition)

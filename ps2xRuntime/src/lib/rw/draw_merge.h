@@ -1,4 +1,4 @@
-// buzz-native (V12, PS2X_GPU_MERGE=1): the pixels an open batch of the GPU backend covers, for regrouping draws by
+// buzz-native (PS2X_GPU_MERGE=1): the pixels an open batch of the GPU backend covers, for regrouping draws by
 // state without changing the image. Primitives on disjoint pixels commute (blending, depth, alpha and destination
 // tests are per pixel), so a primitive may join an earlier batch of its state when it touches none of the batches
 // drawn after that one.

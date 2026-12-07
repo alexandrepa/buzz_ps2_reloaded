@@ -1,5 +1,5 @@
 #pragma once
-// buzz-native, chantier 2, étape R2: the recompiled game rewritten by tools/r2/r2pass.py (port/r2_fns) keeps the guest
+// buzz-native: the recompiled game rewritten by tools/r2/r2pass.py (port/r2_fns) keeps the guest
 // registers and pc in local variables. They are loaded at entry; the ones a function may have changed go back to the
 // R5900Context before a call, a runtime helper that takes the context, and each exit; after a call or such a helper,
 // every local is loaded again (no assumption on what the callee preserves).

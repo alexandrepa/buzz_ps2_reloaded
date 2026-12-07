@@ -1,4 +1,4 @@
-// buzz-native: meshes of pre-instanced (native) RenderWare geometry read from guest memory (chantier 1, voie V5).
+// buzz-native: meshes of pre-instanced (native) RenderWare geometry read from guest memory.
 //
 // Buzz's geometries are native (rpGEOMETRYNATIVE): they keep no vertex arrays, only the instance data of their
 // PS2All resource entry, a DMA chain the pipeline calls (RwResEntry, then rwPS2AllResEntryHeader whose `data` is the
@@ -6,7 +6,7 @@
 // input buffer (flag: relative to TOPS), ITOP (vertex count), MSCALF. Layouts seen in the game (tools/rwcap/README.md):
 //   Generic (GenericPER, Matfx, Uva): stride 4, xyz V3-32, uv V2-32, rgba V4-8 unsigned, normal V3-8 signed
 //   Skin: stride 5, the same plus a V4-32 at 4 (weights and bone indices)
-//   Xd (G3xd A4DSkinGenericPER, A4DSkinGemPER; voie V16): stride 4, xyzw V4-32 (w: the strip's ADC, as raw bits in
+//   Xd (G3xd A4DSkinGenericPER, A4DSkinGemPER): stride 4, xyzw V4-32 (w: the strip's ADC, as raw bits in
 //   pos[3]), uv V2-32, normal V3-8 signed, weights V4-32 (bone row offsets in their low 16 bits); no colour
 // decode() gives the vertices of every batch as gs_rw_object.h's RwObjectVertex (what rw_native puts in a B1 object
 // of the batch: colours as integers, normals / 128), so that the mesh can be drawn without the VU1 or its packet.

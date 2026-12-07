@@ -1,4 +1,4 @@
-// buzz-native: native versions of the hottest guest functions of the GameThread (chantier 1, voie V24).
+// buzz-native: native versions of the hottest guest functions of the GameThread.
 #pragma once
 
 #include <cstdint>

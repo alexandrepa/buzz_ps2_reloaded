@@ -1,4 +1,4 @@
-// buzz-native: native-only mode, what the PS2 transport still carries around the tokens (chantier 1, voie V19).
+// buzz-native: native-only mode, what the PS2 transport still carries around the tokens.
 #pragma once
 
 #include <atomic>
@@ -36,7 +36,7 @@ namespace buzz::rwonly
         g_stats.vifBytes[opcode & 0x7Fu].fetch_add(bytes, std::memory_order_relaxed);
     }
 
-    // PS2X_RWMPG=1 (voie V22): a VIF1 chain's microcode (a DMA tag whose second VIFcode is an MPG and whose data holds
+    // PS2X_RWMPG=1: a VIF1 chain's microcode (a DMA tag whose second VIFcode is an MPG and whose data holds
     // only MPG instructions, NOP and FLUSH codes: RenderWare's pipeline code, RET of 677 qwords) is not copied into the
     // chain: the game thread keeps an immutable copy per (source, MPG code) and version, the chain carries MPG with
     // imm 0x8000 | id and no data, and the VU worker loads the kept uploads (same compare as an MPG)

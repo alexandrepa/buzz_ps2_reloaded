@@ -2,7 +2,7 @@
 // embedded in the runner. Edit the HTML between the delimiters; PS2X_PHONE_DIR=<dir> serves <dir>/index.html instead
 // (try a change without rebuilding). Sleep and reconnection, and the silent video, come from quizzy (client/buzzer.js).
 R"BUZZPAGE(<!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
@@ -79,10 +79,10 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
   <header>
     <span id="dot" class="dot"></span>
     <h1 id="title">Buzz!</h1>
-    <button id="change" class="small" type="button" hidden>Changer</button>
+    <button id="change" class="small" type="button" hidden>Change</button>
   </header>
   <section id="choose">
-    <p>Choisissez votre buzzer</p>
+    <p>Choose your buzzer</p>
     <div class="slots">
       <button class="slot" data-slot="1" type="button"><b>1</b><small></small></button>
       <button class="slot" data-slot="2" type="button"><b>2</b><small></small></button>
@@ -95,12 +95,12 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
     </div>
   </section>
   <section id="pad" hidden>
-    <button class="big" data-b="0" type="button" aria-label="rouge"></button>
+    <button class="big" data-b="0" type="button" aria-label="red"></button>
     <div class="colours">
-      <button class="btn blue" data-b="4" type="button" aria-label="bleu"></button>
+      <button class="btn blue" data-b="4" type="button" aria-label="blue"></button>
       <button class="btn orange" data-b="3" type="button" aria-label="orange"></button>
-      <button class="btn green" data-b="2" type="button" aria-label="vert"></button>
-      <button class="btn yellow" data-b="1" type="button" aria-label="jaune"></button>
+      <button class="btn green" data-b="2" type="button" aria-label="green"></button>
+      <button class="btn yellow" data-b="1" type="button" aria-label="yellow"></button>
     </div>
   </section>
   <p id="msg" class="msg"></p>
@@ -159,7 +159,7 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
       b.hidden = n > count;
       const busy = (taken >> (n - 1)) & 1 && n !== mine;
       b.disabled = !!busy;
-      b.querySelector("small").textContent = busy ? "pris" : (n === mine ? "le vôtre" : "libre");
+      b.querySelector("small").textContent = busy ? "taken" : (n === mine ? "yours" : "free");
     }
   }
 
@@ -174,8 +174,8 @@ body.lit .big { background: radial-gradient(circle at 50% 40%, #fff6d0, #ff5a3a 
       if (mine > 0) { wantSlot = mine; if (profile.slot !== mine) { profile.slot = mine; save(); } msg.textContent = ""; }
       else if (wantSlot > 0) {
         // the remembered buzzer: taken again silently after a long sleep, unless someone else has it now
-        if (wantSlot > count) { msg.textContent = "Pas de buzzer " + wantSlot + " (un seul jeu de buzzers)."; wantSlot = 0; profile.slot = 0; save(); }
-        else if ((taken >> (wantSlot - 1)) & 1) { msg.textContent = "Le buzzer " + wantSlot + " est pris."; wantSlot = 0; profile.slot = 0; save(); }
+        if (wantSlot > count) { msg.textContent = "No buzzer " + wantSlot + " (only one set of buzzers)."; wantSlot = 0; profile.slot = 0; save(); }
+        else if ((taken >> (wantSlot - 1)) & 1) { msg.textContent = "Buzzer " + wantSlot + " is taken."; wantSlot = 0; profile.slot = 0; save(); }
         else { send("join " + wantSlot); }
       }
       render();

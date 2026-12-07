@@ -1,4 +1,4 @@
-// buzz-native: survey of the texture uploads of RenderWare (chantier 1, voie V6).
+// buzz-native: survey of the texture uploads of RenderWare.
 #pragma once
 
 class PS2Runtime;

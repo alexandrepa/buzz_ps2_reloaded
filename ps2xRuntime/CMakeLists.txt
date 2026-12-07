@@ -408,7 +408,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/games_database.cpp
 )
-# chantier 2, étape R2: the rewritten guest functions (PS2X_RWCPU=3) at -O2, the rest of the game stays at -O1
+# the rewritten guest functions (PS2X_RWCPU=3) at -O2, the rest of the game stays at -O1
 set_source_files_properties(src/lib/rw/rw_cpu.cpp PROPERTIES COMPILE_OPTIONS "-O2")
 # buzz-native: the OpenGL GS backend runs on GLES 3 through EGL on Android (PS2X_NO_GS_GPU=ON: software rasterizer)
 option(PS2X_NO_GS_GPU "Build without the OpenGL GS backend" OFF)
@@ -470,7 +470,7 @@ target_sources(ps2_runtime PRIVATE
 )
 
 # buzz-native: directory of the recompiled game (ps2_recomp output, see tools/sync_output.py); one build tree per game,
-# e.g. -DPS2X_RUNNER_DIR=.../games/SCES_552.13/port/output (docs/NOUVEAU_JEU.md). Default: src/runner.
+# e.g. -DPS2X_RUNNER_DIR=.../games/SCES_552.13/port/output (docs/NEW_GAME.md). Default: src/runner.
 set(PS2X_RUNNER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runner" CACHE PATH "Directory of the recompiled game sources")
 
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
@@ -486,7 +486,7 @@ elseif(EXISTS "${ROOT_MAIN_CPP}")
     list(APPEND RUNNER_SRC_FILES "${ROOT_MAIN_CPP}")
 endif()
 
-# buzz-native (chantier 2, étape R2): optimisation of the recompiled game alone, e.g. -DPS2X_GAME_OPT=-O2 (the build
+# buzz-native: optimisation of the recompiled game alone, e.g. -DPS2X_GAME_OPT=-O2 (the build
 # type's flags, -O1 in tools/rebuild.sh, still apply to the runtime)
 set(PS2X_GAME_OPT "" CACHE STRING "Extra compile options for the recompiled game (src/runner)")
 if(PS2X_GAME_OPT)

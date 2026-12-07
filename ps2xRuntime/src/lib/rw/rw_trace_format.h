@@ -1,4 +1,4 @@
-// buzz-native: RenderWare call trace (chantier 1, voie V3), shared by the runtime (rw_trace.cpp) and the offline
+// buzz-native: RenderWare call trace, shared by the runtime (rw_trace.cpp) and the offline
 // reader (tools/rwcap/rwtrace.cpp). A call is the guest function entered, its argument registers and the bytes the
 // call reads from short-lived memory (RxPS2AllPipeData on the stack, Im2D vertices); every other field of a trace
 // line is read from guest memory: live RDRAM in the game, the frame's snapshot offline. Same code both ways, so

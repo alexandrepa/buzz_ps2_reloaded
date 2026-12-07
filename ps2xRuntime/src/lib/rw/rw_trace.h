@@ -1,4 +1,4 @@
-// buzz-native: RenderWare call trace and capture (chantier 1, voie V3; tools/rwcap/README.md).
+// buzz-native: RenderWare call trace and capture (tools/rwcap/README.md).
 #pragma once
 #include <cstdint>
 #include <string>

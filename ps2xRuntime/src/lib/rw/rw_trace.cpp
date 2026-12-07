@@ -1,4 +1,4 @@
-// buzz-native: RenderWare call trace and capture (chantier 1, voie V3). Each traced entry point's slot in the
+// buzz-native: RenderWare call trace and capture. Each traced entry point's slot in the
 // recompiled function table is replaced by onEntry, which records the call and then runs the recompiled function
 // unchanged. Only the entry slot is replaced: code resumed inside the function after a scheduler checkpoint goes
 // straight to the original, so each call is recorded once. Lines and checks: rw_trace_format.h.
@@ -100,8 +100,8 @@ namespace
             if (g_ctx.total[i])
                 checks += " " + std::string(kCheckNames[i]) + "=" + std::to_string(g_ctx.ok[i]) + "/" +
                           std::to_string(g_ctx.total[i]);
-        std::fprintf(stderr, "[rwtrace] image %llu : cam %u, pipe %u, setup %u, inst %u, mesh %u, im2d %u, upload %u ;"
-                             " %zu points ; contrôles%s\n",
+        std::fprintf(stderr, "[rwtrace] frame %llu: cam %u, pipe %u, setup %u, inst %u, mesh %u, im2d %u, upload %u;"
+                             " %zu points; checks%s\n",
                      static_cast<unsigned long long>(g_frame), g_counts[kCamBegin], g_counts[kPipe],
                      g_counts[kSetup], g_counts[kInstance], g_counts[kBridge],
                      g_counts[kIm2DLine] + g_counts[kIm2DTri] + g_counts[kIm2DPrim] + g_counts[kIm2DIdx],
@@ -116,7 +116,7 @@ namespace
         ++g_frame;
         std::memset(g_counts, 0, sizeof(g_counts));
         if (g_text && g_textFrames < g_textFrameLimit && ++g_textFrames)
-            std::fprintf(g_text, "== image %llu\n", static_cast<unsigned long long>(g_frame));
+            std::fprintf(g_text, "== frame %llu\n", static_cast<unsigned long long>(g_frame));
         const int state = g_capState.load(std::memory_order_acquire);
         if (state == 1)
         {
@@ -135,7 +135,7 @@ namespace
             g_capFrame = 0;
             putFrame();
             g_capState.store(2);
-            std::fprintf(stderr, "[rwtrace] capture %s : début à l'image %llu\n", g_capPrefix.c_str(),
+            std::fprintf(stderr, "[rwtrace] capture %s: starts at frame %llu\n", g_capPrefix.c_str(),
                          static_cast<unsigned long long>(g_frame));
         }
         else if (state == 2 && ++g_capFrame >= g_capFrames)
@@ -146,7 +146,7 @@ namespace
             std::fclose(g_cap);
             g_cap = nullptr;
             g_capState.store(3);
-            std::fprintf(stderr, "[rwtrace] capture %s : %u images\n", g_capPrefix.c_str(), g_capFrames);
+            std::fprintf(stderr, "[rwtrace] capture %s: %u frames\n", g_capPrefix.c_str(), g_capFrames);
         }
         else if (state == 2)
             putFrame();
@@ -203,7 +203,7 @@ namespace
         const auto it = g_hooks.find(pc);
         if (it == g_hooks.end())
         {
-            std::fprintf(stderr, "[rwtrace] entrée inconnue %08x\n", pc);
+            std::fprintf(stderr, "[rwtrace] unknown entry %08x\n", pc);
             std::abort();
         }
         const Installed h = it->second; // the map may grow during the call (new pipelines)
@@ -233,10 +233,10 @@ namespace buzz::rwtrace
         // kHooks: the reference game's addresses (offline readers); the game's own come from its profile, by name
         g_nodeDefPS2AllMat = gameprofile::addr("rw.nodePS2AllMatCSL");
         for (const Hook &h : kHooks)
-            if (gameprofile::require("PS2X_RWTRACE (en partie)", {std::string("rw.") + h.name}))
+            if (gameprofile::require("PS2X_RWTRACE (partly)", {std::string("rw.") + h.name}))
                 hookAddress(gameprofile::addr(std::string("rw.") + h.name), h.kind);
-        std::fprintf(stderr, "[rwtrace] %zu points d'entrée RenderWare tracés%s\n", g_hooks.size(),
-                     g_text ? " (liste des appels écrite)" : "");
+        std::fprintf(stderr, "[rwtrace] %zu RenderWare entry points traced%s\n", g_hooks.size(),
+                     g_text ? " (call list written)" : "");
     }
 
     bool armCapture(const std::string &prefix, uint32_t frames)

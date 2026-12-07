@@ -171,7 +171,7 @@ namespace buzz { extern bool g_gsAsyncAllowed; }
 namespace buzz { void androidLoadEnvironment(const std::filesystem::path &filesDir); void androidInstallInput(); }
 #endif
 
-// buzz-native: the reference setting of chantier 1 is the default (a variable already set keeps its value;
+// buzz-native: the reference setting is the default (a variable already set keeps its value;
 // PS2X_LEGACY=1 keeps the old VIF -> VU1 -> GIF path). A constructor of priority 101 runs before the static
 // initializers of the other files, some of which read these variables (rw_only.cpp: PS2X_RWONLY).
 static void applyDefaultEnvironment();
@@ -191,7 +191,7 @@ static void applyDefaultEnvironment()
         {"PS2X_WAIT_BLOCK", "1"}, {"PS2X_RWXD", "2"}, {"PS2X_RWONLY", "1"},
         {"PS2X_GPU_LEAN", "1"}, {"PS2X_RWMPG", "1"}, {"PS2X_RWSKINGEM", "1"}, {"PS2X_RWXDSETUP", "2"}, {"PS2X_RWVU0", "1"},
         {"PS2X_RWXDPAL", "1"}};
-    // PS2X_TARGET=low (chantier 2, step C): the profile of small targets (Android TV, Switch). Native GS resolution
+    // PS2X_TARGET=low: the profile of small targets (Android TV, Switch). Native GS resolution
     // (640 wide) and no vertical supersampling of the progressive presentation: about a third of the GPU time of
     // the PC default (1280x1792). Also read from <files>/env on Android; an explicit variable still wins.
     // Step P (TCL TV, Mali-G52): the hardware bilinear filter (the shader's own costs it twice the frame rate there:
@@ -204,11 +204,11 @@ static void applyDefaultEnvironment()
             setenv(d[0], d[1], 0);
     }
 #if !defined(__ANDROID__)
-    // PC (17 November, docs/ETAT_PERF_PC_20261117.md): specialized fragment programs (same image, GPU -29 %) and the
+    // PC: specialized fragment programs (same image, GPU -29 %) and the
     // internal scale 4 (2560x2048 targets: a 16:9 picture on a 4K television is 2560 -> 3840 wide instead of 1920,
     // still 60 Hz with GS_SPEC=2 at about 1.7 of 2.7 GHz; scale 3 was the first above a 1200-line screen). The replay
     // tools keep the backend's own defaults (scale 2, no specialization), which their captures were made with.
-    // Presentation (docs/NETTETE_4K_20261117.md): a bicubic of sharpness C = 0.75 clamped to its 2 x 2 texels when the
+    // Presentation: a bicubic of sharpness C = 0.75 clamped to its 2 x 2 texels when the
     // frame is enlarged (4K: +6 % of GPU cycles, 60 Hz kept), a 4-tap footprint filter when it is reduced (a 1080- or
     // 1200-line screen: free) instead of the bilinear quad
     setenv("PS2X_GS_SPEC", "2", 0);
@@ -216,7 +216,7 @@ static void applyDefaultEnvironment()
     setenv("PS2X_PRESENT_FILTER", "1", 0);
     setenv("PS2X_PRESENT_SHARP", "0.5", 0);
 #endif
-    // Mods (docs/MANCHES_8_JOUEURS.md): the disc overlay <disc>/mods/8p_all_rounds, made by tools/mods/8p_all_rounds.py
+    // Mods (docs/EIGHT_PLAYER_ROUNDS.md): the disc overlay <disc>/mods/8p_all_rounds, made by tools/mods/8p_all_rounds.py
     // (the 8-player games get the 7 rounds of the 4-player ones); PS2X_MOD_DIR=0 plays the original scripts
     setenv("PS2X_MOD_DIR", "mods/8p_all_rounds", 0);
     const char *legacy = std::getenv("PS2X_LEGACY");

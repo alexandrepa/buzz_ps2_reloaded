@@ -35,6 +35,6 @@ namespace buzz::rwwait
             return;
         g_swap = runtime.lookupFunction(kForceBufferSwap);
         runtime.replaceFunction(kForceBufferSwap, &onSwap);
-        std::fprintf(stderr, "[rwwait] attentes bloquantes (file DMA de RenderWare, VuWorker, GsFeeder)\n");
+        std::fprintf(stderr, "[rwwait] blocking waits (RenderWare DMA queue, VuWorker, GsFeeder)\n");
     }
 }

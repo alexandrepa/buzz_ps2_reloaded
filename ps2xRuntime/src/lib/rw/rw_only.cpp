@@ -1,4 +1,4 @@
-// buzz-native: native-only mode (chantier 1, voie V19), see rw_only.h.
+// buzz-native: native-only mode, see rw_only.h.
 #include "rw_only.h"
 #include "runtime/gs/gs_rw_object.h"
 

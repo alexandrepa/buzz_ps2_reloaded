@@ -56,7 +56,7 @@ namespace
     // PS2X_RWGPU=3. The game's addresses (game_profile.h), set by install; 0: unknown (never a pc)
     uint32_t kMeshBridge = 0, kMatfxBridge = 0, kUvaBridge = 0; // rw.RpMeshPS2AllBridgeCallBack, rw.RpPDS_G3_{Matfx,Uva}_...
     uint32_t kXdBridge = 0; // rw.RpPDS_G3x_Gem_MeshPS2AllBridgeCallBack: the G3xd meshes (PS2X_RWXD)
-    // PS2X_RWXD=2 (chantier 2, étape N): the G3x bridge of A4DSkinGenericPER too (no name in port/rw_symbols.csv; the
+    // PS2X_RWXD=2: the G3x bridge of A4DSkinGenericPER too (no name in port/rw_symbols.csv; the
     // same as the Gem one without the environment pass), whose meshes were unknown to the registry
     uint32_t kXdGenericBridge = 0; // rw.G3xGenericBridgeCallBack (0x397460 in SCES-553.86)
     uint32_t kShowRaster = 0;      // rw.RwCameraShowRaster
@@ -247,7 +247,7 @@ namespace
         }
     }
 
-    // PS2X_RWDIRECT_STAT=1 (chantier 2, étape N): inclusive time of the GameThread in the PS2All rendering (node body,
+    // PS2X_RWDIRECT_STAT=1: inclusive time of the GameThread in the PS2All rendering (node body,
     // object setups, bridges by callback, texture cache), per image: the ceiling of what a direct path could take away
     struct Timed
     {
@@ -290,7 +290,7 @@ namespace
         ++t.calls;
     }
 
-    // PS2X_RWDIRECT_VERIFY=1 (chantier 2, étape N): the VU constants of a G3xd skinned object computed here, on the
+    // PS2X_RWDIRECT_VERIFY=1: the VU constants of a G3xd skinned object computed here, on the
     // GameThread, from the RenderWare structures, as the guest uploads them (g_shadow: VU memory as the object's
     // batches find it), queued at each marked bridge call for rw_native to compare with VU memory at the marker:
     //   q724, q725..: RpSkin's bone indices row and the matrices _rpSkinMatrixUpdating returns (the G3x skin setup);
@@ -591,7 +591,7 @@ namespace
         const auto it = g_original.find(pc);
         if (it == g_original.end())
         {
-            std::fprintf(stderr, "[rwhooks] entrée inconnue %08x\n", pc);
+            std::fprintf(stderr, "[rwhooks] unknown entry %08x\n", pc);
             std::abort();
         }
         const PS2Runtime::RecompiledFunction original = it->second;
@@ -675,7 +675,7 @@ namespace buzz::rwhooks
         const char *env = std::getenv("PS2X_RWGPU");
         if (!env || std::atoi(env) < 2)
             return;
-        if (!gameprofile::require("PS2X_RWGPU>=2 (jetons)", {"rw.RpMeshPS2AllBridgeCallBack", "rw.RpPDS_G3_Matfx_PS2AllMatBridgeCallBack",
+        if (!gameprofile::require("PS2X_RWGPU>=2 (tokens)", {"rw.RpMeshPS2AllBridgeCallBack", "rw.RpPDS_G3_Matfx_PS2AllMatBridgeCallBack",
                                                               "rw.RpPDS_G3_Uva_PS2AllMatBridgeCallBack",
                                                               "rw.RpPDS_G3x_Gem_MeshPS2AllBridgeCallBack"}))
             return;
@@ -773,8 +773,8 @@ namespace buzz::rwhooks
             g_uvaTokens = std::getenv("PS2X_RWUVA") && std::atoi(std::getenv("PS2X_RWUVA")) != 0;
             g_callMarker = &callMarker;
         }
-        std::fprintf(stderr, "[rwhooks] %zu rappels PS2All interposés : maillages invités en jetons%s%s\n", g_original.size(),
-                     g_tokenMode == 1 ? ", marqueurs au pont (sans VIF ni VU1)" : g_tokenMode == 2 ? ", marqueurs vérifiés" : "",
-                     g_skin ? ", maillages skinnés (palette dans le jeton)" : "");
+        std::fprintf(stderr, "[rwhooks] %zu PS2All callbacks interposed: meshes handled as tokens%s%s\n", g_original.size(),
+                     g_tokenMode == 1 ? ", markers at the bridge (no VIF or VU1)" : g_tokenMode == 2 ? ", markers verified" : "",
+                     g_skin ? ", skinned meshes (palette in the token)" : "");
     }
 }

@@ -51,7 +51,7 @@ namespace
     {
         __m128i r[32];
     };
-    // chantier 2, étape R (prototype): the low 64 bits of each register as a scalar the compiler keeps in a host
+    // prototype: the low 64 bits of each register as a scalar the compiler keeps in a host
     // integer register; the high half apart, only for the registers a body uses as 128-bit values
     struct alignas(16) SCtx : CtxTail
     {
@@ -184,7 +184,7 @@ namespace
             (write && (op->lo != lo || op->hi != hi)))
         {
             if (!t_ioWhy[0])
-                std::snprintf(t_ioWhy, sizeof(t_ioWhy), "E/S %zu : %s %08x/%08x", t_ioPos - 1, write ? "écriture" : "lecture",
+                std::snprintf(t_ioWhy, sizeof(t_ioWhy), "I/O %zu: %s %08x/%08x", t_ioPos - 1, write ? "write" : "read",
                               addr, op ? op->addr : 0u);
             lo = hi = 0;
             return true;
@@ -206,7 +206,7 @@ namespace
         if (t_ioWhy[0])
             return std::snprintf(why, n, "%s", t_ioWhy), false;
         if (t_ioPos != io.size())
-            return std::snprintf(why, n, "E/S : %zu sur %zu", t_ioPos, io.size()), false;
+            return std::snprintf(why, n, "I/O: %zu of %zu", t_ioPos, io.size()), false;
         return true;
     }
 
@@ -303,7 +303,7 @@ namespace
         result = false; // a divergence ends the recompiled run, whose result is then dropped
         if (t_replayPos >= t_replay->size())
         {
-            std::snprintf(t_replayWhy, sizeof(t_replayWhy), "appel en trop vers %08x", target);
+            std::snprintf(t_replayWhy, sizeof(t_replayWhy), "extra call to %08x", target);
             t_replay = nullptr;
             return true;
         }
@@ -313,7 +313,7 @@ namespace
         now.pc = rec.pre->pc;
         if (rec.target != target || !sameRegisters(now, *rec.pre, why, sizeof(why)))
         {
-            std::snprintf(t_replayWhy, sizeof(t_replayWhy), "appel %zu vers %08x/%08x : %s", t_replayPos - 1, target,
+            std::snprintf(t_replayWhy, sizeof(t_replayWhy), "call %zu to %08x/%08x: %s", t_replayPos - 1, target,
                           rec.target, why);
             t_replay = nullptr;
             return true;
@@ -493,12 +493,12 @@ namespace
         bool leaf;
         void (*scalarFast)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;   // PS2X_RWCPU=2 (prototype R)
         void (*scalarLogged)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;
-        void (*r2Fast)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;   // PS2X_RWCPU=3 (étape R2)
+        void (*r2Fast)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;   // PS2X_RWCPU=3
         void (*r2Logged)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr;
         void (*recompiled)(uint8_t *, R5900Context *, PS2Runtime *) = nullptr; // replaced only if still in the table
     };
 
-    // chantier 2, étape R2 (PS2X_RWCPU=3): whole functions with the guest registers in local variables (gen.py,
+    // PS2X_RWCPU=3: whole functions with the guest registers in local variables (gen.py,
     // gen_r2). The registers a body uses are loaded at entry; those it may have changed go back to the runtime's
     // context before a call, a runtime helper that takes the context, and each exit.
     inline uint64_t r2lo(const R5900Context *c, int reg)
@@ -595,7 +595,7 @@ namespace
     PS2Runtime::RecompiledFunction *g_r2Slots[1];
 #endif
     PS2Runtime::RecompiledFunction g_original[kCount] = {};
-    int g_variant = 1; // PS2X_RWCPU: 1 V24, 2 the scalar-register variants (prototype R), 3 étape R2 (those only)
+    int g_variant = 1; // PS2X_RWCPU: 1 the default natives, 2 the scalar-register variants (prototype), 3 the rewritten whole functions (those only)
     inline auto fastOf(const NativeEntry &e) { return g_variant >= 3 ? e.r2Fast : g_variant == 2 && e.scalarFast ? e.scalarFast : e.fast; }
     inline auto loggedOf(const NativeEntry &e) { return g_variant >= 3 ? e.r2Logged : g_variant == 2 && e.scalarLogged ? e.scalarLogged : e.logged; }
 
@@ -618,7 +618,7 @@ namespace
             skipped += s.skipped;
             mismatches += s.mismatches;
         }
-        std::fprintf(stderr, "[rwcpu] vérification : %llu appels, %llu vérifiés, %llu non vérifiables, %llu écarts\n",
+        std::fprintf(stderr, "[rwcpu] verification: %llu calls, %llu verified, %llu not verifiable, %llu mismatches\n",
                      (unsigned long long)calls, (unsigned long long)verified, (unsigned long long)skipped,
                      (unsigned long long)mismatches);
         // functions with calls (sampled): verified/calls
@@ -632,7 +632,7 @@ namespace
                 line += b;
             }
         if (!line.empty())
-            std::fprintf(stderr, "[rwcpu] avec appels :%s\n", line.c_str());
+            std::fprintf(stderr, "[rwcpu] with calls:%s\n", line.c_str());
     }
 
     bool sameRegisters(const R5900Context &a, const R5900Context &b, char *why, size_t n)
@@ -668,7 +668,7 @@ namespace
         if (st.mismatches++ < 10)
         {
             std::lock_guard<std::mutex> lock(g_reportMutex);
-            std::fprintf(stderr, "[rwcpu] écart FUN_%08x (ra %08x) : %s\n", addr, ra, why);
+            std::fprintf(stderr, "[rwcpu] mismatch FUN_%08x (ra %08x): %s\n", addr, ra, why);
         }
     }
 
@@ -710,7 +710,7 @@ namespace
             for (uint32_t i = 0; i < written[k].size; ++i)
                 if (byteOf(rdram, written[k], i) != written[k].old[i])
                 {
-                    std::snprintf(why, sizeof(why), "mémoire %08x", written[k].addr + i);
+                    std::snprintf(why, sizeof(why), "memory %08x", written[k].addr + i);
                     same = false;
                     break;
                 }
@@ -767,7 +767,7 @@ namespace
             std::snprintf(t_replayWhy, sizeof(t_replayWhy), "%s", ioWhy);
         const bool diverged = !ioSame || t_replay == nullptr || t_replayPos != calls.size();
         if (ioSame && t_replay && t_replayPos != calls.size())
-            std::snprintf(t_replayWhy, sizeof(t_replayWhy), "%zu appels sur %zu", t_replayPos, calls.size());
+            std::snprintf(t_replayWhy, sizeof(t_replayWhy), "%zu calls of %zu", t_replayPos, calls.size());
         t_replay = nullptr;
         char why[96] = "";
         bool same = !diverged;
@@ -777,7 +777,7 @@ namespace
             same = false;
         else if (const int64_t at = firstDifference(rdram, g_native); at >= 0)
         {
-            std::snprintf(why, sizeof(why), "mémoire %08llx", (unsigned long long)at);
+            std::snprintf(why, sizeof(why), "memory %08llx", (unsigned long long)at);
             same = false;
         }
         ++st.verified;
@@ -846,7 +846,7 @@ namespace
                               (double)g_ticks[i] / (double)g_timed[i]);
                 line += b;
             }
-        std::fprintf(stderr, "[rwcpu] temps (%s, appels x cycles) :%s\n", g_timeMode == 1 ? "natif" : "recompilé",
+        std::fprintf(stderr, "[rwcpu] time (%s, calls x cycles):%s\n", g_timeMode == 1 ? "native" : "recompiled",
                      line.c_str());
     }
 
@@ -913,13 +913,13 @@ namespace buzz::rwcpu
                 continue;
             if (!runtime.hasFunction(kNatives[i].addr))
             {
-                std::fprintf(stderr, "[rwcpu] fonction %08x absente\n", kNatives[i].addr);
+                std::fprintf(stderr, "[rwcpu] function %08x missing\n", kNatives[i].addr);
                 continue;
             }
             // a RenderWare hook (rw_hooks, rw_raster…) already took this address: it stays
             if (kNatives[i].recompiled && runtime.lookupFunction(kNatives[i].addr) != kNatives[i].recompiled)
             {
-                std::fprintf(stderr, "[rwcpu] %08x déjà remplacée par un crochet, laissée\n", kNatives[i].addr);
+                std::fprintf(stderr, "[rwcpu] %08x already replaced by a hook, left alone\n", kNatives[i].addr);
                 continue;
             }
             g_original[i] = runtime.lookupFunction(kNatives[i].addr);
@@ -927,14 +927,14 @@ namespace buzz::rwcpu
             ++installed;
             leaves += kNatives[i].leaf;
         }
-        // étape R2: the table slots of the known jal targets, read at each call (a hook installed later still runs)
+        // PS2X_RWCPU=3: the table slots of the known jal targets, read at each call (a hook installed later still runs)
         static PS2Runtime::RecompiledFunction s_none = nullptr;
         for (size_t i = 0; i < sizeof(kR2Targets) / sizeof(kR2Targets[0]); ++i)
         {
             const uint32_t offset = kR2Targets[i] - g_ps2RecompiledFunctionTableBase;
             g_r2Slots[i] = runtime.hasFunction(kR2Targets[i]) ? &g_ps2RecompiledFunctionTable[offset >> 2] : &s_none;
         }
-        std::fprintf(stderr, "[rwcpu] %zu fonctions invitées en natif (%zu feuilles)%s\n", installed, leaves,
-                     verify ? ", vérifiées contre le code recompilé" : "");
+        std::fprintf(stderr, "[rwcpu] %zu functions run natively (%zu leaves)%s\n", installed, leaves,
+                     verify ? ", verified against the recompiled code" : "");
     }
 }

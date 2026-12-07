@@ -1,7 +1,7 @@
 // buzz-native: texture uploads of RenderWare identified by their RwRaster, see rw_raster.h.
 //
 // The texture cache of sky2 uploads a raster each time a material needs it and it is not resident in its VRAM area:
-// mostly the same few dozen rasters each frame, unchanged (voie V6: 98.5 % of the uploads in a round). The upload
+// mostly the same few dozen rasters each frame, unchanged (98.5 % of the uploads in a round). The upload
 // hook registers the raster's pixels and palette addresses; the native image upload path asks about each upload.
 #include "rw_raster.h"
 #include "rw_trace_format.h"
@@ -59,8 +59,8 @@ namespace
 
     void report()
     {
-        std::fprintf(stderr, "[rwraster] %llu envois de rasters ; blocs enregistrés %llu, rejoués %llu (%.0f Kio en moins), "
-                             "vérifiés %llu, refusés %llu ; %zu rasters\n",
+        std::fprintf(stderr, "[rwraster] %llu raster uploads; blocks recorded %llu, replayed %llu (%.0f KiB saved), "
+                             "verified %llu, rejected %llu; %zu rasters\n",
                      static_cast<unsigned long long>(g_uploads), static_cast<unsigned long long>(g_records),
                      static_cast<unsigned long long>(g_replays), g_replayBytes / 1024.0, static_cast<unsigned long long>(g_verifies),
                      static_cast<unsigned long long>(g_refused), g_version.size());
@@ -125,7 +125,7 @@ namespace
             ++g_records;
             static int s_debug = std::getenv("PS2X_RWRASTER_DEBUG") ? std::atoi(std::getenv("PS2X_RWRASTER_DEBUG")) : 0;
             if (s_debug > 0)
-                --s_debug, std::fprintf(stderr, "[rwraster] enregistré raster %08x bloc %08x version %u ids %u %u\n", im.raster, addr, v,
+                --s_debug, std::fprintf(stderr, "[rwraster] recorded raster %08x block %08x version %u ids %u %u\n", im.raster, addr, v,
                                         im.ids[0], parts > 1 ? im.ids[1] : 0u);
         }
         uint32_t q = 0;
@@ -201,7 +201,7 @@ namespace buzz::rwraster
         for (uint32_t addr : kVersionHooks)
             if (!runtime.hasFunction(addr))
             {
-                std::fprintf(stderr, "[rwraster] fonction %08x absente : désactivé\n", addr);
+                std::fprintf(stderr, "[rwraster] function %08x missing: disabled\n", addr);
                 return;
             }
         g_rt = &runtime;
@@ -216,7 +216,7 @@ namespace buzz::rwraster
             runtime.replaceFunction(addr, &onVersion);
         }
         g_gifRef = &gifRef;
-        std::fprintf(stderr, "[rwraster] envois de textures par RwRaster (enregistrés et rejoués par le backend GPU)%s\n",
-                     g_verify ? ", vérifiés contre l'enregistrement" : "");
+        std::fprintf(stderr, "[rwraster] texture uploads by RwRaster (recorded and replayed by the GPU backend)%s\n",
+                     g_verify ? ", verified against the recording" : "");
     }
 }

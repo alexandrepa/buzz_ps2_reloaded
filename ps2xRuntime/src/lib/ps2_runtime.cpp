@@ -394,7 +394,7 @@ namespace
 }
 
 
-// buzz-native (netteté 4K, docs/NETTETE_4K_20261117.md): the final presentation of the GS frame to the window.
+// buzz-native: the final presentation of the GS frame to the window.
 //   PS2X_PRESENT_FILTER  0: raylib's bilinear quad (no mipmaps; the historical path), 1: a bicubic resampler with an
 //                        anti-ringing clamp when enlarging (5 bilinear taps, the corners left out), a 4-tap footprint
 //                        filter when reducing (see kResample); 2: the same with the full 9-tap bicubic
@@ -1775,7 +1775,7 @@ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
     }
 }
 
-// buzz-native (chantier 2, R1): the dispatch history only serves the missing-function reports; it cost a ring write
+// buzz-native: the dispatch history only serves the missing-function reports; it cost a ring write
 // at each of the 870 000 calls per second. PS2X_DISPATCH_HISTORY=1 records it again.
 namespace buzz
 {
@@ -1998,14 +1998,14 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
 }
 
 namespace buzz { extern uint64_t g_checkpointTransfers; }
-// buzz-native (chantier 2, étape M): PS2X_RECOMP_STAT=1 counts the control transfers of the recompiled code:
+// buzz-native: PS2X_RECOMP_STAT=1 counts the control transfers of the recompiled code:
 // [0] dispatchGuestBranch, [1] of which calls, [2] refused by a due checkpoint, [3] jumps out of a fragment,
 // [4] calls that came back away from their return address (host stack unwound), [5] scheduler loop entries.
 namespace buzz
 {
     uint64_t g_recompStat[6] = {};
     bool g_recompStatOn = std::getenv("PS2X_RECOMP_STAT") && std::atoi(std::getenv("PS2X_RECOMP_STAT")) != 0;
-    // chantier 2, étape R2 (ps2_r2.h): direct jal calls of the rewritten game, through dispatchGuestBranch when off
+    // (ps2_r2.h) direct jal calls of the rewritten game, through dispatchGuestBranch when off
     bool g_r2DirectOff = g_recompStatOn || g_dispatchHistoryOn ||
                          (std::getenv("PS2X_R2_DIRECT") && std::atoi(std::getenv("PS2X_R2_DIRECT")) == 0);
     static_assert(kR2DispatchCycles == EeScheduler::kGuestDispatchCycles);
@@ -2729,7 +2729,7 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
     return top - 0x10u;
 }
 
-// buzz-native (chantier 2, R1): what READ* / WRITE* did before for every access, now only for those outside the
+// buzz-native: what READ* / WRITE* did before for every access, now only for those outside the
 // first RAM image (ps2_runtime_macros.h).
 uint8_t Ps2SlowRead8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t addr)
 {
@@ -3580,7 +3580,7 @@ namespace
                             continue;
                     }
                     ++counts[g_profilePcs[i] - base];
-                    // PS2X_PROFILE_CALLERS=1 (voie V24): also the first stack word that points into the executable, to
+                    // PS2X_PROFILE_CALLERS=1: also the first stack word that points into the executable, to
                     // charge the memory helpers (Ps2FastRead32, ...) to the guest function that called them
                     if (wantCallers)
                         for (int k = 0; k < 3; ++k)
@@ -3700,7 +3700,7 @@ namespace
         ctx->pc = getRegU32(ctx, 31);
     }
 
-    // PS2X_FPS30=1 (chantier 2, step C; off by default): 30 images per second, the game keeps its 60 Hz pace.
+    // PS2X_FPS30=1 (off by default): 30 images per second, the game keeps its 60 Hz pace.
     // Everything in the game counts frames (fixed step of 1 / 60 s, loadings and waits in frames), so the logic
     // must still run 60 times per second: the main loop (FUN_00105640) runs unchanged, but its two render calls,
     // buzz.beginRender (FUN_0023ab18: clear, camera begin) and buzz.endRender (FUN_0023ac00: scene render, camera end,
@@ -3743,7 +3743,7 @@ namespace
     {
         if (!gameprofile::known())
             return; // no address profile for this game (message from gameprofile::select)
-        if (gameprofile::require("anneau vidéo", {"buzz.videoRingAdvance"}))
+        if (gameprofile::require("video ring", {"buzz.videoRingAdvance"}))
             runtime.replaceFunction(gameprofile::addr("buzz.videoRingAdvance"), &buzzVideoRingAdvance);
         const char *ntsc = std::getenv("PS2X_NTSC");
         bool ntscOn = !ntsc || std::atoi(ntsc) != 0;
@@ -3776,14 +3776,14 @@ namespace
         buzz::g_pinnedHeapBase = 0x00080000u;
         buzz::g_pinnedHeapLimit = 0x00100000u;
         runtime.configureGuestHeap(0x00080000u, 0x00100000u);
-        buzz::rwtrace::install(runtime); // PS2X_RWTRACE (chantier 1, voie V3)
-        buzz::rwhooks::install(runtime); // PS2X_RWGPU=2 (chantier 1, voie V5)
-        buzz::rwtextures::install(runtime); // PS2X_RWTEXSTAT=1 (chantier 1, voie V6)
-        buzz::rwraster::install(runtime); // PS2X_RWRASTER=1 (chantier 1, voie V14)
-        buzz::rwcpu::install(runtime);    // PS2X_RWCPU=1 (chantier 1, voie V24)
-        buzz::rwwait::install(runtime); // PS2X_WAIT_BLOCK=1 (chantier 1, voie V17)
+        buzz::rwtrace::install(runtime); // PS2X_RWTRACE
+        buzz::rwhooks::install(runtime); // PS2X_RWGPU=2
+        buzz::rwtextures::install(runtime); // PS2X_RWTEXSTAT=1
+        buzz::rwraster::install(runtime); // PS2X_RWRASTER=1
+        buzz::rwcpu::install(runtime);    // PS2X_RWCPU=1
+        buzz::rwwait::install(runtime); // PS2X_WAIT_BLOCK=1
         std::fprintf(stderr, "[buzz] game overrides applied (video ring%s)\n", ntscOn ? ", NTSC 60 Hz" : "");
     }
 }
 // every ELF: applyBuzzOverrides returns at once without an address profile (gameprofile::known)
-PS2_REGISTER_GAME_OVERRIDE("Buzz! (profil d'adresses)", "", 0u, 0u, &applyBuzzOverrides)
+PS2_REGISTER_GAME_OVERRIDE("Buzz! (address profile)", "", 0u, 0u, &applyBuzzOverrides)

@@ -1,5 +1,5 @@
-// buzz-native: native RenderWare rendering, vertex stage of the B1 objects on the GPU (chantier 1, voie V4;
-// tools/rwcap/README.md, rwrender).
+// buzz-native: native RenderWare rendering, vertex stage of the B1 objects on the GPU
+// (tools/rwcap/README.md, rwrender).
 #pragma once
 #include "runtime/gs/gs_rw_object.h"
 

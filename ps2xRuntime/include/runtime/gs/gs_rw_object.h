@@ -130,7 +130,7 @@ namespace rwobj
     };
     static_assert(sizeof(RwObjectHeader) == 144u && sizeof(RwObjectLight) == 48u && sizeof(RwObjectVertex) == 64u, "layout");
 
-    // PS2X_RWXDPAL=1 (chantier 2): the bone palettes the tokens with FPalette name, registered by who builds the
+    // PS2X_RWXDPAL=1: the bone palettes the tokens with FPalette name, registered by who builds the
     // tokens (vu/rw_native.cpp) and read where they are drawn, as the meshes of g_mesh: a ring, a palette stays until
     // kPaletteSlots others were registered (an object's tokens share one; a few per image)
     constexpr uint32_t kPaletteSlots = 1024u, kPaletteBones = 65u; // rows 721 to 981
@@ -195,7 +195,7 @@ namespace rwobj
     };
     constexpr uint32_t kTokenMscal = 0x8000u, kTokenVerify = 0x4000u;
     inline const MeshBatch *(*g_meshBatches)(uint32_t mesh, uint32_t &count) = nullptr; // vertices: g_mesh
-    // PS2X_RWDIRECT_VERIFY=1 (chantier 2, étape N): the VU constants of the G3xd object whose marker is mesh, as
+    // PS2X_RWDIRECT_VERIFY=1: the VU constants of the G3xd object whose marker is mesh, as
     // rw/rw_hooks.cpp computes them from the RenderWare structures at its bridge callback: the number of bones (a
     // word, then 3 of padding) and the rows kXdShadowFirst..1023 of VU memory; false when it has none for this mesh
     constexpr uint32_t kXdShadowFirst = 721u;

@@ -552,7 +552,7 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 #define FAST_WRITE64(addr, val) Ps2FastWrite64(rdram, (uint32_t)(addr), (uint64_t)(val))
 #define FAST_WRITE128(addr, val) Ps2FastWrite128(rdram, (uint32_t)(addr), (val))
 
-// buzz-native (chantier 2, R1): the generated code is built at -O1, where neither the Ps2Fast* helpers nor
+// buzz-native: the generated code is built at -O1, where neither the Ps2Fast* helpers nor
 // Ps2IsSpecialAddress were inlined (about 700 out-of-line copies each, 14 % of the GameThread's instructions).
 // An access that lies whole in the first RAM image (one test) is done in place; anything else (mirrors, wrapping,
 // I/O, scratchpad, kernel segments) takes the former path, kept out of line in the runtime (ps2_runtime.cpp).
