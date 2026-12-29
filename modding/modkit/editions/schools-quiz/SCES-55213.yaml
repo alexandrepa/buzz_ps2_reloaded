@@ -1,0 +1,56 @@
+# Buzz! Escuela de Talentos (PAL, Spain) -- a school quiz: four levels (3º to 6º de Primaria),
+# five kinds of round packs per level. Older engine than the French disc (9-section QAK, UTF-8 .adt).
+serial: SCES-55213
+name: "Buzz! Escuela de Talentos"
+region: PAL
+language: es
+lang_code: ESP
+elf: SCES_552.13                 # SYSTEM.CNF BOOT2 = cdrom0:\SCES_552.13;1
+volume_id: BUZZLRN
+
+paks:
+  rounds: ESP/ESPROUND.PAK
+  speech: ESP/ESPSPEAK.PAK       # Sound/6%09d.vgp, voice id = question db id
+  clips: SONGCLIP.PAK
+  media: BCN/SK_ESP/VIDEOS.PAK   # picture atlases pics001..pics004.rsv
+  scripts: SCRIPTS.PAK
+unpack: [rounds, speech, clips, media]
+rounds_prefix: BCN/SK_ESP/Rounds/ESP/
+string_table: BCN/SK_ESP/Rounds/ESP/default
+
+text:
+  qak_sections: 9                # QAK variant: 9 sections (no S6 u16 list; S6/S7/S8 are id indexes)
+  adt_encoding: utf-8
+
+structure:
+  kind: levels                   # level (school year) x round kind; no channels or themes
+  pack_pattern: "{level}_{round}"
+  levels:
+    y3: "3º Primaria"
+    y4: "4º Primaria"
+    y5: "5º Primaria"
+    y6: "6º Primaria"
+  rounds:                        # round file -> pack kind
+    trivia_all: trivia           # = trivia_nonasset + trivia_picture (same db ids)
+    trivia_nonasset: trivia      # text questions
+    trivia_picture: trivia       # picture questions (pics00x.rsv)
+    order: order
+    factfiction: factfiction
+  pack_kinds:
+    trivia: {blocks: 5, roles: [question, correct, wrong1, wrong2, wrong3]}
+    order: {blocks: 5, roles: [question, item1, item2, item3, item4]}   # items in the right order
+    factfiction: {blocks: 2, roles: [statement, explanation]}           # true/false: S1 question type 5/6
+  derived:                       # packs made of other packs: rebuilt from their parts after an edit
+    trivia_all: [trivia_picture, trivia_nonasset]    # verified byte-exact on the 4 levels
+
+features:
+  channels: false
+  themes: false
+  pictures: false
+  sounds: false
+  videos: false
+  pointstealer: false
+  voices: false                  # no Spanish TTS wired in: edited questions lose their voice line (voices: drop)
+  game_plans: false
+  hidden_modes: false
+  edit_packs: true

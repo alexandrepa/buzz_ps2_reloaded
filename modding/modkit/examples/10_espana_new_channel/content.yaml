@@ -1,0 +1,25 @@
+# ¿Qué Sabes de tu País? (SCES-55388), in Spanish: a new channel "CANAL MODKIT" with a new 12-question theme,
+# one of them a picture question. The disc holds two languages and one set of scripts: the new theme also goes,
+# with the same texts and no voice, into the Portuguese packs (other_languages: mirror, the default), so the
+# Portuguese game does not wait forever for packs it does not have.
+edition: SCES-55388
+language: es                             # es (default) or pt; --language on the command line wins
+base_iso: ../../game/quesabes.iso        # your own dump of SCES-55388
+output_iso: ../../out/espana_new_channel.iso
+tts: none                                # or {voice: es_ES-davefx-medium} with that Piper voice installed
+
+channels:                                # the channel wheel, in order (Zapping is always first)
+  TVCinema:  {themes: [p0001s5, p0001s6, p0001s7, p0001s8]}
+  Music:     {themes: [p0001s1, p0001s2, p0001s3, p0001s4]}
+  Sport:     {themes: [p0001s13, p0001s14, p0001s15, p0001s16]}
+  Knowledge: {themes: [p0001s9, p0001s10, p0001s11, p0001s12]}
+  Lifestyle: {themes: [p0001s17, p0001s18, p0001s19, p0001s20]}
+  Modkit:
+    name: "CANAL MODKIT"
+    themes: [espana]
+
+themes:
+  espana:
+    name: "ESPAÑA MODKIT"
+    template: p0001s9                    # a general-knowledge theme: its rounds show pictures
+    questions: questions.csv

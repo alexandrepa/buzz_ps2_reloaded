@@ -1,0 +1,273 @@
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index e5f63a9..886b4f5 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -1,3 +1,6 @@
++#include <string>
++#include <cstdlib>
++#include <cstdio>
+ #include "iop_emulator.h"
+ #include "imports/iop_cdvd.h"
+ #include "core/iop_cpu.h"
+@@ -245,6 +248,19 @@ namespace ps2x::iop::detail
+                 cpu.gpr[2] = value;
+             };
+ 
++            // buzz-native: PS2X_IOP_TRACE=1 logs IRX library calls (first 20 per import, then every 1000th).
++            static const bool s_trace = std::getenv("PS2X_IOP_TRACE") != nullptr;
++            if (s_trace)
++            {
++                static std::map<std::string, uint64_t> s_counts;
++                const uint64_t n = ++s_counts[std::string(call.library) + ":" + std::to_string(call.ordinal)];
++                if (n <= 20u || n % 1000u == 0u)
++                    std::fprintf(stderr, "[iop-import] %s:%u #%llu pc=0x%x ra=0x%x a0=0x%x a1=0x%x a2=0x%x a3=0x%x\n",
++                                 std::string(call.library).c_str(), static_cast<unsigned>(call.ordinal),
++                                 static_cast<unsigned long long>(n), cpu.pc, cpu.gpr[31], cpu.gpr[4], cpu.gpr[5],
++                                 cpu.gpr[6], cpu.gpr[7]);
++            }
++
+             if (iequals(call.library, "sysmem") && sysmem.dispatchImport(call.ordinal, cpu))
+                 return ImportDisposition::Handled;
+ 
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+index 67c8184..2f1dd43 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -237,6 +237,7 @@ private:
+     GS *m_activeGs = nullptr;
+     PS2Memory *m_activeMemory = nullptr;
+     bool m_stopRequested = false;
++    void *m_buzzTrace = nullptr; // buzz-native: FILE* execution trace (PS2X_VU1_DUMP_ITOP)
+     bool m_pendingHaltD = false;
+     bool m_pendingHaltT = false;
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 37b6a4d..2b5e8b5 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include <cstdio>
+ #include "runtime/ps2_memory.h"
+ #include "runtime/ps2_address.h"
+ #include "runtime/gs/gs_frontend.h"
+@@ -1441,6 +1443,21 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                         uint32_t addr = static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFF);
+                         lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
+                         ++tagsProcessed;
++                        { // buzz-native: PS2X_DMA_TAG_LOG=n logs the first n VIF1 chain tags
++                            static const long s_limit = std::getenv("PS2X_DMA_TAG_LOG") ? std::atol(std::getenv("PS2X_DMA_TAG_LOG")) : 0;
++                            static long s_count = 0;
++                            if (channelBase == 0x10009000u && s_count < s_limit)
++                            {
++                                ++s_count;
++                                uint32_t w[8];
++                                std::memcpy(w, tp, 16);
++                                std::memcpy(w + 4, tp + 16, 16);
++                                std::fprintf(stderr, "[dmatag] at=0x%x id=%u qwc=%u addr=0x%x tte=%d | %08x %08x %08x %08x | next %08x %08x %08x %08x\n",
++                                             currentTagAddr, (unsigned)((tag >> 28) & 7), (unsigned)(tag & 0xFFFF),
++                                             (unsigned)((tag >> 32) & 0x7FFFFFFF), (chcr & 0x40u) ? 1 : 0,
++                                             w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++                            }
++                        }
+ 
+                         uint32_t dataAddr = 0;
+                         bool hasPayload = (tagQwc > 0);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 45cb9d2..213ed53 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2470,3 +2470,35 @@ void PS2Runtime::run()
+ 
+     RUNTIME_LOG("[run] exiting loop");
+ }
++
++// buzz-native: call counter for guest functions bound to runtime stubs (wrappers patched by tools/sync_output.py).
++// PS2X_STUB_TRACE=1 prints the first 30 calls of each stub in order, then a summary of the busiest stubs every 10 s.
++#include <atomic>
++#include <chrono>
++#include <map>
++void buzzTraceStub(const char *name, uint32_t address)
++{
++    static const bool enabled = std::getenv("PS2X_STUB_TRACE") != nullptr;
++    if (!enabled)
++        return;
++    static std::mutex mutex;
++    static std::map<std::string, uint64_t> counts, lastCounts;
++    static auto start = std::chrono::steady_clock::now();
++    static auto lastSummary = start;
++    std::lock_guard<std::mutex> lock(mutex);
++    const auto now = std::chrono::steady_clock::now();
++    const double t = std::chrono::duration<double>(now - start).count();
++    const uint64_t n = ++counts[name];
++    if (n <= 30u)
++        std::fprintf(stderr, "[stub %8.3f] %s@0x%x #%llu\n", t, name, address, static_cast<unsigned long long>(n));
++    if (now - lastSummary > std::chrono::seconds(10))
++    {
++        lastSummary = now;
++        std::fprintf(stderr, "[stub-summary %.0fs]", t);
++        for (const auto &[stub, count] : counts)
++            if (count != lastCounts[stub])
++                std::fprintf(stderr, " %s+%llu", stub.c_str(), static_cast<unsigned long long>(count - lastCounts[stub]));
++        std::fprintf(stderr, "\n");
++        lastCounts = counts;
++    }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index b02c7ca..0ea4e21 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ // Based on Blackline Interactive implementation
+ #include "runtime/ps2_memory.h"
+ #include <cstring>
+@@ -299,6 +301,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+ {
+     if (sizeBytes == 0u)
+         return;
++    { // buzz-native: PS2X_VIF_DUMP=n saves the n-th VIF1 stream to vif1_stream.bin
++        static const long s_target = std::getenv("PS2X_VIF_DUMP") ? std::atol(std::getenv("PS2X_VIF_DUMP")) : -1;
++        static long s_index = 0;
++        if (s_index++ == s_target || (s_target > 4096 && static_cast<long>(sizeBytes) == s_target))
++            if (FILE *f = std::fopen("vif1_stream.bin", "wb"))
++            {
++                std::fwrite(data, 1, sizeBytes, f);
++                std::fclose(f);
++            }
++    }
+ 
+     uint32_t pos = 0;
+ 
+@@ -340,6 +352,26 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+         uint8_t num = (cmd >> 16) & 0xFF;
+         const bool irq = (cmd & 0x80000000u) != 0u;
+ 
++        { // buzz-native: PS2X_VIF_LOG=N logs the first N VIF1 codes
++            static const long s_limit = std::getenv("PS2X_VIF_LOG") ? std::atol(std::getenv("PS2X_VIF_LOG")) : 0;
++            static long s_count = 0;
++            if (s_count < s_limit && opcode != VIF_NOP)
++            {
++                ++s_count;
++                if (opcode >= 0x60u)
++                {
++                    uint32_t next[4] = {0, 0, 0, 0};
++                    std::memcpy(next, data + pos, std::min<uint32_t>(16u, sizeBytes - pos));
++                    std::fprintf(stderr, "[vif1] UNPACK vn=%u vl=%u num=%u addr=0x%x flg=%u usn=%u m=%u cycle=0x%x pos=%u/%u next=%08x %08x %08x %08x prev=%08x\n",
++                                 (opcode >> 2) & 3u, opcode & 3u, num, imm & 0x3FFu, (imm >> 15) & 1u,
++                                 (imm >> 14) & 1u, (opcode >> 4) & 1u, vif1_regs.cycle, pos, sizeBytes,
++                                 next[0], next[1], next[2], next[3], pos >= 8 ? *reinterpret_cast<const uint32_t *>(data + pos - 8) : 0u);
++                }
++                else
++                    std::fprintf(stderr, "[vif1] op=0x%02x num=%u imm=0x%04x\n", opcode, num, imm);
++            }
++        }
++
+         // Track most-recent command for VIFn_CODE emulation.
+         vif1_regs.code = cmd;
+         vif1_regs.num = num;
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index bd75bba..8d96daa 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -914,10 +914,30 @@ void VU1Interpreter::progressXgkick()
+     }
+ }
+ 
++static bool buzzXgkickLog()
++{
++    static const bool enabled = std::getenv("PS2X_XGKICK_LOG") != nullptr;
++    return enabled;
++}
++
+ void VU1Interpreter::finishXgkick()
+ {
+     if (!m_xgkick.active)
+         return;
++    if (buzzXgkickLog())
++    {
++        static uint64_t s_count = 0;
++        if (++s_count <= 400u)
++        {
++            uint64_t tag = 0;
++            std::memcpy(&tag, m_xgkick.packet.data(), sizeof(tag));
++            std::fprintf(stderr, "[xgkick] #%llu src=0x%x bytes=%u nloop=%u eop=%u pre=%u prim=0x%x flg=%u nreg=%u\n",
++                         static_cast<unsigned long long>(s_count), m_xgkick.sourceAddress, m_xgkick.totalBytes,
++                         static_cast<unsigned>(tag & 0x7FFFu), static_cast<unsigned>((tag >> 15) & 1u),
++                         static_cast<unsigned>((tag >> 46) & 1u), static_cast<unsigned>((tag >> 47) & 0x7FFu),
++                         static_cast<unsigned>((tag >> 58) & 3u), static_cast<unsigned>((tag >> 60) & 0xFu));
++        }
++    }
+ 
+     if (m_activeMemory)
+         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
+@@ -932,6 +952,9 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
+         return;
+ 
+     const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
++    if (m_xgkick.active && buzzXgkickLog())
++        std::fprintf(stderr, "[xgkick] restart while active: old src=0x%x copied=%u/%u new src=0x%x\n",
++                     m_xgkick.sourceAddress, m_xgkick.copiedBytes, m_xgkick.totalBytes, sourceAddress);
+     m_xgkick = {};
+     m_xgkick.active = true;
+     m_xgkick.sourceAddress = sourceAddress;
+@@ -1605,7 +1628,43 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
+     m_state.vf[0][1] = 0.0f;
+     m_state.vf[0][2] = 0.0f;
+     m_state.vf[0][3] = 1.0f;
++    // buzz-native: PS2X_VU1_DUMP_ITOP=n dumps code/data/state before and after the first MSCAL run with ITOP == n.
++    static const long s_dumpItop = std::getenv("PS2X_VU1_DUMP_ITOP") ? std::atol(std::getenv("PS2X_VU1_DUMP_ITOP")) : -1;
++    static int s_dumps = 0;
++    const bool dump = m_unit == Unit::VU1 && s_dumpItop >= 0 && static_cast<long>(itop) == s_dumpItop && s_dumps < 1;
++    auto writeDump = [&](const char *suffix)
++    {
++        char name[96];
++        std::snprintf(name, sizeof(name), "vu1_itop%ld_%s.bin", s_dumpItop, suffix);
++        if (FILE *f = std::fopen(name, "wb"))
++        {
++            std::fwrite(vuCode, 1, codeSize, f);
++            std::fwrite(vuData, 1, dataSize, f);
++            std::fwrite(m_state.vf, sizeof(m_state.vf), 1, f);
++            std::fwrite(m_state.vi, sizeof(m_state.vi), 1, f);
++            const uint32_t extra[4] = {startPC, top, itop, codeSize};
++            std::fwrite(extra, sizeof(extra), 1, f);
++            std::fclose(f);
++        }
++    };
++    if (dump)
++    {
++        writeDump("before");
++        char name[96];
++        std::snprintf(name, sizeof(name), "vu1_itop%ld_trace.bin", s_dumpItop);
++        m_buzzTrace = std::fopen(name, "wb");
++    }
+     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
++    if (dump)
++    {
++        if (m_buzzTrace)
++            std::fclose(static_cast<FILE *>(m_buzzTrace));
++        m_buzzTrace = nullptr;
++        writeDump("after");
++        ++s_dumps;
++        std::fprintf(stderr, "[vu1-dump] itop=%u startPC=0x%x top=0x%x end pc=0x%x cycles=%llu\n", itop, startPC, top,
++                     m_state.pc, static_cast<unsigned long long>(m_cycle));
++    }
+ }
+ 
+ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
+@@ -1773,6 +1832,14 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+         m_state.vf[0][3] = 1.0f;
+         m_state.vi[0] = 0;
+ 
++        if (m_buzzTrace)
++        {
++            uint32_t rec[18];
++            rec[0] = m_state.pc;
++            rec[1] = static_cast<uint32_t>(m_cycle);
++            std::memcpy(rec + 2, m_state.vi, sizeof(m_state.vi));
++            std::fwrite(rec, sizeof(rec), 1, static_cast<FILE *>(m_buzzTrace));
++        }
+         uint32_t nextPc = m_state.pc + 8u;
+         if (nextPc >= codeSize)
+             nextPc = 0u;

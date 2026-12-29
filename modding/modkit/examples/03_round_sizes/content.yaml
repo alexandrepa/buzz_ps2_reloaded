@@ -1,0 +1,15 @@
+# Custom game plan and number of questions per round (validated in-game: exactly 3 / 10 / 2 questions).
+base_iso: ../../game/original.iso        # your own dump of SCES-55386
+output_iso: ../../out/round_sizes.iso
+channels:
+  TVCinema:  {themes: [p0001s5, p0001s6, p0001s7, p0001s8]}
+  Music:     {themes: [p0001s1, p0001s2, p0001s3, p0001s4]}
+  Sport:     {themes: [p0001s13, p0001s14, p0001s15, p0001s16]}
+  Knowledge: {themes: [p0001s9, p0001s10, p0001s11, p0001s12]}
+  Lifestyle: {themes: [p0001s17, p0001s18, p0001s19, p0001s20]}
+game_plans:
+  4p: [PointBuilder, FastestFingerFirst, BetIt, FinalCountdown]
+questions_per_round:
+  PointBuilder: 3          # originally 6
+  FastestFingerFirst: 10   # originally 6
+  BetIt: 2                 # originally 4

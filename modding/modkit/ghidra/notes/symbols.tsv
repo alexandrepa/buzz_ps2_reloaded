@@ -1,0 +1,226 @@
+# address	name	comment   (\n = newline). Source of truth for names applied to the Ghidra project.
+# Status tags in comments: [VERIFIED] = decompiled and read; [INFERRED] = from context/callers only.
+0x00100008	entry	[VERIFIED] crt0: clears .bss with 128-bit stores, SetupThread/SetupHeap syscalls, then calls FUN_00108148 (probable main).
+0x00108148	main_probable	[INFERRED] called from entry with argc/argv.
+# ---------- Script bindings (CLU scripts -> C++) ----------
+0x001fb6d8	Script_RegisterQuestionBindings	[VERIFIED] Registers ~135 script functions: FUN_002ab7a8(ctx, name_string, handler). Full list: ghidra/notes/script_bindings_all.tsv
+0x00200a28	Script_SetQuestionIntoCacheForCurrentIteration	[VERIFIED]
+0x00200b68	Script_SetCachedQuestionAsCurrentQuestion	[VERIFIED]
+0x00200f10	Script_GetCurrentQuestionSpeechId	[VERIFIED] Returns sprintf("6%09d", question+0x24). +0x24 = u32 voice id from QAK S3 type-1 row (col0 | col1<<16). File: FRASPEAK Sound/6%09d.vgp
+0x00200fb0	Script_GetCurrentQuestionSegueId	[VERIFIED] Returns question+0x28 (u16 HST block of S3 type-2 row).
+0x00201020	Script_GetCurrentQuestionSequeSpeechId	[VERIFIED] Returns sprintf("7%09d", question+0x2c) (S3 type-2 voice id). No 7*.vgp file ships with the game: missing file is tolerated.
+0x002013d0	Script_GetResourceOverdubSpeechId	[VERIFIED] sprintf("2%09d", question+0x44) (S0 res_id_2).
+0x00201450	Script_GetResourceSegueSpeechId	[VERIFIED] sprintf("3%09d", question+0x48) (S0 res_id_2).
+0x001fd3a0	Script_GetNextRoundTransitionSpeechId	[INFERRED] from binding table.
+# ---------- Question manager ----------
+0x001bacb0	QuestionMgr_CacheForCurrentIteration	[VERIFIED] -> QuestionMgr_CacheQuestion(this, round->+0xc)
+0x001bacf8	QuestionMgr_CacheQuestion	[VERIFIED] Normal path: QuestionSource_Select(this+0x70, round). Procedural path builds strings.
+0x001bac48	QuestionMgr_SetCachedAsCurrent	[VERIFIED]
+0x001b4a40	QuestionSource_Select	[VERIFIED] virtual call through vtable (+0x14).
+0x001b4aa0	RoundFile_BuildQakPathAndOpen	[INFERRED] concatenates ".qak" (0x4d74e8) to the round file name, then opens.
+0x001b8388	RoundFile_BuildQakPathAndOpen2	[INFERRED] second ".qak" user (0x4d7b28).
+0x001b59f8	Question_MarkUsed	[VERIFIED strings] "Indicating Question %d as used" / "Question already burnt".
+0x001b4898	RoundFile_Unload	[VERIFIED]
+# ---------- QAK parsing ----------
+0x001c2260	Qak_Attach	[VERIFIED] if Qak_ValidateHeader(buf) then this+0x1c = buf.
+0x001c22b0	Qak_ValidateHeader	[VERIFIED] u16[0]==0xFEFF/0xFFFE, u16[1]==1, u16[2]==0x3EA, and copyright string at +0xD4 must equal the one at 0x4d82f8.
+0x001c2450	Qak_BuildQuestion	[VERIFIED] THE question builder. From S1 entry e:\n e+0x20 = #resources: S2[e+0x0E] -> S0[S2.u16] -> Question_SetResourceFromS0\n e+0x21 = #S3 rows from S3[e+0x10]: type1 -> Question_SetSpeechFromS3Type1, type2 -> Question_SetSegueFromS3Type2\n e+0x23 = #S4 rows from S4[e+0x18]: answers (flag&2 => S0 resource)\n e+0x22 = #S5 rows from S5[e+0x12]
+0x001c3ea8	Qak_GetQuestionResourceLists	[VERIFIED] S1+0x20 -> S2/S0 list; S1+0x22 -> S5 list; S1+0x1F = number of S6 entries starting at S6[S1+0x0C].
+0x001c49b0	Qak_GetS1Entry	[VERIFIED] section type 1, stride 0x24, bounds-checked (returns 0).
+0x001c4a28	Qak_GetS2Entry	[VERIFIED] stride 4
+0x001c4a98	Qak_GetS0Entry	[VERIFIED] stride 0x10
+0x001c4b00	Qak_GetS3Entry	[VERIFIED] stride 8
+0x001c4b70	Qak_GetS4Entry	[VERIFIED] stride 4
+0x001c4be0	Qak_GetS5Entry	[VERIFIED] stride 2
+0x001c4c50	Qak_GetS6Entry	[VERIFIED] stride 2
+0x001c4d48	FindU32	[VERIFIED] std::find over u32 range (unrolled x4).
+0x001c4e18	FindU32_2	[VERIFIED] same as FindU32.
+# ---------- Question object (runtime) ----------
+0x001c09a8	Question_SetContext	[VERIFIED] +0x50,+0x54,+0x4c
+0x001c09d8	Question_InitFromS1	[VERIFIED] +0x08=S1[0] (db id), +0x0C=lang tag, +0x10=S1[8], +0x14=S1[0x14], +0x16=S1[0x16], +0x18=S1[0x1C], +0x19=S1[0x1D], +0x1A=S1[0x1E], +0x1C=S1[0x1A]
+0x001c0d80	Question_SetSpeechFromS3Type1	[VERIFIED] +0x24 = u32 S3[+0] (voice id = col0 | col1<<16), +0x20 = u16 S3[+4] (HST block).
+0x001c0da8	Question_SetSegueFromS3Type2	[VERIFIED] +0x2c = u32 S3[+0], +0x28 = u16 S3[+4].
+0x001c0dc0	Question_SetResourceFromS0	[VERIFIED] +0x30=S2[+2], +0x34=S0[0], +0x38=S0[8], +0x3A=S0[0xA] frame, +0x3C..0x3F=S0[0xC..0xF], +0x40/+0x44/+0x48=S0[4] (res_id_2)
+0x001c0ae8	Question_AddAnswerFromS4	[VERIFIED] pushes 12-byte answer records into vector at +0x70/+0x74.
+0x001c0e20	Question_SetDifficultyFromS5	[VERIFIED] +0x1E = S5 value
+0x001c17a0	Question_GetOverdubSpeechId	[VERIFIED] +0x44
+0x001c17a8	Question_GetResourceSegueSpeechId	[VERIFIED] +0x48
+0x001c17e8	Question_GetSpeechId	[VERIFIED] +0x24
+0x001c17f0	Question_GetSegueTextBlock	[VERIFIED] +0x28 (u16)
+0x001c17f8	Question_GetSegueSpeechId	[VERIFIED] +0x2c
+0x001c1780	Question_GetResourceType	[INFERRED from doc] +0x3C
+0x001c17c0	Question_GetFlags	[INFERRED from doc] +0x1C
+0x001c17c8	Question_GetType	[INFERRED from doc] +0x18
+0x001c17d8	Question_GetTextBlockKey	[INFERRED from doc]
+0x001c17e0	Question_GetIntroTextBlock	[INFERRED] +0x20 (set by S3 type-1)
+# ---------- Huffman text (HDR/HST) ----------
+0x002b6a90	Huff_LoadHdr	[VERIFIED] magic LE u16 0xFF00, nblocks, total, then (sym u16, freq u32) until 0xFE00. Leaves inserted in a multimap keyed by freq (ties: insertion order).
+0x002b6c50	Huff_BuildTree	[VERIFIED] repeatedly takes the first two unused nodes (1st=left/bit0, 2nd=right/bit1) and inserts the parent after equal keys. Identical to buzz_round_codec.build_tree.
+0x002b6bd0	Huff_FirstUnusedNode	[INFERRED]
+0x002b6d90	Huff_GetRoot	[VERIFIED] returns the only unused node.
+0x002b6fd0	Huff_MultimapInsertEqual	[VERIFIED]
+0x002b6e90	RbTree_InsertNode	[VERIFIED]
+0x002b6e20	RbTree_EraseSubtree	[VERIFIED]
+0x002b65e8	Huff_Destroy	[VERIFIED]
+0x002b6778	Huff_DecodeBlock_Unbounded	[VERIFIED] Decodes from a pointer until EOB 0xFEFE. NO length bound: a wrong start pointer or a mismatched tree reads memory forever (hang) or crashes.
+0x002b6990	Huff_ScanToNextBlock	[VERIFIED] Bounded by file size; returns offset of next block or 0.
+# ---------- String tables ----------
+0x002c3f90	StrTable_AddChunk	[VERIFIED] chunk {ptrs[], ?, base=total, count=HDR nblocks}; total(+0x80) += nblocks.
+0x002c5648	StrTable_LoadHst_ScanBlocks	[VERIFIED] writes one pointer per block found by Huff_ScanToNextBlock into an array sized HDR nblocks WITHOUT bounds check (HST with more blocks than HDR => heap overflow; fewer => uninitialised pointers).
+0x002c4160	StrTable_GetBlockPtr_LOOPBUG	[VERIFIED asm] GAME BUG: loop never advances the chunk iterator (a2). If the index is not in the first chunk => infinite loop (freeze without crash). Returns "" (0x4ffee8) if no chunk.
+0x002c42f8	StrTable_GetString	[VERIFIED] id is 1-based; if id-1 >= total(+0x80) returns ""; else StrTable_GetBlockPtr + Huff_DecodeBlock_Unbounded.
+# ---------- PAK (zip, stored) ----------
+0x00240918	Pak_ParseCentralDirectory	[VERIFIED] reads CD records (method must be 0 else error), lowercases names, hashes them (FUN_00127e68) into a std::map: entry order in the archive is irrelevant.
+0x00243d90	Pak_ProcessOpenRequest	[VERIFIED]
+0x002401b0	ByteReader_Init	[VERIFIED]
+0x002401c8	ByteReader_Read	[VERIFIED] bounded copy.
+0x00127e68	HashString64	[INFERRED]
+# ---------- RSV video ----------
+0x002a4e70	RSV_StreamOpenMovie	[doc RSV_FORMAT.md + VERIFIED callee] builds "<name>.rsv" then RSV_OpenStreamFile.
+0x002a47b8	RSV_OpenStreamFile	[VERIFIED] opens the file through the async loader with a 0x80000 (512 KB) stream buffer (smaller files: size rounded up to 2048).
+0x002a5560	RSV_StreamOpenMovie_Variant	[INFERRED] same name-building prologue as RSV_StreamOpenMovie; contains 0x2a5d68 (documented as RSVStreamPrerollFrame).
+0x002a6018	RSV_StreamShowFrame	[doc RSV_FORMAT.md]
+0x002a3678	RSV_IpuPrepareFrame	[doc RSV_FORMAT.md] IPU reset, DMA frame, FDEC CTRL byte, IDEC.
+0x002a63a0	RSV_OnHeaderLoaded	[VERIFIED] copies the 32-byte RSV header to obj+0x28 ('rsv1' checked via obj+0x2b=='1'): +0x2c data_size, +0x30/+0x32 w/h, +0x34 nframes, +0x38 fps, +0x3c audio rate (header 0x14), +0x44 flags (header 0x1c, bit0 -> obj+0x58). nframes*4 must be < 0x7EFE1. Reads the offset table then the first frame chunk.
+0x002a6178	RSV_FrameSize	[VERIFIED] offset[i+1]-offset[i]; LAST frame = data_size - (offset[last]-0x20): bytes after data_size (zero padding) are ignored.
+0x002a4bb0	RSV_PlanChunk	[VERIFIED] counts frames whose summed size fits in the budget (0x7F000).
+0x002a4ce0	RSV_ReadFrameChunk	[VERIFIED] reads the sector-aligned byte range of a frame chunk through the async loader.
+0x002a6288	RSV_FindLoadedChunk	[VERIFIED] which of the 2 chunk buffers holds frame i (-1 = none).
+0x002a61f0	RSV_EnsureFrameLoaded	[VERIFIED] if the requested frame is not buffered, starts RSV_ReadFrameChunk.
+0x002a5f58	RSV_StreamPrerollFrame	[INFERRED] sets the requested frame (+0xb0) and flag 4.
+# ---------- Strings / data ----------
+0x004e7270	s_fmt_QuestionSpeech_6	"6%09d"
+0x004e7278	s_fmt_SegueSpeech_7	"7%09d"
+0x004e72f8	s_fmt_OverdubSpeech_2	"2%09d"
+0x004e7300	s_fmt_ResourceSegueSpeech_3	"3%09d"
+0x004d74e8	s_ext_qak	".qak"
+0x004d7b28	s_ext_qak_2	".qak"
+0x004ffee8	g_EmptyWString	returned for missing strings
+# ---------- Script binding handlers (auto-generated from notes/script_bindings.txt) ----------
+0x001fc3a0	Script_AddChannelInfo	[VERIFIED binding] script function "AddChannelInfo" registered by Script_RegisterQuestionBindings
+0x001fc3d8	Script_OpenPackSetWithMatchingCharacteristics	[VERIFIED binding] script function "OpenPackSetWithMatchingCharacteristics" registered by Script_RegisterQuestionBindings
+0x001fc488	Script_GetNumberOfPackSetItems	[VERIFIED binding] script function "GetNumberOfPackSetItems" registered by Script_RegisterQuestionBindings
+0x001fc4e0	Script_GetPackSetItemPackId	[VERIFIED binding] script function "GetPackSetItemPackId" registered by Script_RegisterQuestionBindings
+0x001fc538	Script_GetPackInfo4PlayerGameName	[VERIFIED binding] script function "GetPackInfo4PlayerGameName" registered by Script_RegisterQuestionBindings
+0x001fcc48	Script_SetGameStartPoints	[VERIFIED binding] script function "SetGameStartPoints" registered by Script_RegisterQuestionBindings
+0x001fcca8	Script_AddRoundType	[VERIFIED binding] script function "AddRoundType" registered by Script_RegisterQuestionBindings
+0x001fcf40	Script_AddRoundTypeForCustomGame	[VERIFIED binding] script function "AddRoundTypeForCustomGame" registered by Script_RegisterQuestionBindings
+0x001fcf98	Script_AddRound	[VERIFIED binding] script function "AddRound" registered by Script_RegisterQuestionBindings
+0x001fda58	Script_ClearGameRounds	[VERIFIED binding] script function "ClearGameRounds" registered by Script_RegisterQuestionBindings
+0x001fdab8	Script_GetNumberOfRoundChoicesAvailable	[VERIFIED binding] script function "GetNumberOfRoundChoicesAvailable" registered by Script_RegisterQuestionBindings
+0x001fdb20	Script_GetSubjectNamedTextKeyForChoice	[VERIFIED binding] script function "GetSubjectNamedTextKeyForChoice" registered by Script_RegisterQuestionBindings
+0x001fdbc8	Script_PrepareForNextRound	[VERIFIED binding] script function "PrepareForNextRound" registered by Script_RegisterQuestionBindings
+0x001fdc30	Script_SelectNextRound	[VERIFIED binding] script function "SelectNextRound" registered by Script_RegisterQuestionBindings
+0x001fdc98	Script_CreateRoundQuestionPlan	[VERIFIED binding] script function "CreateRoundQuestionPlan" registered by Script_RegisterQuestionBindings
+0x001fdce8	Script_AddRoundQuestionPlanOrder	[VERIFIED binding] script function "AddRoundQuestionPlanOrder" registered by Script_RegisterQuestionBindings
+0x001fdd98	Script_AddRoundQuestionPlanDifficultyOrder	[VERIFIED binding] script function "AddRoundQuestionPlanDifficultyOrder" registered by Script_RegisterQuestionBindings
+0x001fde30	Script_StoreRoundQuestionPlan	[VERIFIED binding] script function "StoreRoundQuestionPlan" registered by Script_RegisterQuestionBindings
+0x001fde80	Script_GetRoundQuestionPlanScriptName	[VERIFIED binding] script function "GetRoundQuestionPlanScriptName" registered by Script_RegisterQuestionBindings
+0x001fdf28	Script_CreateRoundEventPlan	[VERIFIED binding] script function "CreateRoundEventPlan" registered by Script_RegisterQuestionBindings
+0x001fe310	Script_AddRoundEvent	[VERIFIED binding] script function "AddRoundEvent" registered by Script_RegisterQuestionBindings
+0x001fec38	Script_StoreRoundEventPlan	[VERIFIED binding] script function "StoreRoundEventPlan" registered by Script_RegisterQuestionBindings
+0x001fec40	Script_GetAnswerOrderScriptName	[VERIFIED binding] script function "GetAnswerOrderScriptName" registered by Script_RegisterQuestionBindings
+0x001fece8	Script_SetupUnShuffledAnswerOrderOnCachedQuestion	[VERIFIED binding] script function "SetupUnShuffledAnswerOrderOnCachedQuestion" registered by Script_RegisterQuestionBindings
+0x001fed40	Script_RandomiseAnswerOrderOnCachedQuestion	[VERIFIED binding] script function "RandomiseAnswerOrderOnCachedQuestion" registered by Script_RegisterQuestionBindings
+0x001fed98	Script_CarryForwardRightAnswerPositionOnCachedQuestion	[VERIFIED binding] script function "CarryForwardRightAnswerPositionOnCachedQuestion" registered by Script_RegisterQuestionBindings
+0x001fedf0	Script_GetNumberOfAnswers	[VERIFIED binding] script function "GetNumberOfAnswers" registered by Script_RegisterQuestionBindings
+0x001fee60	Script_GetShuffledAnswerIndex	[VERIFIED binding] script function "GetShuffledAnswerIndex" registered by Script_RegisterQuestionBindings
+0x001fef28	Script_SetShuffledAnswerIndex	[VERIFIED binding] script function "SetShuffledAnswerIndex" registered by Script_RegisterQuestionBindings
+0x001fefa0	Script_GetNumberOfAnswersFromCachedQuestion	[VERIFIED binding] script function "GetNumberOfAnswersFromCachedQuestion" registered by Script_RegisterQuestionBindings
+0x001ff010	Script_GetShuffledAnswerIndexFromCachedQuestion	[VERIFIED binding] script function "GetShuffledAnswerIndexFromCachedQuestion" registered by Script_RegisterQuestionBindings
+0x001ff0d8	Script_SetShuffledAnswerIndexOnCachedQuestion	[VERIFIED binding] script function "SetShuffledAnswerIndexOnCachedQuestion" registered by Script_RegisterQuestionBindings
+0x001ff180	Script_AddCharacterAnimationItem	[VERIFIED binding] script function "AddCharacterAnimationItem" registered by Script_RegisterQuestionBindings
+0x001ff1c8	Script_AddCommentGameType	[VERIFIED binding] script function "AddCommentGameType" registered by Script_RegisterQuestionBindings
+0x001ff210	Script_AddQuestionCategoryItem	[VERIFIED binding] script function "AddQuestionCategoryItem" registered by Script_RegisterQuestionBindings
+0x001ff700	Script_AddResourceCategoryReference	[VERIFIED binding] script function "AddResourceCategoryReference" registered by Script_RegisterQuestionBindings
+0x001ff750	Script_AddQuestionRevealReference	[VERIFIED binding] script function "AddQuestionRevealReference" registered by Script_RegisterQuestionBindings
+0x001ff7a0	Script_AddQuestionDifficultyReference	[VERIFIED binding] script function "AddQuestionDifficultyReference" registered by Script_RegisterQuestionBindings
+0x001fff00	Script_StartNewQuestionCategorySelectionCycle	[VERIFIED binding] script function "StartNewQuestionCategorySelectionCycle" registered by Script_RegisterQuestionBindings
+0x001ffea0	Script_StartNewQuestionCategorySelectionCycleForParentCategory	[VERIFIED binding] script function "StartNewQuestionCategorySelectionCycleForParentCategory" registered by Script_RegisterQuestionBindings
+0x001fff60	Script_GetNewQuestionCategory	[VERIFIED binding] script function "GetNewQuestionCategory" registered by Script_RegisterQuestionBindings
+0x00200650	Script_GetQuestionCategoryParentId	[VERIFIED binding] script function "GetQuestionCategoryParentId" registered by Script_RegisterQuestionBindings
+0x001fffd0	Script_GetQuestionCategoryIdFromName	[VERIFIED binding] script function "GetQuestionCategoryIdFromName" registered by Script_RegisterQuestionBindings
+0x00200090	Script_GetQuestionCategoryTextName	[VERIFIED binding] script function "GetQuestionCategoryTextName" registered by Script_RegisterQuestionBindings
+0x00200140	Script_GetQuestionCategoryText	[VERIFIED binding] script function "GetQuestionCategoryText" registered by Script_RegisterQuestionBindings
+0x002001f0	Script_GetNumberOfQuestionCategories	[VERIFIED binding] script function "GetNumberOfQuestionCategories" registered by Script_RegisterQuestionBindings
+0x00200228	Script_GetQuestionCategoryIdFromIndex	[VERIFIED binding] script function "GetQuestionCategoryIdFromIndex" registered by Script_RegisterQuestionBindings
+0x002002e0	Script_SetRoundPlanQuestionCategory	[VERIFIED binding] script function "SetRoundPlanQuestionCategory" registered by Script_RegisterQuestionBindings
+0x002003d8	Script_ClearRoundPlanQuestionCategories	[VERIFIED binding] script function "ClearRoundPlanQuestionCategories" registered by Script_RegisterQuestionBindings
+0x00200428	Script_AddRoundPlanQuestionParentCategory	[VERIFIED binding] script function "AddRoundPlanQuestionParentCategory" registered by Script_RegisterQuestionBindings
+0x00200580	Script_AddRoundPlanQuestionCategory	[VERIFIED binding] script function "AddRoundPlanQuestionCategory" registered by Script_RegisterQuestionBindings
+0x001ff7f0	Script_SignalStartRoundProcessing	[VERIFIED binding] script function "SignalStartRoundProcessing" registered by Script_RegisterQuestionBindings
+0x001ff818	Script_StartRoundIterations	[VERIFIED binding] script function "StartRoundIterations" registered by Script_RegisterQuestionBindings
+0x001ff840	Script_SignalRoundSequenceComplete	[VERIFIED binding] script function "SignalRoundSequenceComplete" registered by Script_RegisterQuestionBindings
+0x001ff8a8	Script_IsScoreDisplayIndicated	[VERIFIED binding] script function "IsScoreDisplayIndicated" registered by Script_RegisterQuestionBindings
+0x001ff908	Script_IsDriveOverdubSignalled	[VERIFIED binding] script function "IsDriveOverdubSignalled" registered by Script_RegisterQuestionBindings
+0x001ff9c8	Script_IsDrivePresentationEffectSignalled	[VERIFIED binding] script function "IsDrivePresentationEffectSignalled" registered by Script_RegisterQuestionBindings
+0x001ff968	Script_IsDriveRevealSignalled	[VERIFIED binding] script function "IsDriveRevealSignalled" registered by Script_RegisterQuestionBindings
+0x001ffa28	Script_IsACommentaryContextIndicated	[VERIFIED binding] script function "IsACommentaryContextIndicated" registered by Script_RegisterQuestionBindings
+0x001ffa88	Script_PlayIndicatedCommentaryContext	[VERIFIED binding] script function "PlayIndicatedCommentaryContext" registered by Script_RegisterQuestionBindings
+0x001ffb38	Script_CloseIndicatedCommentaryContext	[VERIFIED binding] script function "CloseIndicatedCommentaryContext" registered by Script_RegisterQuestionBindings
+0x001ffbc0	Script_IsLastRoundIteration	[VERIFIED binding] script function "IsLastRoundIteration" registered by Script_RegisterQuestionBindings
+0x001ffc28	Script_SetIsLastRoundIteration	[VERIFIED binding] script function "SetIsLastRoundIteration" registered by Script_RegisterQuestionBindings
+0x001ffc78	Script_IsLastRoundInGame	[VERIFIED binding] script function "IsLastRoundInGame" registered by Script_RegisterQuestionBindings
+0x001ffce0	Script_CalculateRoundEndScores	[VERIFIED binding] script function "CalculateRoundEndScores" registered by Script_RegisterQuestionBindings
+0x001ffd30	Script_GetRoundIterationNumber	[VERIFIED binding] script function "GetRoundIterationNumber" registered by Script_RegisterQuestionBindings
+0x001ffd98	Script_SetNumberOfRoundIterations	[VERIFIED binding] script function "SetNumberOfRoundIterations" registered by Script_RegisterQuestionBindings
+0x001ffe00	Script_CapNumberOfRoundIterations	[VERIFIED binding] script function "CapNumberOfRoundIterations" registered by Script_RegisterQuestionBindings
+0x002006f8	Script_SetRoundPlanFileNumber	[VERIFIED binding] script function "SetRoundPlanFileNumber" registered by Script_RegisterQuestionBindings
+0x00200778	Script_SetOffCategoryResistance	[VERIFIED binding] script function "SetOffCategoryResistance" registered by Script_RegisterQuestionBindings
+0x002007c8	Script_SetOnCategoryResistance	[VERIFIED binding] script function "SetOnCategoryResistance" registered by Script_RegisterQuestionBindings
+0x00200818	Script_SetQuestionBrowserOn	[VERIFIED binding] script function "SetQuestionBrowserOn" registered by Script_RegisterQuestionBindings
+0x00200868	Script_SetQuestionBrowserOff	[VERIFIED binding] script function "SetQuestionBrowserOff" registered by Script_RegisterQuestionBindings
+0x002008b8	Script_IsQuestionBrowserOn	[VERIFIED binding] script function "IsQuestionBrowserOn" registered by Script_RegisterQuestionBindings
+0x00200918	Script_OpenIteration	[VERIFIED binding] script function "OpenIteration" registered by Script_RegisterQuestionBindings
+0x00200968	Script_CloseIteration	[VERIFIED binding] script function "CloseIteration" registered by Script_RegisterQuestionBindings
+0x00200cb0	Script_GetCurrentRoundInGame	[VERIFIED binding] script function "GetCurrentRoundInGame" registered by Script_RegisterQuestionBindings
+0x00200d20	Script_GetTotalNumberOfIterationsInRound	[VERIFIED binding] script function "GetTotalNumberOfIterationsInRound" registered by Script_RegisterQuestionBindings
+0x00200d90	Script_GetTotalNumberOfIterationsInGame	[VERIFIED binding] script function "GetTotalNumberOfIterationsInGame" registered by Script_RegisterQuestionBindings
+0x00200e70	Script_EnableRoundIterationCount	[VERIFIED binding] script function "EnableRoundIterationCount" registered by Script_RegisterQuestionBindings
+0x00200ec0	Script_DisableRoundIterationCount	[VERIFIED binding] script function "DisableRoundIterationCount" registered by Script_RegisterQuestionBindings
+0x00200e00	Script_GetRoundUserData	[VERIFIED binding] script function "GetRoundUserData" registered by Script_RegisterQuestionBindings
+0x002009c0	Script_ScrollToNextIteration	[VERIFIED binding] script function "ScrollToNextIteration" registered by Script_RegisterQuestionBindings
+0x00200c60	Script_TickCurrentEventPlan	[VERIFIED binding] script function "TickCurrentEventPlan" registered by Script_RegisterQuestionBindings
+0x00200a78	Script_SetProceduralQuestionIntoCacheForCurrentIteration	[VERIFIED binding] script function "SetProceduralQuestionIntoCacheForCurrentIteration" registered by Script_RegisterQuestionBindings
+0x00200ac8	Script_ReleaseProceduralQuestionStrings	[VERIFIED binding] script function "ReleaseProceduralQuestionStrings" registered by Script_RegisterQuestionBindings
+0x00200b18	Script_SetQuestionIntoCacheForNextIteration	[VERIFIED binding] script function "SetQuestionIntoCacheForNextIteration" registered by Script_RegisterQuestionBindings
+0x00200bb8	Script_SupplyProceduralQuestion	[VERIFIED binding] script function "SupplyProceduralQuestion" registered by Script_RegisterQuestionBindings
+0x002010c0	Script_GetResourceType	[VERIFIED binding] script function "GetResourceType" registered by Script_RegisterQuestionBindings
+0x00201198	Script_GetResourceSubType	[VERIFIED binding] script function "GetResourceSubType" registered by Script_RegisterQuestionBindings
+0x00201260	Script_GetResourceId	[VERIFIED binding] script function "GetResourceId" registered by Script_RegisterQuestionBindings
+0x002012e0	Script_GetResourceFileName	[VERIFIED binding] script function "GetResourceFileName" registered by Script_RegisterQuestionBindings
+0x00201360	Script_GetResourceStaticDisplayFrame	[VERIFIED binding] script function "GetResourceStaticDisplayFrame" registered by Script_RegisterQuestionBindings
+0x002014d0	Script_GetQuestionIsRevealable	[VERIFIED binding] script function "GetQuestionIsRevealable" registered by Script_RegisterQuestionBindings
+0x00201530	Script_GetQuestionRevealType	[VERIFIED binding] script function "GetQuestionRevealType" registered by Script_RegisterQuestionBindings
+0x002015d8	Script_GetQuestionIsPicturesAsAnswer	[VERIFIED binding] script function "GetQuestionIsPicturesAsAnswer" registered by Script_RegisterQuestionBindings
+0x00201648	Script_GetQuestionType	[VERIFIED binding] script function "GetQuestionType" registered by Script_RegisterQuestionBindings
+0x00201770	Script_GetQuestionNumberOfAnswerPictures	[VERIFIED binding] script function "GetQuestionNumberOfAnswerPictures" registered by Script_RegisterQuestionBindings
+0x002017d8	Script_GetQuestionPicturesAsAnswerFrameNumber	[VERIFIED binding] script function "GetQuestionPicturesAsAnswerFrameNumber" registered by Script_RegisterQuestionBindings
+0x002018b0	Script_GetCachedQuestionResourceType	[VERIFIED binding] script function "GetCachedQuestionResourceType" registered by Script_RegisterQuestionBindings
+0x002019c8	Script_GetQuestionResourceType	[VERIFIED binding] script function "GetQuestionResourceType" registered by Script_RegisterQuestionBindings
+0x00201ae0	Script_GetQuestionResourceSubType	[VERIFIED binding] script function "GetQuestionResourceSubType" registered by Script_RegisterQuestionBindings
+0x00201be8	Script_GetQuestionResourceAspectRatio	[VERIFIED binding] script function "GetQuestionResourceAspectRatio" registered by Script_RegisterQuestionBindings
+0x00201d30	Script_GetUnshuffledAnswerIndex	[VERIFIED binding] script function "GetUnshuffledAnswerIndex" registered by Script_RegisterQuestionBindings
+0x00201df8	Script_GetCurrentRoundName	[VERIFIED binding] script function "GetCurrentRoundName" registered by Script_RegisterQuestionBindings
+0x00201e98	Script_GetRoundNameFromRoundID	[VERIFIED binding] script function "GetRoundNameFromRoundID" registered by Script_RegisterQuestionBindings
+0x00201f18	Script_GetNextRoundID	[VERIFIED binding] script function "GetNextRoundID" registered by Script_RegisterQuestionBindings
+0x00201f88	Script_IsCurrentRound	[VERIFIED binding] script function "IsCurrentRound" registered by Script_RegisterQuestionBindings
+0x00202040	Script_GetCurrentRoundPackageName	[VERIFIED binding] script function "GetCurrentRoundPackageName" registered by Script_RegisterQuestionBindings
+0x002020e8	Script_GetNextRoundPackageName	[VERIFIED binding] script function "GetNextRoundPackageName" registered by Script_RegisterQuestionBindings
+0x001fd0a0	Script_GetCurrentRoundPackageCount	[VERIFIED binding] script function "GetCurrentRoundPackageCount" registered by Script_RegisterQuestionBindings
+0x001fd108	Script_GetNextRoundPackageCount	[VERIFIED binding] script function "GetNextRoundPackageCount" registered by Script_RegisterQuestionBindings
+0x001fd170	Script_GetCurrentRoundPackageInfo	[VERIFIED binding] script function "GetCurrentRoundPackageInfo" registered by Script_RegisterQuestionBindings
+0x001fd288	Script_GetNextRoundPackageInfo	[VERIFIED binding] script function "GetNextRoundPackageInfo" registered by Script_RegisterQuestionBindings
+0x001fd450	Script_GetCurrentRoundChannelName	[VERIFIED binding] script function "GetCurrentRoundChannelName" registered by Script_RegisterQuestionBindings
+0x001fd750	Script_GetCurrentRoundSubject	[VERIFIED binding] script function "GetCurrentRoundSubject" registered by Script_RegisterQuestionBindings
+0x00202190	Script_SetRunSinglePlayerWinSequence	[VERIFIED binding] script function "SetRunSinglePlayerWinSequence" registered by Script_RegisterQuestionBindings
+0x002021c8	Script_ShouldRunSinglePlayerWinSequence	[VERIFIED binding] script function "ShouldRunSinglePlayerWinSequence" registered by Script_RegisterQuestionBindings
+0x002021f0	Script_SetRunNoAwardWinSequence	[VERIFIED binding] script function "SetRunNoAwardWinSequence" registered by Script_RegisterQuestionBindings
+0x00202228	Script_ShouldRunNoAwardWinSequence	[VERIFIED binding] script function "ShouldRunNoAwardWinSequence" registered by Script_RegisterQuestionBindings
+0x002022f8	Script_GetHorseRaceIndex	[VERIFIED binding] script function "GetHorseRaceIndex" registered by Script_RegisterQuestionBindings
+0x00202320	Script_SetHorseRaceIndex	[VERIFIED binding] script function "SetHorseRaceIndex" registered by Script_RegisterQuestionBindings
+0x00202250	Script_IndicateUsedHorseMarker	[VERIFIED binding] script function "IndicateUsedHorseMarker" registered by Script_RegisterQuestionBindings
+0x00202288	Script_GetLeastUsedHorseMarker	[VERIFIED binding] script function "GetLeastUsedHorseMarker" registered by Script_RegisterQuestionBindings
+0x00202358	Script_SetPieAnimsLoadedFlag	[VERIFIED binding] script function "SetPieAnimsLoadedFlag" registered by Script_RegisterQuestionBindings
+0x00202390	Script_GetPieAnimsLoadedFlag	[VERIFIED binding] script function "GetPieAnimsLoadedFlag" registered by Script_RegisterQuestionBindings
+0x002023b8	Script_GetCurrentRoundNumber	[VERIFIED binding] script function "GetCurrentRoundNumber" registered by Script_RegisterQuestionBindings

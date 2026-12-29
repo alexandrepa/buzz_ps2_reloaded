@@ -1,0 +1,34 @@
+# SDK functions recognised by ps2_analyzer but kept as GUEST code (one name per line, '#' comments).
+# Runtime stubs that are only TODO placeholders (would throw "Unimplemented PS2 stub"):
+sceDeci2ExRecv
+sceDeci2ExSend
+sceDeci2Open
+sceDeci2Poll
+sceDeci2ReqSend
+sceDmaPause
+sceDmaRecvN
+_sceFsSemInit
+_sceRpcGetFPacket
+_sceRpcGetFPacket2
+_sceSifCmdIntrHdlr
+sceTtyHandler
+sceTtyInit
+sceTtyRead
+sceTtyWrite
+# libgraph: these only fill memory structures (or write GS privileged registers, which the runtime maps).
+# The native versions use a different sceGsDBuff/DBuffDc layout and leave PMODE/SMODE2/2nd buffer fbp unset,
+# which RenderWare's sky driver (double-buffered, interlaced fields) needs exactly as libgraph writes them.
+sceGsResetGraph
+sceGsSetDefDispEnv
+sceGsPutDispEnv
+sceGsSetDefDrawEnv
+sceGsPutDrawEnv
+sceGsSetDefDBuff
+sceGsSwapDBuff
+sceGsSetDefStoreImage
+sceGsSetDefDrawEnv2
+sceGsSwapDBuffDc
+sceGszbufaddr
+sceGsSetDefClear
+sceGifPkCloseGifTag
+sceGifPkAddGsAD

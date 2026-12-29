@@ -1,0 +1,29 @@
+# Game data never goes in this repository: bring your own legal dump.
+game/*
+!game/README.md
+out/
+*.iso
+*.ISO
+*.PAK
+*.clu
+*.p2s
+*.elf
+SCES_*
+
+# third-party binaries / downloads (see third_party/README.md)
+third_party/*
+!third_party/README.md
+
+# local caches, harness output, Ghidra project built from your own ELF
+.cache/
+tools/content_builder/.cache/
+tools/pcsx2_harness/refs/
+tools/pcsx2_harness/runs/
+tools/pcsx2_harness/*.log
+tools/pcsx2_harness/last_shot.jpg
+ghidra/project
+ghidra/last_run.log
+__pycache__/
+*.pyc
+.venv*/
+.pytest_cache/

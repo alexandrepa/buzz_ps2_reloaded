@@ -1,0 +1,5 @@
+# id;question;correct;wrong1;wrong2;wrong3 (empty cell = unchanged); ids from `buzz_iso_tool.py unpack`
+# (rounds/pt/<pack>/questions.csv). A question is changed in every pack that holds it.
+id;question;correct;wrong1;wrong2;wrong3
+35891;MODKIT: QUE ATLETA INTRODUZIU O SALTO DE COSTAS NO SALTO EM ALTURA?;;;;
+35918;MODKIT: QUAL A ALCUNHA DESTA CAMPEÃ OLÍMPICA DE NATAÇÃO?;;;;

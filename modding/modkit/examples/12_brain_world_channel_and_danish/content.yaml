@@ -1,0 +1,25 @@
+# Buzz! Brain of the World (SCES-55423), in international English: a new channel "MODKIT CHANNEL" with a new
+# 12-question theme (one picture question). The disc holds three languages and one set of scripts: the new theme
+# also goes, with the same texts and no voice, into the Danish and Norwegian packs (other_languages: mirror).
+# Then content_da.yaml, built from this ISO, edits Danish questions.
+edition: SCES-55423
+language: en                             # en (default), da or no; --language on the command line wins
+base_iso: ../../game/brainworld.iso      # your own dump of SCES-55423
+output_iso: ../../out/brain_world_en.iso
+tts: none                                # or {voice: en_GB-alan-medium} with that Piper voice installed
+
+channels:                                # the channel wheel, in order (the all-categories mix is always first)
+  TVCinema:  {themes: [p0001s5, p0001s6, p0001s7, p0001s8]}
+  Music:     {themes: [p0001s1, p0001s2, p0001s3, p0001s4]}
+  Sport:     {themes: [p0001s13, p0001s14, p0001s15, p0001s16]}
+  Knowledge: {themes: [p0001s9, p0001s10, p0001s11, p0001s12]}
+  Lifestyle: {themes: [p0001s17, p0001s18, p0001s19, p0001s20]}
+  Modkit:
+    name: "MODKIT CHANNEL"
+    themes: [world]
+
+themes:
+  world:
+    name: "WORLD MODKIT"
+    template: p0001s9                    # a general-knowledge theme: its rounds show pictures
+    questions: questions.csv

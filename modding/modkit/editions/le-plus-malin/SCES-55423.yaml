@@ -1,0 +1,95 @@
+# Buzz! Brain of the World (PAL, Europe: international English, Danish, Norwegian) -- one disc, three languages.
+# The player picks the language at start-up (blue = INTERNATIONAL, orange = DANSK, green = NORSK). The ELF has the
+# same code as the French SCES-55386 (native port: games/le-plus-malin/SCES_554.23.profile); SCRIPTS.PAK differs from
+# the French one only by FrontEnd3.clu, Initialisation.clu, Locales.clu and the <lang>SpeechInfo.clu files: every
+# script the content builder patches is the same. Same structure (themes p0001s1..s20, 11-section QAK, cp1252 .adt),
+# except the allthatapply packs: 6 blocks per question (an empty intro), English text in every language.
+serial: SCES-55423
+name: "Buzz! Brain of the World"
+region: PAL
+elf: SCES_554.23                 # SYSTEM.CNF BOOT2 = cdrom0:\SCES_554.23;1
+volume_id: BUZZBRAINOF
+
+paks:                            # shared by the three languages
+  clips: SONGCLIP.PAK            # sound-question clips (same file as on the French disc)
+  scripts: SCRIPTS.PAK           # Lua scripts: one wheel, one game setup for every language
+
+languages:                       # first = default (`language:` in a content file, --language)
+  en:
+    name: "Buzz! Brain of the World (International English)"
+    lang_code: INE
+    paks:
+      rounds: INE/INEROUND.PAK
+      speech: INE/INESPEAK.PAK
+      media: BOB/SK_SCA1/VIDINE.PAK      # pics001..pics003.rsv, video questions Videos/1%06d.rsv
+    rounds_prefix: BOB/SK_SCA1/Rounds/INE/
+    string_table: BOB/SK_SCA1/Rounds/INE/default
+    tts_voice: en_GB-alan-medium         # Piper voice (not shipped: put the .onnx in $PIPER_VOICES)
+    texts:                               # texts the content builder writes, in the style of the disc
+      betit_intro: "THE NEXT QUESTION IS ABOUT {theme}. HOW MUCH WILL YOU RISK?"
+      pointstealer_auto: "WHICH OF THESE PICTURES SHOWS \"{answer}\"?"
+      other_modes: "OTHER MODES"
+  da:
+    name: "Buzz! Brain of the World (Dansk)"
+    lang_code: DNK
+    paks:
+      rounds: DNK/DNKROUND.PAK
+      speech: DNK/DNKSPEAK.PAK
+      media: BOB/SK_SCA1/VIDDNK.PAK
+    rounds_prefix: BOB/SK_SCA1/Rounds/DNK/
+    string_table: BOB/SK_SCA1/Rounds/DNK/default
+    tts_voice: da_DK-talesyntese-medium
+    texts:
+      betit_intro: "DET NÆSTE SPØRGSMÅL HANDLER OM {theme}. HVOR MEGET SATSER DU?"
+      pointstealer_auto: "HVILKET AF DISSE BILLEDER VISER \"{answer}\"?"
+      other_modes: "ANDRE SPILTYPER"
+  "no":                          # quoted: a bare no is a YAML boolean
+    name: "Buzz! Brain of the World (Norsk)"
+    lang_code: NOR
+    paks:
+      rounds: NOR/NORROUND.PAK
+      speech: NOR/NORSPEAK.PAK
+      media: BOB/SK_SCA1/VIDNOR.PAK
+    rounds_prefix: BOB/SK_SCA1/Rounds/NOR/
+    string_table: BOB/SK_SCA1/Rounds/NOR/default
+    tts_voice: no_NO-talesyntese-medium
+    texts:
+      betit_intro: "NESTE SPØRSMÅL HANDLER OM {theme}. HVOR MYE SATSER DU?"
+      pointstealer_auto: "HVILKET AV DISSE BILDENE VISER \"{answer}\"?"
+      other_modes: "ANDRE SPILLTYPER"
+unpack: [rounds, speech, clips, media]   # PAKs handled by buzz_iso_tool.py unpack/repack (each language)
+
+text:
+  qak_sections: 11
+  adt_encoding: cp1252
+
+structure:                       # as SCES-55386
+  kind: channels
+  pack_pattern: "p0001s{theme}_{round}"
+  rounds:
+    pointbuilder: standard
+    fastestfinger: standard
+    highstakes: standard
+    stoptheclock: standard
+    finalcountdown: standard
+    passthebomb: standard
+    piefight: standard
+    pointstealer: pointstealer
+    allthatapply: allthatapply
+  pack_kinds:
+    standard: {blocks: 6, roles: [question, intro, correct, wrong1, wrong2, wrong3]}
+    allthatapply: {blocks: 6, roles: [question, intro, answer1, answer2, answer3, answer4]}   # intro empty
+    pointstealer: {blocks: 2, roles: [question, intro]}
+  derived: {}
+
+features:                        # see docs/experiments.md (B1-B3); same scripts as SCES-55386 / SCES-55388
+  channels: true
+  themes: true
+  pictures: true
+  sounds: true
+  videos: true
+  pointstealer: true
+  voices: false                  # no English / Danish / Norwegian Piper voice tested: set true once one is (tts_voice)
+  game_plans: true
+  hidden_modes: true
+  edit_packs: true

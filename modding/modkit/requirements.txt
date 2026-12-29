@@ -1,0 +1,9 @@
+# Python 3.10+
+numpy        # IPU / ADPCM encoders
+scipy        # IPU DCT (rsv_tool, video_to_rsv)
+pillow       # pictures (letterboxing, decoding)
+pyyaml       # content files
+# External programs: ffmpeg (audio/video conversion), luac5.1 (optional: syntax check of generated Lua),
+# java + unluac.jar (only for hidden_modes), piper (only for voices)
+# Test harness only (Linux/X11): PCSX2, wmctrl, and the Python package below
+python-xlib  # optional: harness key presses (XTest)

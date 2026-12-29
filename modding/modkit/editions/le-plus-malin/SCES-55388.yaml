@@ -1,0 +1,80 @@
+# Buzz! ¿Qué Sabes de tu País? / Quem é o Génio Português? (PAL, Spain + Portugal) -- one disc, two languages.
+# The player picks the country at start-up (blue = España, orange = Portugal). Same ELF as the French SCES-55386
+# (byte for byte), same structure (themes p0001s1..s20, 11-section QAK, cp1252 .adt), SCRIPTS.PAK identical but for
+# Initialisation.clu, Locales.clu and the <lang>SpeechInfo.clu files: everything the content builder patches is the
+# same as on the French disc. Format: see editions/README.md.
+serial: SCES-55388
+name: "Buzz! ¿Qué Sabes de tu País? / Quem é o Génio Português?"
+region: PAL
+elf: SCES_553.88                 # SYSTEM.CNF BOOT2 = cdrom0:\SCES_553.88;1
+volume_id: BUZZBRAINOF
+
+paks:                            # shared by both languages
+  clips: SONGCLIP.PAK            # sound-question clips (same file as on the French disc)
+  scripts: SCRIPTS.PAK           # Lua scripts: one wheel, one game setup for both languages
+
+languages:                       # first = default (`language:` in a content file, --language)
+  es:
+    name: "Buzz! ¿Qué Sabes de tu País?"
+    lang_code: ESP
+    paks:
+      rounds: ESP/ESPROUND.PAK
+      speech: ESP/ESPSPEAK.PAK
+      media: BOB/SK_IBE/VIDESP.PAK       # pics001..pics003.rsv, video questions Videos/1%06d.rsv
+    rounds_prefix: BOB/SK_IBE/Rounds/ESP/
+    string_table: BOB/SK_IBE/Rounds/ESP/default
+    tts_voice: es_ES-davefx-medium       # Piper voice (not shipped: put the .onnx in $PIPER_VOICES)
+    texts:                               # texts the content builder writes, in the style of the disc
+      betit_intro: "ESTA VA DE {theme}. ¡HAGAN SUS APUESTAS!"
+      pointstealer_auto: "¿CUÁL DE ESTAS IMÁGENES CORRESPONDE A \"{answer}\"?"
+      other_modes: "OTROS MODOS"
+  pt:
+    name: "Buzz! Quem é o Génio Português?"
+    lang_code: PRT
+    paks:
+      rounds: PRT/PRTROUND.PAK
+      speech: PRT/PRTSPEAK.PAK
+      media: BOB/SK_IBE/VIDPRT.PAK
+    rounds_prefix: BOB/SK_IBE/Rounds/PRT/
+    string_table: BOB/SK_IBE/Rounds/PRT/default
+    tts_voice: pt_PT-tugão-medium
+    texts:
+      betit_intro: "A PERGUNTA SEGUINTE É SOBRE {theme}. QUANTO QUERES ARRISCAR?"
+      pointstealer_auto: "QUAL DESTAS IMAGENS CORRESPONDE A \"{answer}\"?"
+      other_modes: "OUTROS MODOS"
+unpack: [rounds, speech, clips, media]   # PAKs handled by buzz_iso_tool.py unpack/repack (each language)
+
+text:
+  qak_sections: 11
+  adt_encoding: cp1252
+
+structure:                       # as SCES-55386
+  kind: channels
+  pack_pattern: "p0001s{theme}_{round}"
+  rounds:
+    pointbuilder: standard
+    fastestfinger: standard
+    highstakes: standard
+    stoptheclock: standard
+    finalcountdown: standard
+    passthebomb: standard
+    piefight: standard
+    pointstealer: pointstealer
+    allthatapply: allthatapply
+  pack_kinds:
+    standard: {blocks: 6, roles: [question, intro, correct, wrong1, wrong2, wrong3]}
+    allthatapply: {blocks: 5, roles: [question, answer1, answer2, answer3, answer4]}
+    pointstealer: {blocks: 2, roles: [question, intro]}
+  derived: {}
+
+features:                        # validated with the native port (ELF of the French disc), see docs/experiments.md
+  channels: true                 # es: "CANAL MODKIT" on the wheel, its theme played (4 players)
+  themes: true                   # es: new 12-question theme played in 5 rounds; mirrored into the pt packs
+  pictures: true                 # es: picture question shown (pics001 of VIDESP.PAK)
+  sounds: true                   # es: sound questions played (clip not checked by ear)
+  videos: true                   # es: video question shows its clip (VIDESP.PAK)
+  pointstealer: true             # es: automatic "¿CUÁL DE ESTAS IMÁGENES…" round, 4 pictures each
+  voices: false                  # no Spanish / Portuguese Piper voice tested: set true once one is (tts_voice)
+  game_plans: true               # es: plan PointStealer, PointBuilder, FastestFinger played in that order
+  hidden_modes: true             # es/pt: OTROS MODOS / OUTROS MODOS; pt: QUICKFIRE QUIZ of 10 questions to the end
+  edit_packs: true               # pt: replaced stop-the-clock questions played

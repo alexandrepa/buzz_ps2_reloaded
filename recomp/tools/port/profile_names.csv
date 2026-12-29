@@ -1,0 +1,88 @@
+nom,adresse_fr,usage,description
+game.entry,0x00100008,requis,ELF entry point (profile check)
+game.gp,0x00517bf0,requis,value of $gp (_gp) set by crt0; base of the variables read through $gp
+buzz.videoRingAdvance,0x002d1f48,requis,video player ring (FUN_002d1f48), replaced: native MPEG decoder
+buzz.setDisplayType,0x0023aaf8,requis,FUN_0023aaf8(type): display type, replaced (NTSC 60 Hz)
+buzz.displayType,0x003f625c,requis,display type variable (0 PAL / 1 NTSC)
+buzz.beginRender,0x0023ab18,requis,FUN_0023ab18: start of main-loop rendering (PS2X_FPS30)
+buzz.endRender,0x0023ac00,requis,FUN_0023ac00: end of rendering and buffer flip (PS2X_FPS30)
+rw.RwCameraBeginUpdate,0x0032f398,requis,RenderWare trace (PS2X_RWTRACE)
+rw.RwCameraEndUpdate,0x0032f3b8,requis,RenderWare trace
+rw.RwCameraShowRaster,0x0032f3e0,requis,end of a frame (trace; texture survey; measurements)
+rw.RxPipelineExecute,0x00356b80,requis,RenderWare trace
+rw.PS2AllNodeBody,0x003bcfa8,requis,RenderWare trace
+rw.RwIm3DPS2AllObjectSetupCallBack,0x00322ff0,requis,RenderWare trace
+rw.RpPDS_G3_Skin_PS2AllObjectSetupCallBack,0x00396428,requis,RenderWare trace
+rw.RpPDS_G3x_Generic_AtomicPS2AllSetupCallBack,0x00397a60,requis,RenderWare trace
+rw.RpAtomicPS2AllObjectSetupCallBack,0x003bdf70,requis,RenderWare trace
+rw.RpWorldSectorPS2AllObjectSetupCallBack,0x003c0740,requis,RenderWare trace
+rw.RwIm3DPS2AllInstanceCallBack,0x00323b10,requis,RenderWare trace
+rw.RpPDS_G3_Skin_PS2AllInstanceCallBack,0x00396c50,requis,RenderWare trace
+rw.RpPDS_G3d_Skin_PS2AllInstanceCallBack,0x003996e8,requis,RenderWare trace
+rw.RpMeshPS2AllInstanceCallBack,0x003bfab0,requis,RenderWare trace
+rw.RwIm3DPS2AllBridgeCallBack,0x00323188,requis,Im3D bridge (excluded from tokens)
+rw.RpPDS_G3_Gem_PS2AllMatBridgeCallBack,0x00395a10,requis,bridge (tokens, PS2X_RWGPU=3)
+rw.RpPDS_G3_Matfx_PS2AllMatBridgeCallBack,0x003963a8,requis,bridge (tokens)
+rw.RpPDS_G3_Uva_PS2AllMatBridgeCallBack,0x00396cd0,requis,bridge (Uva tokens)
+rw.RpPDS_G3_Emb_PS2AllMatBridgeCallBack,0x00399798,requis,bridge (tokens)
+rw.RpPDS_G3_Bem_PS2AllMatBridgeCallBack,0x0039a018,requis,bridge (tokens)
+rw.RpPDS_G3_Dup_PS2AllMatBridgeCallBack,0x0039aaf0,requis,bridge (tokens)
+rw.RpPDS_G3_DupUva_PS2AllMatBridgeCallBack,0x0039b438,requis,bridge (tokens)
+rw.RpPDS_G3x_Gem_MeshPS2AllBridgeCallBack,0x0039be30,requis,G3xd bridge (PS2X_RWXD)
+rw.RpMeshPS2AllBridgeCallBack,0x003be358,requis,generic bridge (tokens)
+rw.SkyIm2DRenderLine,0x00352d70,requis,RenderWare trace
+rw.SkyIm2DRenderTriangle,0x00352dc8,requis,RenderWare trace
+rw.SkyIm2DRenderPrimitive,0x00352e28,requis,RenderWare trace
+rw.SkyIm2DRenderIndexedPrimitive,0x00352e98,requis,RenderWare trace
+rw._skyTexCacheUploadRaster,0x00354218,requis,texture upload (PS2X_RWRASTER; PS2X_RWTEXSTAT)
+rw.G3xGenericBridgeCallBack,0x00397460,requis,unnamed G3x bridge of A4DSkinGenericPER (PS2X_RWXD=2)
+rw.G3xSkinAtomicSetup,0x00397ef8,requis,unnamed skinned G3x setup (PS2X_RWDIRECT_VERIFY)
+rw._rpSkinMatrixUpdating,0x00398810,requis,PS2X_RWDIRECT_VERIFY
+rw.RpPDS_G3x_A4D_LightingUpload,0x00395610,requis,PS2X_RWDIRECT_VERIFY
+rw.openVU1SetupPktNew,0x00350180,requis,PS2X_RWDIRECT_VERIFY
+rw._rwDMAOpenVIFPkt,0x0033b328,requis,PS2X_RWDIRECT
+rw.RpSkyTexCacheAccessRaster,0x00354d18,debug,PS2X_RWDIRECT_STAT measurement
+rw.RpSkyTexCacheAccessSpeculate,0x00355850,debug,PS2X_RWDIRECT_STAT measurement
+rw.WorldSectorRender,0x0031fb18,debug,PS2X_RWDIRECT_STAT measurement
+rw.RpClumpRender,0x00315e18,debug,PS2X_RWDIRECT_STAT measurement
+rw.AtomicDefaultRenderCallBack,0x00315c10,debug,PS2X_RWDIRECT_STAT measurement
+rw.RpWorldRender,0x0031f8c8,debug,PS2X_RWDIRECT_STAT measurement
+rw.rwDMAHandler,0x00339ca8,requis,RenderWare DMAC handler (scheduler)
+rw.rwDMAVSYNCHandler,0x0033a218,requis,RenderWare VBlank handler (scheduler)
+rw._rwDMAForceBufferSwap,0x0033a900,requis,wait on the DMA queue (PS2X_WAIT_BLOCK)
+rw._rwDMAForceBufferSwap.loop,0x0033a9d8,requis,head of the wait loop (scheduler idle skip)
+rw._rwDMAForceBufferSwap.loopBranch,0x0033aa10,requis,back-edge bnez of the wait loop
+rw.SkyRasterLock,0x00343098,requis,raster versions (PS2X_RWRASTER)
+rw.SkyRasterUnlock,0x00343968,requis,PS2X_RWRASTER
+rw.SkyRasterLockPalette,0x00347a00,requis,PS2X_RWRASTER
+rw.SkyRasterUnlockPalette,0x00347ab8,requis,PS2X_RWRASTER
+rw.SkyRasterCreate,0x0033fdf0,requis,PS2X_RWRASTER
+rw.SkyRasterDestroy,0x00342150,requis,PS2X_RWRASTER
+rw._rwSkyRasterSetImage,0x0034fec0,requis,PS2X_RWRASTER
+rw.skinGeometryExtOffset,0x004bb0a8,requis,offset of RpSkin in RpGeometry (PS2X_RWDIRECT_VERIFY)
+rw.ourGlobals,0x00526588,requis,ourGlobals (current camera first)
+rw.gifTag128,0x003f8e90,requis,PS2X_RWDIRECT_VERIFY
+rw.skyClipVect1,0x003f8f10,requis,PS2X_RWDIRECT_VERIFY
+rw.xMaxYMax128,0x003f8f70,requis,PS2X_RWDIRECT_VERIFY
+rw.gemEnvConstants,0x004ba380,requis,q990 of the Gem bridge (PS2X_RWDIRECT_VERIFY)
+rw.nodePS2AllCSL,0x004bd1e0,requis,RxNodeDefinition of the PS2All node
+rw.nodePS2AllMatCSL,0x004bd230,requis,RxNodeDefinition of the PS2AllMat node (trace)
+rw.g3xColourScales,0x0050ff90,requis,colour scales of the generic G3x bridge (read through $gp)
+rw.g3xGemColourScales,0x0050ffe0,requis,colour scales of the G3x Gem bridge (read through $gp)
+rw.rwDMAHYieldFunc,0x00510328,requis,DMA queue (idle skip)
+rw.rwDMAMinVsyncCnt,0x0051032c,requis,minimum VBlanks per flip (PS2X_FPS30)
+rw.skyFogcol,0x005103a0,requis,PS2X_RWDIRECT_VERIFY
+rw.skyPrim_State,0x005103c8,requis,PS2X_RWDIRECT_VERIFY
+rw.skyUploadedCode,0x0051041c,requis,PS2X_RWDIRECT
+rw.skyUserSwitch2,0x00510424,requis,PS2X_RWDIRECT_VERIFY
+rw.MatFXMaterialDataOffset,0x005105f8,requis,PS2X_RWDIRECT_VERIFY
+rw._rwDMAPktPtr,0x005109f8,requis,PS2X_RWDIRECT
+rw._rwDMANumFlipsInQueue,0x00510a06,debug,PS2X_THREAD_DUMP
+rw._rwDMAFlipPending,0x00510a07,debug,PS2X_RWQ_TRACE and PS2X_THREAD_DUMP
+rw._rwDMAFlipId,0x00510a08,debug,PS2X_THREAD_DUMP
+rw.rwDMADispatching,0x00510a68,requis,DMA queue (idle skip)
+rw.rwDMADispatchPtr,0x00510a70,requis,DMA queue (idle skip)
+rw.rwDMADispatchEnd,0x00510a74,requis,DMA queue (idle skip)
+rw.rwDMAVsyncCnt,0x00510a79,debug,PS2X_RWQ_TRACE and PS2X_THREAD_DUMP
+rw.rwDMASavedGP,0x00510a84,debug,PS2X_THREAD_DUMP
+rw.skyRasterExt,0x00510a90,requis,PS2X_RWDIRECT_VERIFY

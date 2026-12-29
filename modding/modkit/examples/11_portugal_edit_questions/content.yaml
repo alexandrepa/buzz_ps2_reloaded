@@ -1,0 +1,14 @@
+# Quem é o Génio Português? (SCES-55388, the Portuguese half of the disc): new questions for the
+# "contra-relógio" (stop the clock) round of the four Canal Conhecimento themes, and two Sport questions reworded
+# by id. Only the Portuguese packs change; the Spanish game is untouched.
+edition: SCES-55388
+language: pt                             # the second language of the disc (default: es)
+base_iso: ../../game/quesabes.iso        # your own dump of SCES-55388
+output_iso: ../../out/portugal_edit_questions.iso
+voices: drop                             # edited questions have no recorded voice: the game skips it
+packs:                                   # question;correct;wrong1;wrong2;wrong3 (text questions replaced)
+  p0001s9_stoptheclock:  {questions: conhecimento.csv}
+  p0001s10_stoptheclock: {questions: conhecimento.csv}
+  p0001s11_stoptheclock: {questions: conhecimento.csv}
+  p0001s12_stoptheclock: {questions: conhecimento.csv}
+edit_questions: edits.csv                # id;question;correct;wrong1;wrong2;wrong3 (empty cell = unchanged)

@@ -1,0 +1,14 @@
+# Linux armhf (AArch32) cross toolchain (ABI of the Android TV targets) + qemu-arm to run the tests.
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN dpkg --add-architecture armhf \
+ && sed -i 's/^Components:/Architectures: amd64\nComponents:/' /etc/apt/sources.list.d/ubuntu.sources \
+ && printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: noble noble-updates noble-security\nComponents: main universe\nArchitectures: armhf\n' \
+      > /etc/apt/sources.list.d/armhf.sources \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends crossbuild-essential-armhf cmake ninja-build ccache git pkg-config \
+      ca-certificates python3 qemu-user \
+      libavcodec-dev:armhf libavformat-dev:armhf libavutil-dev:armhf libswresample-dev:armhf libswscale-dev:armhf \
+      libx11-dev:armhf libxrandr-dev:armhf libxinerama-dev:armhf libxcursor-dev:armhf libxi-dev:armhf \
+      libgl-dev:armhf libegl-dev:armhf libasound2-dev:armhf libgl1-mesa-dri:armhf libegl1:armhf \
+ && rm -rf /var/lib/apt/lists/*

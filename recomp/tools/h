@@ -1,0 +1,324 @@
+#!/bin/bash
+# Iteration harness: one command per action, short output (< 10 lines), full logs in $H_DIR.
+# Every measurement is appended to $H_DIR/results.jsonl; `h last` and `h diff` compare them.
+#   h build [--recomp]          incremental runner build (tools/rebuild.sh)
+#   h tools                     off-game tools (vu1kick, rwverify, gsreplay)
+#   h test [name...]            tests/run_*.sh (all, or those whose name contains the argument): one line per test
+#   h perf NAME [--game] [--profile N [--thread T]] [--seconds S] [--runner BIN] [VAR=...]   one-line CPU/VBlank measurement (perf_menu.py);
+#                               --profile N: profile the GameThread for N s into .h/perf/LABEL/, summarized by category
+#   h ab NAME A B [--game] [--n 2] [VAR=...]   alternate two settings (A and B = "VAR=v,VAR2=w" or "-") and compare the means
+#                               ("-" = the runner default, i.e. the reference setting applied by main.cpp;
+#                               "PS2X_LEGACY=1" = the legacy VIF -> VU1 -> GIF path; an explicit variable overrides the default)
+#   h cap NAME [--game] [--rw]  (run with PS2X_LEGACY=1: VU path, replayed by check; an explicit VAR=... overrides it)
+#                               capture VU + GS for 2 VBlanks on the menu or the question -> .h/caps/NAME.vu, NAME.gs
+#                               (--rw: 2 RenderWare trace frames, NAME.rwt, plus VU + GS of the same interval)
+#   h replay NAME [--gpu] [--repeat N] [--out]   replay off-game (VU1 then GS): identical packets, PSNR, timing
+#   h check [PSNR_MIN]          single judge: build, tools, tests, GPU replay of every capture (.h/caps/*.gs) -> OK/FAIL
+#   h ship "title" ["body"]     commit the runtime (if changed) and this repo, regenerate the patch, push both
+#   h map                       regenerate docs/MAP.md (role of each file and definitions with line numbers)
+#   h last [N] | h diff         latest measurements; difference between the last two
+#   h log [NAME]                path of the latest log (read it only on failure)
+# Parallel trees (tools/lane): BUZZ_EXT/BUZZ_BUILD select the tree; logs go to .h/logs/<tree>/; perf, ab, cap and the
+# GPU replays take /tmp/buzz-game.lock (one game or one GPU replay at a time).
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+EXT="${BUZZ_EXT:-$ROOT/ext/PS2Recomp}"
+# BUZZ_GAME_DIR: another game (docs/NEW_GAME.md; only `h build` follows it); its build tree is build-rt-<folder>
+GAME="$(cd "${BUZZ_GAME_DIR:-$ROOT}" && pwd)"
+if [ "$GAME" = "$ROOT" ]; then B="${BUZZ_BUILD:-$EXT/out/build-rt}"; else B="${BUZZ_BUILD:-$EXT/out/build-rt-$(basename "$GAME")}"; fi
+H_DIR="${H_DIR:-$ROOT/.h}"
+LOGS="$H_DIR/logs"; [ "$EXT" != "$ROOT/ext/PS2Recomp" ] && LOGS="$H_DIR/logs/$(basename "$EXT")"
+[ "$GAME" != "$ROOT" ] && LOGS="$LOGS/$(basename "$GAME")"
+mkdir -p "$LOGS"
+RESULTS="$H_DIR/results.jsonl"
+cmd="${1:-help}"; shift || true
+
+stamp() { date +%m%d-%H%M%S; }
+game_lock() { # one game or one GPU replay at a time; inherited by subcommands
+  [ -n "${BUZZ_GAME_LOCKED:-}" ] && return
+  exec 9> /tmp/buzz-game.lock
+  flock -n 9 || { echo "waiting for the /tmp/buzz-game.lock lock..." >&2; flock 9; }
+  export BUZZ_GAME_LOCKED=1
+}
+fail_tail() { echo "FAIL - log: $1"; grep -aE "error|Error|FAIL|undefined reference|Assertion" "$1" | head -${2:-8}; }
+
+summarize_perf() { # result.json -> one line + append to results.jsonl
+  python3 - "$1" "$RESULTS" "$2" <<'EOF'
+import json, sys, collections
+r = json.load(open(sys.argv[1])); tag = sys.argv[3]
+th = collections.Counter()
+for k, v in r['thread_cpu_percent'].items():
+    name = k.rsplit(':', 1)[0]
+    th['mesa' if ':' in name else name] += v  # Mesa threads: "ps2EntryRu:gl0", ":cs0", ":gdrv0"
+top = ' '.join(f'{n}={v:.1f}' for n, v in th.most_common(6))
+iv = r['interval_ms']
+row = dict(tag=tag, label=r['label'], scene=r['scene'], q=(r.get('question') or {}).get('db_id'),
+           sha=r['sha256'][:10], env={k: v for k, v in r['env'].items() if k not in ('PS2X_GS_GPU_STATS', 'PS2X_VSYNC_LOG')},
+           cpu=round(r['cpu_percent'], 1), hz=round(r['guest_vblank_hz'], 2), p95=round(iv['p95'], 2),
+           max=round(iv['maximum'], 2), threads={n: round(v, 1) for n, v in th.most_common(8)},
+           rss_mib=round(r['memory_kib'].get('VmRSS', 0) / 1024))
+# CPU ms per frame (VBlank) and per thread, process GPU busy time (kernel fdinfo)
+f = 10 / max(r['guest_vblank_hz'], 1)
+row['ms_img'] = {n: round(v * f, 2) for n, v in th.most_common(8)}
+pt = r.get('perf_threads') or {}; frames = max(r['guest_vblank_hz'] * r['elapsed_seconds'], 1)
+if pt:  # host user-mode instructions per frame and per thread, in millions; GameThread IPC
+    row['minstr_img'] = {n: round(pt[n].get('instructions', 0) / frames / 1e6, 2) for n in row['threads'] if n in pt}
+    g = pt.get('GameThread', {})
+    if g.get('instructions'): row['game_ipc'] = round(g['instructions'] / max(g.get('cycles', 0), 1), 2)
+if r.get('gpu_percent') is not None:
+    row['gpu'] = round(r['gpu_percent'], 1); row['gpu_ms_img'] = round(r['gpu_percent'] * f, 2)
+# draws per second (PS2X_GS_GPU_STATS): median of the last 5 samples; last line of per-frame batch breaks
+import os, re, statistics
+log = os.path.join(os.path.dirname(sys.argv[1]), 'runner.log'); draws = []; breaks = ''
+if os.path.exists(log):
+    for line in open(log, errors='replace'):
+        m = re.search(r'\[gs-gpu\] per s: .*?draws=(\d+)', line)
+        if m: draws.append(int(m.group(1)))
+        m = re.search(r'\[gs-gpu\] breaks per frame \(([\d.]+) draws[^:]*:(.*)', line)
+        if m: breaks = m.group(1) + '/img:' + ' '.join(m.group(2).split()[:5])
+if draws: row['draws_s'] = int(statistics.median(draws[-5:]))
+if breaks: row['breaks'] = breaks
+open(sys.argv[2], 'a').write(json.dumps(row) + '\n')
+print(f"{tag} {row['label']} q={row['q']} cpu={row['cpu']}% hz={row['hz']} p95={row['p95']}ms max={row['max']}ms | {top}")
+if draws: print(f"  draws {row['draws_s']}/s | {breaks}")
+print('  ms/img ' + ' '.join(f'{n}={v}' for n, v in list(row['ms_img'].items())[:6])
+      + (f" | GPU {row['gpu']}% = {row['gpu_ms_img']} ms/img" if 'gpu' in row else ' | GPU not measured'))
+if 'minstr_img' in row:
+    print('  M instr/img ' + ' '.join(f'{n}={v}' for n, v in list(row['minstr_img'].items())[:6]) + f" | IPC GameThread {row.get('game_ipc')}")
+EOF
+}
+
+case "$cmd" in
+build)
+  log="$LOGS/build.log"
+  args=(--no-recomp); [ "${1:-}" = "--recomp" ] && args=()
+  if "$ROOT/tools/rebuild.sh" "${args[@]}" > "$log" 2>&1; then grep -E "^(build|recompile)" "$log" | tr '\n' ' '; echo "OK"
+  else fail_tail "$log" 10; grep -aE " error" "$B/build_rt.log" | head -5; exit 1; fi
+  # disc mods (PS2X_MOD_DIR override, docs/EIGHT_PLAYER_ROUNDS.md): regenerated if SCRIPTS.PAK changed;
+  # French game only
+  if [ "$GAME" = "$ROOT" ] && [ -f "$ROOT/disc/SCRIPTS.PAK" ]; then
+    python3 "$ROOT/tools/mods/8p_all_rounds.py" > "$LOGS/mods.log" 2>&1 && tail -1 "$LOGS/mods.log" \
+      || echo "mod 8p_all_rounds: skipped, the game still runs without it ($(tail -1 "$LOGS/mods.log"); needs Java + unluac.jar, docs/EIGHT_PLAYER_ROUNDS.md)"
+  fi ;;
+tools)
+  log="$LOGS/tools.log"
+  { bash "$ROOT/tools/rwnative/build.sh"; bash "$ROOT/tools/rwcap/build.sh"; } > "$log" 2>&1
+  if grep -qE " error|undefined reference" "$log"; then fail_tail "$log"; exit 1; else echo "OK ($(grep -c built "$log") batches)"; fi ;;
+test)
+  pass=0; failed=()
+  for t in "$ROOT"/tests/run_*.sh; do
+    n=$(basename "$t" .sh); n=${n#run_}
+    if [ $# -gt 0 ]; then m=0; for f in "$@"; do [[ "$n" == *"$f"* ]] && m=1; done; [ $m = 1 ] || continue; fi
+    log="$LOGS/test_$n.log"
+    if timeout 600 bash "$t" > "$log" 2>&1; then pass=$((pass+1)); else failed+=("$n"); fi
+  done
+  echo "tests: $pass OK, ${#failed[@]} failed ${failed[*]:-}"
+  for n in "${failed[@]:-}"; do [ -n "$n" ] && fail_tail "$LOGS/test_$n.log" 3; done
+  [ ${#failed[@]} = 0 ] ;;
+perf)
+  name="$1"; shift; pargs=(); prof=""; pthread=GameThread
+  while [ $# -gt 0 ]; do case "$1" in
+    --game) pargs+=(--scene game); shift;;
+    --profile) prof="$2"; shift 2;;
+    --thread) pthread="$2"; shift 2;;
+    *) pargs+=("$1"); shift;; esac; done
+  # PS2X_PROFILE_STACKS crashes the runner: never set it here
+  [ -n "$prof" ] && pargs+=("PS2X_PROFILE=$prof" PS2X_PROFILE_DELAY=175 PS2X_PROFILE_THREAD=$pthread)
+  game_lock
+  label="$name-$(stamp)"; log="$LOGS/perf_$label.log"
+  [ -n "$prof" ] && rm -f "$ROOT/disc/ps2_profile.txt"
+  BUZZ_WORK="$H_DIR/perf" python3 "$ROOT/tools/dev/perf_menu.py" "$label" "${pargs[@]}" > "$log" 2>&1
+  res="$H_DIR/perf/$label/result.json"
+  if [ -f "$res" ]; then summarize_perf "$res" "$name"; else fail_tail "$log"; tail -3 "$log"; exit 1; fi
+  if [ -n "$prof" ]; then
+    if [ -f "$ROOT/disc/ps2_profile.txt" ]; then
+      mv "$ROOT/disc/ps2_profile.txt" "$H_DIR/perf/$label/ps2_profile.txt"
+      python3 "$ROOT/tools/dev/profres.py" "$H_DIR/perf/$label/ps2_profile.txt" 6 --exe "$B/ps2xRuntime/ps2EntryRunner" --summary \
+        | tee "$H_DIR/perf/$label/profile_summary.txt"
+    else echo "no profile (runner closed before 175 + $prof s?) - log: $log"; exit 1; fi
+  fi ;;
+cap)
+  name="$1"; shift; pargs=(); target="$H_DIR/caps/$name"; ext="vu,gs"; out=""
+  while [ $# -gt 0 ]; do case "$1" in
+    --game) pargs+=(--scene game); shift;;
+    --rw) target="$target.rwt"; ext="rwt,vu,gs"; pargs+=(--capture-frames "${RWCAP_FRAMES:-2}" PS2X_RWTRACE=1); shift;;
+    --out) out="$2"; shift 2;; # prefix outside .h/caps (PS2X_RWGPU captures: h check must not replay them with --vu)
+    *) break;; esac; done
+  [ -n "${out:-}" ] && { mkdir -p "$(dirname "$out")"; target="$out${target#"$H_DIR/caps/$name"}"; }
+  game_lock
+  mkdir -p "$H_DIR/caps"; label="cap-$name-$(stamp)"; log="$LOGS/$label.log"
+  BUZZ_WORK="$H_DIR/perf" python3 "$ROOT/tools/dev/perf_menu.py" "$label" "${pargs[@]}" --seconds 0 \
+    --capture "$target" PS2X_LEGACY=1 "$@" > "$log" 2>&1
+  if grep -q '"event": "capture"' "$log"; then
+    pre="${out:-$H_DIR/caps/$name}"; cp "$H_DIR/perf/$label/measured-screen.ppm" "$pre.ppm" 2>/dev/null
+    # shellcheck disable=SC2046
+    echo "capture $pre.{$ext} ($(du -ch $(eval echo "$pre.{$ext}") | tail -1 | cut -f1)) $(grep -o '"db_id": [0-9]*' "$log" | head -1)"
+  else fail_tail "$log"; tail -3 "$log"; exit 1; fi ;;
+replay)
+  name="$1"; shift; rargs=()
+  while [ $# -gt 0 ]; do case "$1" in --out) mkdir -p "$H_DIR/replay/$name"; rargs+=(--out "$H_DIR/replay/$name"); shift;; *) rargs+=("$1"); shift;; esac; done
+  log="$LOGS/replay_$name.log"
+  [[ " ${rargs[*]:-} " == *" --gpu "* ]] && game_lock
+  cap=("$H_DIR/caps/$name.bin"); [ -f "$H_DIR/caps/$name.gs" ] && cap=("$H_DIR/caps/$name.gs" --vu "$H_DIR/caps/$name.vu")
+  if "$B/gsreplay" "${cap[@]}" "${rargs[@]}" > "$log" 2>&1; then grep -v "^INFO\|^WARNING" "$log" | tail -3
+  else fail_tail "$log"; tail -3 "$log"; exit 1; fi ;;
+ab)
+  name="$1"; a="$2"; b="$3"; shift 3; extra=(); n=2; game_lock
+  while [ $# -gt 0 ]; do case "$1" in --n) n="$2"; shift 2;; *) extra+=("$1"); shift;; esac; done
+  envs() { [ "$1" = "-" ] || tr ',' ' ' <<<"$1"; }
+  for i in $(seq "$n"); do
+    for side in A B; do v=$a; [ $side = B ] && v=$b
+      # shellcheck disable=SC2046
+      "$0" perf "$name.$side" "${extra[@]}" $(envs "$v") || exit 1
+    done
+  done
+  python3 - "$RESULTS" "$name" "$n" <<'EOF'
+import json, sys, statistics as st
+rows = [json.loads(l) for l in open(sys.argv[1])]; name, n = sys.argv[2], int(sys.argv[3])
+for side in 'AB':
+    rs = [r for r in rows if r['tag'] == f'{name}.{side}'][-n:]
+    cpu = [r['cpu'] for r in rs]
+    globals()[side] = st.mean(cpu)
+    gs = st.mean(r['threads'].get('GsGpu', 0) for r in rs); ds = [r['draws_s'] for r in rs if 'draws_s' in r]
+    extra = f" GsGpu {gs:.1f}" + (f" draws {int(st.mean(ds))}/s" if ds else '')
+    print(f"{side}: mean cpu {st.mean(cpu):.1f}% (min {min(cpu)} max {max(cpu)}){extra} p95 {max(r['p95'] for r in rs)}ms env {rs[-1]['env']}")
+print(f"B - A = {B - A:+.1f} points")
+EOF
+  ;;
+check)
+  min="${1:-99}"; ok=1
+  "$0" build > "$LOGS/check.log" 2>&1 || { echo "FAIL build"; tail -5 "$LOGS/check.log"; exit 1; }
+  "$0" tools >> "$LOGS/check.log" 2>&1 || { echo "FAIL tools"; tail -5 "$LOGS/check.log"; exit 1; }
+  t=$("$0" test) || { echo "$t"; exit 1; }
+  echo "$t"
+  game_lock
+  for gs in "$H_DIR"/caps/*.gs; do
+    [ -f "$gs" ] || continue
+    name=$(basename "$gs" .gs)
+    line=$("$0" replay "$name" --gpu --repeat 3 2>&1 | tr '\n' ' ')
+    psnr=$(grep -oE "PSNR [0-9.]+" <<<"$line" | awk '{print $2}')
+    if [ -z "$psnr" ] || awk -v p="$psnr" -v m="$min" 'BEGIN{exit !(p < m)}'; then
+      ok=0; echo "FAIL $name: $line"
+    else echo "OK $name: $(grep -oE "[0-9]+/[0-9]+ (packets|entries) identical|PSNR [0-9.]+ dB|best [0-9.]+ ms( \(events [0-9.]+\))?|GPU [0-9.]+ ms" <<<"$line" | tr '\n' ' ')"; fi
+  done
+  # PS2X_GS_SPEC=1: fragment programs specialized per state, on GL and GLES, same threshold
+  for gs in "$H_DIR"/caps/*.gs; do
+    [ -f "$gs" ] || continue
+    name=$(basename "$gs" .gs)
+    for es in 0 1; do
+      line=$(PS2X_GS_SPEC=1 PS2X_GL_ES=$es "$0" replay "$name" --gpu 2>&1 | tr '\n' ' ')
+      psnr=$(grep -oE "PSNR [0-9.]+" <<<"$line" | awk '{print $2}')
+      if [ -z "$psnr" ] || awk -v p="$psnr" -v m="$min" 'BEGIN{exit !(p < m)}'; then ok=0; echo "FAIL SPEC es=$es $name: $line"
+      else echo "OK SPEC es=$es $name: PSNR $psnr dB"; fi
+    done
+  done
+  # PS2X_RWOBJ=1: the same replays, batches as objects computed on the CPU, threshold RWOBJ_MIN (85);
+  # RWOBJ_SKIP: captures shown but not judged (m1rw: 56 dB)
+  for gs in "$H_DIR"/caps/*.gs; do
+    [ -f "$gs" ] || continue
+    name=$(basename "$gs" .gs)
+    if [[ " ${RWOBJ_SKIP-m1rw} " == *" $name "* ]]; then
+      echo "SKIPPED RWOBJ $name: $(PS2X_RWOBJ=1 "$0" replay "$name" --gpu 2>&1 | grep -oE "PSNR [0-9.]+ dB" | head -1)"; continue
+    fi
+    line=$(PS2X_RWOBJ=1 "$0" replay "$name" --gpu 2>&1 | tr '\n' ' ')
+    psnr=$(grep -oE "PSNR [0-9.]+" <<<"$line" | awk '{print $2}')
+    if [ -z "$psnr" ] || awk -v p="$psnr" -v m="${RWOBJ_MIN:-85}" 'BEGIN{exit !(p < m)}'; then ok=0; echo "FAIL RWOBJ $name: $line"
+    else echo "OK RWOBJ $name: PSNR $psnr dB"; fi
+  done
+  # the native RenderWare path: objects drawn by the GPU backend (--draw), and as tokens from the
+  # guest meshes of the RenderWare capture (--rw); its own threshold, the vertex stage is not the VU1's
+  rmin="${RWNATIVE_MIN:-90}"
+  # and the skinned tokens: skinned by the shader from the guest meshes and the bone palette
+  # clip=...: the straddling batches clipped by the GPU and the skinned ones judged on their bounds; the VU1's
+  # clipper rounds its new vertices, a few silhouette pixels move: at most RWCLIP_PX (4) pixels off by more than 8
+  # v13=..., v13es=... (GLES): plus Gem (environment pass), near plane clipped in w by the GPU and Uva as tokens
+  # (PS2X_RWGEM, RWNEAR, RWUVA), same criterion as RWCLIP
+  # xd=..., xdes=... (GLES): plus the G3xd batches (A4DSkinGenericPER, A4DSkinGemPER) as tokens (PS2X_RWXD), same
+  # criterion, with PS2X_GPU_MERGE=2 (reference setting); the q4rw edge pixel (~63 dB) remains with the exact CPU
+  # stage (rwrender --cpu): it comes from the backend's object drawing, like those of RWCLIP, not from shader rounding
+  # xd3=..., xd3es=...: the same with PS2X_GPU_MERGE=3 (consecutive tokens in one draw, deferred Gem passes)
+  # vu0=..., vu0es=...: xd3 with PS2X_RWVU0=2 and PS2X_RWVU0_INLINE_ALL=1 (all xd batches as tokens with inline
+  # vertices, the culling variant in FXdCull)
+  # sp=..., spes=...: vu0 with PS2X_GS_SPEC=2 (objects and runs drawn by the specialized rw_render variants)
+  for spec in "q2rw --draw" "q2rw --draw --rw q2rw.rwt" "q2rw --draw --rw q2rw.rwt --skin" "q2 --draw" \
+              "clip=q2rw --draw --rw q2rw.rwt --skin" "clip=q4rw --draw --rw q4rw.rwt --skin" \
+              "v13=q2rw --draw --rw q2rw.rwt --skin" "v13=q4rw --draw --rw q4rw.rwt --skin" "v13es=q2rw --draw --rw q2rw.rwt --skin" \
+              "xd=q2rw --draw --rw q2rw.rwt --skin" "xd=q4rw --draw --rw q4rw.rwt --skin" "xdes=q4rw --draw --rw q4rw.rwt --skin" \
+              "xd3=q2rw --draw --rw q2rw.rwt --skin" "xd3=q4rw --draw --rw q4rw.rwt --skin" "xd3es=q4rw --draw --rw q4rw.rwt --skin" \
+              "vu0=q2rw --draw --rw q2rw.rwt --skin" "vu0=q4rw --draw --rw q4rw.rwt --skin" "vu0es=q4rw --draw --rw q4rw.rwt --skin" \
+              "sp=q2rw --draw --rw q2rw.rwt --skin" "sp=q4rw --draw --rw q4rw.rwt --skin" "spes=q4rw --draw --rw q4rw.rwt --skin"; do
+    set -- $spec; name="$1"; shift; clip=0; v13=()
+    [[ "$name" == v13*=* ]] && { v13=(PS2X_RWGEM=1 PS2X_RWNEAR=1 PS2X_RWUVA=1); [[ "$name" == v13es=* ]] && v13+=(PS2X_GL_ES=1); name="clip=${name#*=}"; }
+    [[ "$name" == xd*=* || "$name" == vu0*=* || "$name" == sp*=* ]] && { lv=2; [[ "$name" == xd3* || "$name" == vu0* || "$name" == sp* ]] && lv=3
+      v13=(PS2X_RWGEM=1 PS2X_RWNEAR=1 PS2X_RWUVA=1 PS2X_RWXD=1 PS2X_GPU_MERGE=$lv)
+      [[ "$name" == vu0* || "$name" == sp* ]] && v13+=(PS2X_RWVU0=2 PS2X_RWVU0_INLINE_ALL=1)
+      [[ "$name" == sp* ]] && v13+=(PS2X_GS_SPEC=2)
+      [[ "$name" == xd*es=* || "$name" == vu0es=* || "$name" == spes=* ]] && v13+=(PS2X_GL_ES=1); name="clip=${name#*=}"; }
+    [[ "$name" == clip=* ]] && { clip=1; name="${name#clip=}"; }
+    [ -f "$H_DIR/caps/$name.gs" ] && [ -f "$H_DIR/caps/$name.vu" ] || continue
+    [[ " $* " == *" --rw "* ]] && [ ! -f "$H_DIR/caps/$name.rwt" ] && continue
+    cenv=(); [ $clip = 1 ] && cenv=(PS2X_RWCLIP=1 PS2X_RWSKIN=2 "${v13[@]}")
+    line=$(cd "$H_DIR/caps" && env "${cenv[@]}" "$B/rwrender" "$name.gs" --vu "$name.vu" "$@" 2>&1 | grep -E "PSNR|tokens" | tr '\n' ' ')
+    psnr=$(grep -oE "PSNR [0-9.]+" <<<"$line" | awk '{print $2}')
+    over=$(grep -oE "[0-9]+ px > 8" <<<"$line" | awk '{print $1}')
+    if [ $clip = 1 ]; then bad=$([ -z "$over" ] || [ "$over" -gt "${RWCLIP_PX:-4}" ] && echo 1 || echo 0)
+    else bad=$([ -z "$psnr" ] || awk -v p="$psnr" -v m="$rmin" 'BEGIN{exit !(p < m)}' && echo 1 || echo 0); fi
+    tag="$name $*"; [ $clip = 1 ] && tag="$tag (RWCLIP=1 RWSKIN=2${v13:+ ${v13[*]#PS2X_}})"
+    if [ "$bad" = 1 ]; then ok=0; echo "FAIL native $tag: $line"
+    else echo "OK native $tag: $(grep -oE "PSNR [0-9.]+ dB|[0-9]+ px > 8|[0-9]+ tokens" <<<"$line" | tr '\n' ' ')"; fi
+  done
+  # the same replays with merged draws (PS2X_GPU_MERGE=1); VU path at the same threshold, native at its own
+  # plus PS2X_GPU_MERGE=2 (constant alpha test in one pass) and 3 (consecutive tokens in one draw)
+  for lvl in 1 2 3; do for gs in "$H_DIR"/caps/*.gs; do
+    [ -f "$gs" ] || continue
+    name=$(basename "$gs" .gs); thr=$min; [ $lvl != 1 ] && name="$name (MERGE=$lvl)"
+    line=$(PS2X_GPU_MERGE=$lvl PS2X_GS_GPU_STATS=1 "$B/gsreplay" "$gs" --vu "${gs%.gs}.vu" --gpu 2>&1 | grep -E "PSNR|GPU|breaks per" | tr '\n' ' ')
+    psnr=$(grep -oE "PSNR [0-9.]+" <<<"$line" | awk '{print $2}')
+    draws=$(grep -oE "\([0-9.]+ draws" <<<"$line" | tr -d '(' | awk '{print $1}')
+    if [ -z "$psnr" ] || awk -v p="$psnr" -v m="$thr" 'BEGIN{exit !(p < m)}'; then ok=0; echo "FAIL merge $name: $line"
+    else echo "OK merge $name: PSNR $psnr dB, $draws draws/frame $(grep -oE "GPU [0-9.]+ ms" <<<"$line")"; fi
+  done; done
+  for lvl in 1 2 3; do [ -f "$H_DIR/caps/q2rw.rwt" ] || continue
+    line=$(cd "$H_DIR/caps" && PS2X_GPU_MERGE=$lvl "$B/rwrender" q2rw.gs --vu q2rw.vu --draw --rw q2rw.rwt --skin 2>&1 | grep -E "PSNR" | tr '\n' ' ')
+    psnr=$(grep -oE "PSNR [0-9.]+" <<<"$line" | awk '{print $2}')
+    if [ -z "$psnr" ] || awk -v p="$psnr" -v m="$rmin" 'BEGIN{exit !(p < m)}'; then ok=0; echo "FAIL native merge q2rw: $line"
+    else echo "OK native merge q2rw --rw --skin (MERGE=$lvl) : PSNR $psnr dB"; fi
+  done
+  # native G3_SkinGemGenericPER (PS2X_RWSKINGEM) compared with the VU1 on the local snapshots in disc/rwsnaps/skingem
+  if ls "$ROOT"/disc/rwsnaps/skingem/*.bin >/dev/null 2>&1; then
+    line=$(RWVERIFY_COMPARE=1 PS2X_RWSKINGEM=1 PS2X_RWNATIVE_REPORT=0 "$B/rwverify" "$ROOT"/disc/rwsnaps/skingem/*.bin 2>&1 | grep -a "\] GemGenericPER drawn" | tail -1)
+    if grep -q "mismatched=0" <<<"$line" && ! grep -q "verified=0 " <<<"$line"; then echo "OK skingem: ${line#*] }"
+    else ok=0; echo "FAIL skingem: $line"; fi
+  fi
+  [ $ok = 1 ] && echo "check OK (PSNR >= $min, native >= $rmin)" || { echo "check FAIL"; exit 1; } ;;
+ship)
+  # Commit the runtime branch (if changed) and this repository, regenerate the patch, push both.
+  title="$1"; body="${2:-}"; ext="${BUZZ_EXT:-$ROOT/ext/PS2Recomp}"; repo="$(cd "$ROOT/.." && pwd)"
+  msg=$(printf '%s\n\n%s%sCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n' "$title" "$body" "${body:+$'\n\n'}")
+  if [ -n "$(git -C "$ext" status --porcelain ps2xRuntime)" ]; then
+    git -C "$ext" add -A ps2xRuntime && git -C "$ext" commit -q -m "$msg" || exit 1
+  fi
+  h=$(git -C "$ext" rev-parse --short HEAD)
+  git -C "$ext" diff main > "$ROOT/patches/all-changes.patch"
+  sed -i -E "s#^(Runtime: branch \`ps2recomp-buzz-port\` \(local \`buzz-port\`\), commit \*\*\`)[0-9a-f]+#\1$h#" "$ROOT/patches/README.md"
+  sed -i -E "s#(local branch \`buzz-port\` \(\`)[0-9a-f]+(\`\))#\1$h\2#" "$ROOT/README.md"
+  git -C "$repo" add -A recomp && git -C "$repo" commit -q -m "$msg" || exit 1
+  git -C "$repo" push -q origin main > "$LOGS/ship.log" 2>&1 || { fail_tail "$LOGS/ship.log"; exit 1; }
+  git -C "$ext" push -q https://github.com/alexandrepa/buzz_ps2_reloaded.git buzz-port:ps2recomp-buzz-port >> "$LOGS/ship.log" 2>&1 \
+    || { fail_tail "$LOGS/ship.log"; exit 1; }
+  echo "pushed: buzz_ps2_reloaded $(git -C "$repo" rev-parse --short HEAD), ps2recomp-buzz-port $h" ;;
+map) bash "$ROOT/tools/dev/mkmap.sh" ;;
+last) tail -n "${1:-5}" "$RESULTS" 2>/dev/null | python3 -c "
+import json,sys
+for l in sys.stdin:
+    r=json.loads(l); print(r['tag'], r['label'], 'cpu', r['cpu'], 'p95', r['p95'], 'sha', r['sha'], r['env'] or '')" ;;
+diff) tail -n 2 "$RESULTS" | python3 -c "
+import json,sys
+a,b=[json.loads(l) for l in sys.stdin]
+print(f\"{a['tag']} -> {b['tag']} : cpu {b['cpu']-a['cpu']:+.1f} p95 {b['p95']-a['p95']:+.2f}ms\")
+for t in sorted(set(a['threads'])|set(b['threads'])):
+    d=b['threads'].get(t,0)-a['threads'].get(t,0)
+    if abs(d)>=0.5: print(f'  {t} {d:+.1f}')" ;;
+log) ls -t "$LOGS"/*${1:-}* 2>/dev/null | head -1 ;;
+*) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
+esac

@@ -1,0 +1,36 @@
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index f0ad507..f3dc718 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -410,6 +410,17 @@ namespace
+         }
+     }
+ 
++    // Interlaced FRAME mode (SMODE2 INT=1, FFMD=1): each field reads (DH+1)/2 consecutive lines, shown on
++    // alternate scanlines of the frame: present them line-doubled. (buzz-native patch)
++    void doublePresentationLines(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
++    {
++        if (pixels.empty() || width == 0u || height < 2u)
++            return;
++        for (uint32_t y = height; y-- > 0u;)
++            std::memcpy(pixels.data() + y * kHostFrameWidth * 4u,
++                        pixels.data() + (y / 2u) * kHostFrameWidth * 4u, width * 4u);
++    }
++
+     void normalizePresentationAlpha(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
+     {
+         for (uint32_t y = 0; y < height; ++y)
+@@ -1969,8 +1980,12 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+     result.width = valid1 ? width1 : width2;
+     result.height = valid1 ? height1 : height2;
+     GSFrameReg selected = displayFrame;
+-    if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
++    const bool halfHeightFields = smode2.interlaced && smode2.frameMode && result.height >= 2u;
++    if (!copySource(displayFrame, origin, result.width, halfHeightFields ? result.height / 2u : result.height, true,
++                    false, selected, result.pixels, result.usedPreferred))
+         return {};
++    if (halfHeightFields)
++        doublePresentationLines(result.pixels, result.width, result.height);
+     if (fieldMode)
+         applyFieldPresentation(result.pixels, result.width, result.height, oddField);
+     normalizePresentationAlpha(result.pixels, result.width, result.height);

@@ -1,0 +1,12 @@
+# Core media conversion
+numpy>=1.24
+scipy>=1.10
+Pillow>=9.5
+
+# GUI (Phase 3). Install with: pip install -r requirements.txt
+PyQt6>=6.5
+
+# External runtime tools (NOT pip-installable — install separately):
+#   ffmpeg   : media decoding/scaling (required for image/audio/video)
+#   piper    : offline neural TTS (optional; for voiceover generation)
+#              https://github.com/rhasspy/piper  + a French voice (*.onnx)

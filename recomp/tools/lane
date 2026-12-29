@@ -1,0 +1,20 @@
+#!/bin/bash
+# Separate runtime working tree for parallel work on the runtime (a git worktree of ext/PS2Recomp).
+# Usage: eval "$(tools/lane V2)"   creates ext/PS2Recomp-V2 (branch voie-V2 from buzz-port) if needed and exports
+#        BUZZ_EXT / BUZZ_BUILD; tools/h and rebuild.sh then work in that tree (logs in .h/logs/PS2Recomp-V2/).
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+v="${1:?usage: tools/lane Vn}"
+[[ "$v" =~ ^V[0-9]+$ ]] || { echo "expected a name like V0, V1, ..." >&2; exit 2; }
+ext="$ROOT/ext/PS2Recomp-$v"
+if [ ! -d "$ext" ]; then
+  if git -C "$ROOT/ext/PS2Recomp" show-ref -q --verify "refs/heads/voie-$v"; then
+    git -C "$ROOT/ext/PS2Recomp" worktree add -q "$ext" "voie-$v" >&2
+  else
+    git -C "$ROOT/ext/PS2Recomp" worktree add -q "$ext" buzz-port -b "voie-$v" >&2
+  fi
+  # the recompiled code (port/output) is not tracked by git: same link as in ext/PS2Recomp
+  ln -s "$ROOT/port/output" "$ext/ps2xRuntime/src/runner"
+  echo "# tree created: $ext (branch voie-$v); first tools/h build takes ~12 min, then ccache is shared between trees" >&2
+fi
+echo "export BUZZ_EXT=$ext BUZZ_BUILD=$ext/out/build-rt"

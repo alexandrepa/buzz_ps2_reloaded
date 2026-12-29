@@ -1,0 +1,25 @@
+# Game data (proprietary): never in this repository; everyone brings their own dump.
+*.iso
+*.ISO
+*.PAK
+*.pak
+*.p2s
+*.elf
+SCES_*
+# Generated media and outputs
+*.rsv
+*.vgp
+*.mp4
+*.mp3
+*.wav
+# Caches
+__pycache__/
+*.pyc
+.venv*/
+.pytest_cache/
+.ccache/
+# Example media created for the modkit (not game data)
+!modding/modkit/examples/**/media/*.mp4
+!modding/modkit/examples/**/media/*.wav
+# Reference screens of the test harnesses (game captures), expected by recomp/tools/dev/native_play.py
+/_private_buzz_modkit/

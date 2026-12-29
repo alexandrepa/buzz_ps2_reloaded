@@ -1,0 +1,14 @@
+# Second step, in Danish: starts from the ISO of content.yaml (one language per content file; build that one
+# first). New questions for the stop-the-clock round of the four Kundskabskanalen themes, and two Sport questions
+# reworded by id. Only the Danish packs change.
+edition: SCES-55423
+language: da
+base_iso: ../../out/brain_world_en.iso   # the output of content.yaml
+output_iso: ../../out/brain_world_en_da.iso
+voices: drop                             # edited questions have no recorded voice: the game skips it
+packs:                                   # question;correct;wrong1;wrong2;wrong3 (text questions replaced)
+  p0001s9_stoptheclock:  {questions: kundskab_da.csv}
+  p0001s10_stoptheclock: {questions: kundskab_da.csv}
+  p0001s11_stoptheclock: {questions: kundskab_da.csv}
+  p0001s12_stoptheclock: {questions: kundskab_da.csv}
+edit_questions: edits_da.csv             # id;question;correct;wrong1;wrong2;wrong3 (empty cell = unchanged)

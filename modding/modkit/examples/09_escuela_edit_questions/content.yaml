@@ -1,0 +1,17 @@
+# Buzz! Escuela de Talentos (SCES-55213): new questions for level 3º Primaria (y3).
+# This edition has no channel wheel or themes: you replace, extend or fix the questions of its packs
+# (<level>_<round>: y3..y6 x trivia_nonasset, trivia_picture, order, factfiction; trivia_all is rebuilt
+# from trivia_picture + trivia_nonasset). `python3 tools/editions.py list` shows what each edition supports.
+edition: SCES-55213                      # checked against the ISO (auto-detected when omitted)
+base_iso: ../../game/escuela.iso         # your own dump of SCES-55213
+output_iso: ../../out/escuela_edit_questions.iso
+voices: drop                             # edited questions have no recorded voice: the game skips it
+packs:
+  y3_trivia_nonasset:                    # question;correct;wrong1;wrong2;wrong3 (text questions replaced)
+    questions: trivia.csv
+  y3_order:                              # question;item1;item2;item3;item4 (items in the right order)
+    questions: order.csv
+  y3_factfiction:                        # statement;explanation;true|false
+    questions: factfiction.csv
+    mode: append                         # keep the original statements, add these
+edit_questions: edits.csv                # id;question;correct;wrong1;wrong2;wrong3 (empty cell = unchanged)

@@ -1,0 +1,8 @@
+# SDK functions the signature database missed, identified by hand in Ghidra (see README).
+# Merged into the configs by: python3 tools/merge_stubs.py port/manual_stubs.toml port/buzz_ghidra.toml{,.staging}
+stubs = [
+  "fioGetstat@0x003D4838",
+  "sceCdSearchFile@0x003A0E40",
+  "sceSifFreeIopHeap@0x003D4B88",
+  "sceMpegIsEnd@0x003AAA68",
+]

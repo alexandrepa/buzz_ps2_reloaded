@@ -1,0 +1,301 @@
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index f8d3e44..59b9dd1 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -25,6 +25,7 @@ add_library(ps2_iop STATIC
+     src/emulator/imports/iop_sysmem.cpp
+     src/emulator/imports/iop_timrman.cpp
+     src/emulator/imports/iop_vblank.cpp
++    src/modules/buzzer.cpp
+     src/modules/dbcman.cpp
+     src/modules/libsd.cpp
+     src/modules/mcserv.cpp
+diff --git a/ps2xIOP/src/iop_service.h b/ps2xIOP/src/iop_service.h
+index 79fed4f..df2e151 100644
+--- a/ps2xIOP/src/iop_service.h
++++ b/ps2xIOP/src/iop_service.h
+@@ -23,6 +23,12 @@ namespace ps2x::iop::detail
+         {
+             return {};
+         }
++        // buzz-native: true when the native service must be used even if the physical IRX could be emulated
++        // (e.g. drivers for hardware the IOP emulator does not provide, like USB devices).
++        [[nodiscard]] virtual bool replacesPhysicalModule() const
++        {
++            return false;
++        }
+         virtual void reset() = 0;
+ 
+         [[nodiscard]] virtual RpcAbi selectRpcAbi(const RpcAbiRequest &request) const
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+index b498155..265c707 100644
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -23,6 +23,7 @@ namespace ps2x::iop
+             coreServices.emplace_back(detail::createMcservService(host));
+             coreServices.emplace_back(detail::createDbcmanService(host));
+             coreServices.emplace_back(detail::createLibSdService(host));
++            coreServices.emplace_back(detail::createBuzzerService(host));
+             refreshServiceModuleKeys();
+             rebuildRoutes();
+         }
+@@ -120,7 +121,16 @@ namespace ps2x::iop
+         if (!parsed)
+             return {true, -1, -1};
+ 
+-        if (parsed.device != Ps2PathDevice::Rom0)
++        bool preferHle = false;
++        {
++            const std::string key = ps2PathLeafKey(path);
++            for (const auto &service : m_impl->coreServices)
++                if (service->replacesPhysicalModule())
++                    for (std::string_view alias : service->moduleAliases())
++                        if (ps2PathLeafKey(alias) == key)
++                            preferHle = true;
++        }
++        if (parsed.device != Ps2PathDevice::Rom0 && !preferHle)
+         {
+             ModuleLoadResult physical = m_impl->emulator.loadModule(path, arguments, argumentSize);
+             if (physical.moduleId > 0)
+diff --git a/ps2xIOP/src/module_factories.h b/ps2xIOP/src/module_factories.h
+index f0da295..52165c4 100644
+--- a/ps2xIOP/src/module_factories.h
++++ b/ps2xIOP/src/module_factories.h
+@@ -7,4 +7,5 @@ namespace ps2x::iop::detail
+     std::unique_ptr<IopService> createDbcmanService(IopHost &host);
+     std::unique_ptr<IopService> createLibSdService(IopHost &host);
+     std::unique_ptr<IopService> createMcservService(IopHost &host);
++    std::unique_ptr<IopService> createBuzzerService(IopHost &host);
+ }
+diff --git a/ps2xIOP/src/modules/buzzer.cpp b/ps2xIOP/src/modules/buzzer.cpp
+new file mode 100644
+index 0000000..d2f2754
+--- /dev/null
++++ b/ps2xIOP/src/modules/buzzer.cpp
+@@ -0,0 +1,145 @@
++// buzz-native: native replacement for BUZZER.IRX ("USB Buzzer Driver", Relentless Software 2005).
++//
++// The IRX talks to the Buzz! buzzers through USBD (no USB host controller is emulated). This service answers its
++// SIF RPC server (SID 0x52533030) directly, with one wired Buzz! set (USB 054C:0002) on port 0 whose 20 buttons
++// come from the host (g_buzzerButtons, set by the runtime from the keyboard).
++//
++// Protocol, from the IRX (RPC dispatcher at 0x128c, jump table at 0x19a4):
++//   1: status  -> [0]=2 ports, [1]=?, [2+p]=device present on port p, u32 [4]=?
++//   2: info(p) -> [0]=0 ok / 1 no device, [8]=u16 idVendor, [10]=u16 idProduct
++//   3: read    -> per port p (0x18 bytes at p*0x18): [0]=0, [1]=n (0..5 queued HID reports), then n words
++//                 word = report[2] | report[3] << 8 | report[4] << 16 (20 button bits, 5 per controller:
++//                 red, yellow, green, orange, blue; report[4] high nibble = 0xF)
++//   4: leds(p, 4 bytes) -> [0]=0
++//   5: ?       -> [0]=0
++#include "module_factories.h"
++
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++#include <sstream>
++
++namespace ps2x::iop
++{
++    // Returns the 20 button bits (bit 5*c + b, b: 0 red, 1 yellow, 2 green, 3 orange, 4 blue). Set by the host.
++    uint32_t (*g_buzzerButtons)() = nullptr;
++    // Last LED state written by the game (bit c = controller c lit), readable by the host.
++    uint32_t g_buzzerLeds = 0;
++}
++
++namespace ps2x::iop::detail
++{
++    namespace
++    {
++        constexpr uint32_t kBuzzerSid = 0x52533030u;
++
++        class BuzzerService final : public IopService
++        {
++        public:
++            explicit BuzzerService(IopHost &host) : m_host(host) {}
++
++            [[nodiscard]] std::string_view name() const override { return "buzzer"; }
++            [[nodiscard]] std::span<const uint32_t> sids() const override { return kSids; }
++            [[nodiscard]] std::span<const std::string_view> moduleAliases() const override { return kModuleAliases; }
++            [[nodiscard]] bool replacesPhysicalModule() const override { return true; }
++
++            void reset() override
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                m_lastReported = ~0u;
++                m_calls = 0;
++            }
++
++            [[nodiscard]] RpcResult handleRpc(const RpcRequest &request) override
++            {
++                RpcResult result;
++                if (request.sid != kBuzzerSid)
++                    return result;
++                result.handled = true;
++                result.resultAddress = request.receive.address;
++
++                uint8_t send[8]{};
++                if (request.send.address != 0u && request.send.size != 0u)
++                    (void)m_host.readGuest(request.send.address, send, std::min<uint32_t>(request.send.size, sizeof(send)));
++
++                std::array<uint8_t, 0x30> reply{};
++                std::lock_guard<std::mutex> lock(m_mutex);
++                ++m_calls;
++                switch (request.function)
++                {
++                case 1:
++                    reply[0] = 2u;
++                    reply[2] = 1u; // port 0: one wired Buzz! set
++                    reply[3] = 0u;
++                    reply[4] = 1u;
++                    break;
++                case 2:
++                    if (send[0] == 0u)
++                    {
++                        reply[0] = 0u;
++                        const uint16_t vid = 0x054Cu, pid = 0x0002u;
++                        std::memcpy(&reply[8], &vid, 2);
++                        std::memcpy(&reply[10], &pid, 2);
++                    }
++                    else
++                        reply[0] = 1u;
++                    break;
++                case 3:
++                {
++                    const uint32_t buttons = (g_buzzerButtons ? g_buzzerButtons() : 0u) & 0xFFFFFu;
++                    if (buttons != m_lastReported) // the IRX queues a HID report only when the state changes
++                    {
++                        m_lastReported = buttons;
++                        const uint32_t word = (buttons & 0xFFFFu) | ((0xF0u | (buttons >> 16)) << 16);
++                        reply[1] = 1u;
++                        std::memcpy(&reply[4], &word, 4);
++                    }
++                    break;
++                }
++                case 4:
++                    if (send[0] == 0u)
++                    {
++                        uint32_t leds = 0;
++                        for (int c = 0; c < 4; ++c)
++                            leds |= (send[1 + c] ? 1u : 0u) << c;
++                        g_buzzerLeds = leds;
++                    }
++                    reply[0] = 0u;
++                    break;
++                default:
++                    reply[0] = 0u;
++                    break;
++                }
++                if (request.receive.address != 0u && request.receive.size != 0u)
++                    (void)m_host.writeGuest(request.receive.address, reply.data(),
++                                            std::min<uint32_t>(request.receive.size, static_cast<uint32_t>(reply.size())));
++                if (m_calls == 1u)
++                    m_host.log(LogLevel::Info, "[BUZZER:HLE] native Buzz! buzzers on USB port 0 (054C:0002)");
++                return result;
++            }
++
++            void appendDebugMetrics(std::vector<DebugMetric> &metrics) const override
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                metrics.push_back({"calls", m_calls, false});
++                metrics.push_back({"buttons", m_lastReported == ~0u ? 0u : m_lastReported, true});
++                metrics.push_back({"leds", g_buzzerLeds, true});
++            }
++
++        private:
++            inline static constexpr std::array<uint32_t, 1> kSids{kBuzzerSid};
++            inline static constexpr std::array<std::string_view, 1> kModuleAliases{"buzzer"};
++
++            IopHost &m_host;
++            mutable std::mutex m_mutex;
++            uint32_t m_lastReported = ~0u;
++            uint64_t m_calls = 0;
++        };
++    }
++
++    std::unique_ptr<IopService> createBuzzerService(IopHost &host)
++    {
++        return std::make_unique<BuzzerService>(host);
++    }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 8590f14..532f22c 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -1,3 +1,8 @@
++#include <cstdlib>
++#include <vector>
++#include <string>
++#include <sstream>
++#include <chrono>
+ #include "runtime/ps2_pad.h"
+ #include "ps2_host_backend.h"
+ #include <cstring>
+@@ -123,3 +128,67 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+     data[3] = static_cast<uint8_t>(btns >> 8);
+     return true;
+ }
++
++// buzz-native: keyboard -> Buzz! buzzers for the native BUZZER.IRX replacement (ps2xIOP/src/modules/buzzer.cpp).
++// Physical key positions (US names): controller c uses keyboard column c (c = 0..3):
++//   blue = 1 2 3 4, orange = Q W E R, green = A S D F, yellow = Z X C V, red (big button) = F1 F2 F3 F4.
++// Bit layout: bit 5*c + b, b: 0 red, 1 yellow, 2 green, 3 orange, 4 blue.
++namespace ps2x::iop
++{
++    extern uint32_t (*g_buzzerButtons)();
++}
++namespace
++{
++    uint32_t buzzKeyboardButtons()
++    {
++        static const int kRed[4] = {KEY_F1, KEY_F2, KEY_F3, KEY_F4};
++        static const int kYellow[4] = {KEY_Z, KEY_X, KEY_C, KEY_V};
++        static const int kGreen[4] = {KEY_A, KEY_S, KEY_D, KEY_F};
++        static const int kOrange[4] = {KEY_Q, KEY_W, KEY_E, KEY_R};
++        static const int kBlue[4] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR};
++        uint32_t bits = 0;
++        for (int c = 0; c < 4; ++c)
++        {
++            const int keys[5] = {kRed[c], kYellow[c], kGreen[c], kOrange[c], kBlue[c]};
++            for (int b = 0; b < 5; ++b)
++                if (IsKeyDown(keys[b]))
++                    bits |= 1u << (5 * c + b);
++        }
++        // PS2X_BUZZ_SCRIPT="70:p1.orange,80.5:p2.red" holds each button for 0.3 s at the given time (seconds since
++        // the first buzzer poll): scripted input for autonomous tests.
++        struct Press { double at; uint32_t bit; };
++        static std::vector<Press> s_script;
++        static bool s_parsed = false;
++        static const auto s_start = std::chrono::steady_clock::now();
++        if (!s_parsed)
++        {
++            s_parsed = true;
++            if (const char *env = std::getenv("PS2X_BUZZ_SCRIPT"))
++            {
++                static const char *kNames[5] = {"red", "yellow", "green", "orange", "blue"};
++                std::string spec(env), item;
++                std::stringstream ss(spec);
++                while (std::getline(ss, item, ','))
++                {
++                    const size_t colon = item.find(':'), dot = item.find('.');
++                    if (colon == std::string::npos || dot == std::string::npos || item[colon + 1] != 'p')
++                        continue;
++                    const int c = item[colon + 2] - '1';
++                    const std::string colour = item.substr(dot + 1);
++                    for (int b = 0; b < 5; ++b)
++                        if (colour == kNames[b] && c >= 0 && c < 4)
++                            s_script.push_back({std::stod(item.substr(0, colon)), 1u << (5 * c + b)});
++                }
++            }
++        }
++        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_start).count();
++        for (const Press &p : s_script)
++            if (t >= p.at && t < p.at + 0.3)
++                bits |= p.bit;
++        return bits;
++    }
++    struct BuzzKeyboardInstaller
++    {
++        BuzzKeyboardInstaller() { ps2x::iop::g_buzzerButtons = &buzzKeyboardButtons; }
++    } g_buzzKeyboardInstaller;
++}

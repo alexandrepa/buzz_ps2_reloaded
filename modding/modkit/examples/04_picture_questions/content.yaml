@@ -1,0 +1,22 @@
+# Picture questions from a CSV "media" column (new pics001 frames) + an auto-generated pointstealer round.
+base_iso: ../../game/original.iso        # your own dump of SCES-55386
+output_iso: ../../out/picture_questions.iso
+
+tts:
+  voice: fr_FR-siwis-medium
+
+channels:                       # the channel wheel, in order (Zapping is always first)
+  TVCinema:  {themes: [p0001s5, p0001s6, p0001s7, p0001s8]}
+  Music:     {themes: [p0001s1, p0001s2, p0001s3, p0001s4]}
+  Sport:     {themes: [p0001s13, p0001s14, p0001s15, p0001s16]}
+  Knowledge: {themes: [p0001s9, p0001s10, p0001s11, p0001s12]}
+  Lifestyle: {themes: [p0001s17, p0001s18, p0001s19, p0001s20]}
+  BestOf:
+    name: "CHAÎNE BEST OF"
+    themes: [formes]
+
+themes:
+  formes:
+    name: "FORMES ET COULEURS"
+    template: p0001s9                  # a Culture theme: its rounds show pictures
+    questions: questions.csv

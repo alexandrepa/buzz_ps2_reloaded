@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "buzz-repack-tool"
+version = "0.1.0"
+description = "Open-source modding toolkit for Buzz! (PlayStation 2): edit questions, audio, images and video, then rebuild a bootable ISO."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "buzz_repack_tool contributors" }]
+keywords = ["ps2", "buzz", "modding", "iso", "rom-hacking", "quiz"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: OS Independent",
+    "Topic :: Games/Entertainment",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "Pillow>=9.5",
+]
+
+[project.optional-dependencies]
+gui = ["PyQt6>=6.5"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+buzz-repack = "buzz_repack.cli.main:main"
+
+[project.gui-scripts]
+buzz-repack-gui = "buzz_repack.gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["buzz_repack*"]
+
+[tool.setuptools.package-data]
+"buzz_repack.core._native" = ["*.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

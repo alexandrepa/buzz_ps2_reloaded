@@ -1,0 +1,61 @@
+# Buzz! Le Plus Malin des Français (PAL, France) -- the reference edition of the modkit.
+# Format: see editions/README.md. Everything below was verified on a retail dump (docs/experiments.md).
+serial: SCES-55386
+name: "Buzz! Le Plus Malin des Français"
+region: PAL
+language: fr                     # ISO 639-1
+lang_code: FRA                   # code used by the disc (paths, QAK language tag)
+elf: SCES_553.86                 # SYSTEM.CNF BOOT2 = cdrom0:\SCES_553.86;1 (auto-detection)
+volume_id: BUZZBRAINOF
+
+paks:                            # role -> path on the disc
+  rounds: FRA/FRAROUND.PAK       # question packs + the "default" UI string table
+  speech: FRA/FRASPEAK.PAK       # question voices Sound/6%09d.vgp
+  clips: SONGCLIP.PAK            # sound-question clips Sound/1%06d.vgp
+  media: BOB/SK_FRA/VIDFRA.PAK   # picture atlases (pics001/pics002.rsv) and video questions Videos/1%06d.rsv
+  scripts: SCRIPTS.PAK           # Lua scripts (.clu)
+unpack: [rounds, speech, clips, media]   # PAKs handled by buzz_iso_tool.py unpack/repack
+rounds_prefix: BOB/SK_FRA/Rounds/FRA/    # folder of the round packs inside the rounds PAK
+string_table: BOB/SK_FRA/Rounds/FRA/default
+
+text:
+  qak_sections: 11               # QAK variant: 11 sections (S6 = u16 list, S7/S8 id indexes, S9, S10)
+  adt_encoding: cp1252
+
+structure:
+  kind: channels                 # a wheel of channels, each with themes; a theme = 8 round packs
+  pack_pattern: "p0001s{theme}_{round}"
+  rounds:                        # round file -> pack kind
+    pointbuilder: standard
+    fastestfinger: standard
+    highstakes: standard
+    stoptheclock: standard
+    finalcountdown: standard
+    passthebomb: standard
+    piefight: standard
+    pointstealer: pointstealer
+    allthatapply: allthatapply
+  pack_kinds:                    # blocks per question in each kind of pack (text editing)
+    standard: {blocks: 6, roles: [question, intro, correct, wrong1, wrong2, wrong3]}
+    allthatapply: {blocks: 5, roles: [question, answer1, answer2, answer3, answer4]}
+    pointstealer: {blocks: 2, roles: [question, intro]}
+  derived: {}
+
+# What the content builder can do with this edition (build_content.py refuses the others).
+features:
+  channels: true                 # wheel of channels (add, remove, rename)
+  themes: true                   # new themes from a CSV, rename themes
+  pictures: true                 # picture questions (pics001.rsv)
+  sounds: true                   # sound questions (SONGCLIP)
+  videos: true                   # video questions
+  pointstealer: true             # "which of these pictures" round
+  voices: true                   # Piper TTS voices
+  game_plans: true               # game_plans / questions_per_round
+  hidden_modes: true             # cheat menu, team play, custom game, quickfire quiz
+  edit_packs: true               # replace or edit the questions of existing packs (packs:, edit_questions:)
+
+tts_voice: fr_FR-siwis-medium
+texts:                           # texts the content builder writes ({theme}, {answer}: filled in)
+  betit_intro: "CETTE QUESTION PORTE SUR {theme}. PRÊTS, ALORS MISEZ !"
+  pointstealer_auto: "LAQUELLE DE CES IMAGES CORRESPOND À \"{answer}\" ?"
+  other_modes: "AUTRES MODES"

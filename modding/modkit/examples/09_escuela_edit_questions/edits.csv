@@ -1,0 +1,3 @@
+# id;question;correct;wrong1;wrong2;wrong3 -- ids from `buzz_iso_tool.py unpack` (rounds/<pack>/questions.csv);
+# an empty cell keeps the original text. 10718 is a picture question of y3_trivia_picture.
+10718;MODKIT: ¿EN QUÉ IDIOMA ES ESTE SALUDO?;;;;

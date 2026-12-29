@@ -1,0 +1,19 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+index 564d873..ff1a06b 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -878,6 +878,14 @@ namespace ps2_stubs
+                 freeBlocks = state.formatted ? kMcFreeClusters : 0;
+                 format = state.formatted ? kMcFormatted : kMcUnformatted;
+                 result = state.formatted ? kMcResultSucceed : kMcResultNoFormat;
++                // libmc: the first GetInfo after a card is inserted reports it as new (-1 formatted,
++                // -2 unformatted); later calls return 0 ("same card"). Games wait for that event. (buzz-native)
++                static bool s_reportedInsert[2] = {false, false};
++                if (!s_reportedInsert[port])
++                {
++                    s_reportedInsert[port] = true;
++                    result = state.formatted ? -1 : -2;
++                }
+             }
+ 
+             setMcCommandResultLocked(kMcCmdGetInfo, result);

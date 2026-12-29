@@ -1,0 +1,10 @@
+# Guest functions run natively with PS2X_RWCPU=1 (one address per line), chosen with PS2X_RWCPU_TIME (see README.md):
+# they gain at least 3% per call, not counting the listed functions they call.
+003be358 RpMeshPS2AllBridgeCallBack
+003b6468 RtCompressedKeyFrameInterpolate
+002d3778
+00354d18 RpSkyTexCacheAccessRaster
+00354218 _skyTexCacheUploadRaster
+0027f2c8
+002fb1e8
+003bd800 RxPipelineNodePS2AllApplyLight
