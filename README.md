@@ -13,6 +13,23 @@
 
 ---
 
+<p align="center">
+  <a href="docs/screenshots/question-euro-2026.webp"><img src="docs/screenshots/question-euro-2026.webp" alt="A 2026 question in the native port, four players have answered" width="100%"></a>
+</p>
+
+<table>
+<tr>
+<td width="50%"><a href="docs/screenshots/channel-wheel.webp"><img src="docs/screenshots/channel-wheel.webp" alt="The channel wheel with a custom channel, Reloaded 2026"></a></td>
+<td width="50%"><a href="docs/screenshots/question-winter-games-2026.webp"><img src="docs/screenshots/question-winter-games-2026.webp" alt="A question about the 2026 Winter Games"></a></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/screenshots/pass-the-bomb.webp"><img src="docs/screenshots/pass-the-bomb.webp" alt="The bomb round with a custom question"></a></td>
+<td width="50%"><a href="docs/screenshots/round-intro.webp"><img src="docs/screenshots/round-intro.webp" alt="The host introduces a round"></a></td>
+</tr>
+</table>
+
+<p align="center"><sub>The native port at 3840×2160, playing a "Reloaded 2026" channel written with the modkit. Click to enlarge.</sub></p>
+
 Remember gathering friends around the TV, buzzers in hand, shouting answers at Buzz? This project keeps those games
 alive and makes them yours. It has **two halves** that you can use together or on their own:
 
@@ -60,9 +77,9 @@ load mods without touching your disc (`PS2X_MOD_DIR`).
 
 ## Bring your own disc
 
-This repository contains **no game data**: no ISO, no game executable, no extracted files, no screenshots. Everything
-starts from **your own copy** of the game. The tools read your disc and generate what they need on your machine, and
-nothing derived from the game is ever committed.
+This repository contains **no game data**: no ISO, no game executable, no extracted files. The few screenshots above only
+show the project at work. Everything starts from **your own copy** of the game. The tools read your disc and generate what they need on your machine, and
+neither game files nor the code generated from them are ever committed.
 
 ## Supported games
 
@@ -159,5 +176,6 @@ code, in issues as well as in pull requests.
 The code is released under **GPL-3.0** (see [LICENSE](LICENSE)), like PS2Recomp, from which the runtime derives.
 
 *This is an independent fan project. It is not affiliated with or endorsed by Sony Interactive Entertainment or
-Relentless Software. Buzz!, PlayStation and PS2 are trademarks of their respective owners. No game data is included:
+Relentless Software. Buzz!, PlayStation and PS2 are trademarks of their respective owners. The game visuals in the
+screenshots belong to their owners and are shown for illustration only. No game data is included:
 you need your own legally obtained disc.*
