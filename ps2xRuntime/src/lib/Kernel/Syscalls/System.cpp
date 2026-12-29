@@ -29,7 +29,7 @@ namespace ps2_syscalls
     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         int interlaced = getRegU32(ctx, 4); // $a0 - 0=non-interlaced, 1=interlaced
-        int videoMode = getRegU32(ctx, 5);  // $a1 - 2=NTSC, 3=PAL (other values select monitor modes)
+        int videoMode = getRegU32(ctx, 5);  // $a1 - 2=NTSC, 3=PAL, others=DTV/VESA modes
         int frameMode = getRegU32(ctx, 6);  // $a2 - 0=field, 1=frame
 
         // buzz-native: PS2X_FORCE_60HZ=1 runs a PAL mode at 60 Hz (VSync interrupts, EE cycles per field, presentation)
@@ -50,6 +50,8 @@ namespace ps2_syscalls
             {
                 gs.pmode |= 0x1ull;
             }
+
+            runtime->eeScheduler().setPalVBlankRate(videoMode == 3 && !force60);
         }
 
         RUNTIME_LOG("PS2 GsSetCrt: interlaced=" << interlaced

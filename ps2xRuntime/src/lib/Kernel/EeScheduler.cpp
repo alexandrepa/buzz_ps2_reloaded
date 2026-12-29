@@ -109,10 +109,8 @@ namespace
         return std::chrono::nanoseconds(static_cast<int64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count() / hostSpeed()));
     }
-    std::chrono::microseconds vblankPeriodReal()
-    {
-        return std::chrono::microseconds(ps2_syscalls::getCrtRefreshRate() == 50u ? 20000u : 16667u);
-    }
+    constexpr uint64_t kNtscVBlankPeriodMicroseconds = 16667u;
+    constexpr uint64_t kPalVBlankPeriodMicroseconds = 20000u;
     constexpr auto kVBlankDurationReal = std::chrono::microseconds(500);
 #define kVBlankDuration scaledHost(kVBlankDurationReal)
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
@@ -232,6 +230,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_eventSequence = 0;
     m_invocationSequence = 0;
     m_vsyncTick = 0;
+    m_palVBlankRate.store(false, std::memory_order_relaxed);
     m_vsyncFlagAddress = 0;
     m_vsyncTickAddress = 0;
     m_gsVSyncCallback = 0;
@@ -253,9 +252,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
-    const auto period = vblankPeriodReal();
-    scheduleEvent(m_eeCycle + microsecondsToEeCycles(period.count()),
-                  std::chrono::steady_clock::now() + scaledHost(period),
+    scheduleEvent(m_eeCycle + microsecondsToEeCycles(kNtscVBlankPeriodMicroseconds),
+                  std::chrono::steady_clock::now() + scaledHost(std::chrono::microseconds(kNtscVBlankPeriodMicroseconds)),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -1772,6 +1770,16 @@ uint64_t EeScheduler::currentVSyncTick() const noexcept
     return m_vsyncTick;
 }
 
+void EeScheduler::setPalVBlankRate(bool pal) noexcept
+{
+    m_palVBlankRate.store(pal, std::memory_order_relaxed);
+}
+
+uint32_t EeScheduler::vblankRateDenominator() const noexcept
+{
+    return m_palVBlankRate.load(std::memory_order_relaxed) ? kPalVBlankRateDenominator : kNtscVBlankRateDenominator;
+}
+
 uint32_t EeScheduler::setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp)
 {
     assertExecutor();
@@ -2336,18 +2344,18 @@ void EeScheduler::processDueDeadlines()
             {
                 // buzz-native: after a stall (loading, slow frame) the host deadlines lie in the past and every
                 // following VBlank fired immediately until the debt was paid: the game ran fast-forward. A console
-                // does not catch up, so restart the pacing from now when more than two frames behind.
-                auto hostBase = scheduled.hostDeadline;
+                // does not catch up, so restart the pacing from now when more than one frame behind.
                 const auto now = std::chrono::steady_clock::now();
-                const auto periodReal = vblankPeriodReal();
-                const auto period = scaledHost(periodReal);
-                if (hostBase + 2 * period < now)
-                    hostBase = now;
+                const uint64_t periodMicroseconds = m_palVBlankRate.load(std::memory_order_relaxed)
+                                                        ? kPalVBlankPeriodMicroseconds
+                                                        : kNtscVBlankPeriodMicroseconds;
+                const auto vblankPeriod = scaledHost(std::chrono::microseconds(periodMicroseconds));
+                const auto hostBase = (now - scheduled.hostDeadline > vblankPeriod) ? now : scheduled.hostDeadline;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + microsecondsToEeCycles(periodReal.count()),
-                              hostBase + period,
+                scheduleEvent(scheduled.deadlineCycle + microsecondsToEeCycles(periodMicroseconds),
+                              hostBase + vblankPeriod,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
