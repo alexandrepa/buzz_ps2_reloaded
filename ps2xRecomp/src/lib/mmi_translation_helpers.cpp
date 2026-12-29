@@ -262,25 +262,15 @@ namespace ps2recomp
         switch (subfunc)
         {
         case PMFHL_LW:
-            return mmiLaneOp(0, 0, inst.rd, "d_[0] = LO_[0]; d_[1] = HI_[0]; d_[2] = LO_[2]; d_[3] = HI_[2];", true, true);
+            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_LW(ctx));", inst.rd);
         case PMFHL_UW:
-            return mmiLaneOp(0, 0, inst.rd, "d_[0] = LO_[1]; d_[1] = HI_[1]; d_[2] = LO_[3]; d_[3] = HI_[3];", true, true);
+            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_UW(ctx));", inst.rd);
         case PMFHL_SLW:
-            return mmiLaneOp(0, 0, inst.rd,
-                             "for (int i = 0; i < 4; i += 2) { int64_t v = (int64_t)(((uint64_t)(uint32_t)HI_[i] << 32) | (uint32_t)LO_[i]); "
-                             "int32_t w = v > INT32_MAX ? INT32_MAX : (v < INT32_MIN ? INT32_MIN : (int32_t)v); d_[i] = w; d_[i + 1] = w >> 31; }",
-                             true, true);
+            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_SLW(ctx));", inst.rd);
         case PMFHL_LH:
-            return mmiLaneOp(0, 0, inst.rd,
-                             "int16_t *dh_ = (int16_t*)d_; const int16_t *lh_ = (const int16_t*)LO_, *hh_ = (const int16_t*)HI_; "
-                             "dh_[0] = lh_[0]; dh_[1] = lh_[2]; dh_[2] = hh_[0]; dh_[3] = hh_[2]; "
-                             "dh_[4] = lh_[4]; dh_[5] = lh_[6]; dh_[6] = hh_[4]; dh_[7] = hh_[6];",
-                             true, true);
+            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_LH(ctx));", inst.rd);
         case PMFHL_SH:
-            return mmiLaneOp(0, 0, inst.rd,
-                             "int16_t *dh_ = (int16_t*)d_; const int32_t src_[8] = {LO_[0], LO_[1], HI_[0], HI_[1], LO_[2], LO_[3], HI_[2], HI_[3]}; "
-                             "for (int k = 0; k < 8; ++k) dh_[k] = (int16_t)(src_[k] > 32767 ? 32767 : (src_[k] < -32768 ? -32768 : src_[k]));",
-                             true, true);
+            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_SH(ctx));", inst.rd);
         default:
             return emitUnhandledInstruction(inst, fmt::format("Unhandled PMFHL instruction: function 0x{:X}", subfunc));
         }
@@ -293,7 +283,7 @@ namespace ps2recomp
         switch (subfunc)
         {
         case PMFHL_LW:
-            return mmiLaneOp(inst.rs, 0, 0, "LO_[0] = s_[0]; HI_[0] = s_[1]; LO_[2] = s_[2]; HI_[2] = s_[3];", true, false);
+            return fmt::format("PS2_PMTHL_LW(ctx, GPR_VEC(ctx, {}));", inst.rs);
         default:
             return emitUnhandledInstruction(inst, fmt::format("Unhandled PMTHL instruction: function 0x{:X}", subfunc));
         }

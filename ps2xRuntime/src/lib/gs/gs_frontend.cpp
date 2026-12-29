@@ -371,7 +371,10 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
     {
         const char *env = std::getenv("PS2X_GS_ASYNC");
         if (!env || std::atoi(env) != 0)
-            cpu->EnableAsync();
+        {
+            cpu->SetAsync(true);
+            cpu->SetDisplayRegisters(privRegs);
+        }
     }
     reset();
 }

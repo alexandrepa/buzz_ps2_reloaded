@@ -4574,6 +4574,7 @@ void GSGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m->drain();
     m->vram = vram;
     m->vramSize = vramSize;
+    m->cpu.SetRasterThreads(1u); // its rare draws are immediate: the GPU backend reads VRAM directly
     m->cpu.Initialize(vram, vramSize);
     if (m->lean)
         m->cpu.SetVramStamp(&Impl::pagesStamp, m.get());

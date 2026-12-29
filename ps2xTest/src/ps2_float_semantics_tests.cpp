@@ -224,5 +224,121 @@ void register_ps2_float_semantics_tests()
             t.IsTrue(rsqrt.find("ctx->f[2] = FPU_RSQRT_S(ctx->f[3], ctx->f[4])") != std::string::npos,
                      "RSQRT.S should compute fs / sqrt(ft) but got: " + rsqrt);
         });
+
+        tc.Run("FCR reads and writes match the hardware results from ps2autotests", [](TestCase &t)
+        {
+            // Expected values from ps2autotests tests/cpu/ee_fpu/fcr.expected.
+            t.Equals(ps2_fcr_read(0u, 0u), 0x00002E30u, "FCR0 should read the FPU revision");
+            t.Equals(ps2_fcr_read(15u, 0u), 0x00002E30u, "FCR15 should read the FPU revision");
+            t.Equals(ps2_fcr_read(31u, 0u), 0x01000001u, "a cleared FCR31 should read 0x01000001");
+            t.Equals(ps2_fcr_read(16u, 0x7Cu & PS2_FCR31_WRITABLE), 0x01000079u, "FCR16 should read FCR31");
+
+            const struct
+            {
+                uint32_t written;
+                uint32_t read;
+            } writes[] = {
+                {0x00000003u, 0x01000001u}, // rounding mode
+                {0x0000007Cu, 0x01000079u}, // sticky flags
+                {0x00000F80u, 0x01000001u}, // enables
+                {0x0001F000u, 0x0101C001u}, // cause
+                {0x00020000u, 0x01020001u}, // I
+                {0x01000000u, 0x01000001u}, // FS
+                {0x00800000u, 0x01800001u}, // C
+                {0xFE000000u, 0x01000001u}, // FCC1-7
+                {0x001C0000u, 0x01000001u}, // unknown
+            };
+            for (const auto &w : writes)
+            {
+                t.Equals(ps2_fcr_read(31u, w.written & PS2_FCR31_WRITABLE), w.read,
+                         "CTC1 then CFC1 of FCR31 should match the hardware");
+            }
+        });
+
+        tc.Run("DIV.S, SQRT.S and RSQRT.S set the FCR31 flags the hardware sets", [](TestCase &t)
+        {
+            // sqrt(-1), 0/0 and 1/0 from ps2autotests tests/cpu/ee_fpu/fcr.expected.
+            uint32_t fcr31 = 0u;
+            ps2_fsqrt_flags(fcr31, -1.0f);
+            t.Equals(ps2_fcr_read(31u, fcr31), 0x01020041u, "sqrt(-1) should set I and SI");
+
+            fcr31 = 0u;
+            ps2_fdiv_flags(fcr31, 0.0f, 0.0f);
+            t.Equals(ps2_fcr_read(31u, fcr31), 0x01020041u, "0/0 should set I and SI");
+
+            fcr31 = 0u;
+            ps2_fdiv_flags(fcr31, 1.0f, 0.0f);
+            t.Equals(ps2_fcr_read(31u, fcr31), 0x01010021u, "1/0 should set D and SD");
+
+            // A later valid division clears I and D but keeps the sticky flags.
+            ps2_fdiv_flags(fcr31, 1.0f, 2.0f);
+            t.Equals(fcr31, PS2_FCR31_SD, "a valid DIV.S should clear D and keep SD");
+
+            // A zero exponent counts as zero, so a denormal divisor is a division by zero.
+            fcr31 = 0u;
+            ps2_fdiv_flags(fcr31, 1.0f, floatOf(0x00000001u));
+            t.Equals(fcr31, PS2_FCR31_D | PS2_FCR31_SD, "a denormal divisor should set D and SD");
+
+            fcr31 = 0u;
+            ps2_frsqrt_flags(fcr31, 1.0f, 0.0f);
+            t.Equals(fcr31, PS2_FCR31_D | PS2_FCR31_SD, "RSQRT.S 1/sqrt(0) should set D and SD");
+
+            fcr31 = 0u;
+            ps2_frsqrt_flags(fcr31, 1.0f, -4.0f);
+            t.Equals(fcr31, PS2_FCR31_I | PS2_FCR31_SI, "RSQRT.S of a negative ft should set I and SI");
+
+            fcr31 = PS2_FCR31_I | PS2_FCR31_D;
+            ps2_fsqrt_flags(fcr31, 4.0f);
+            t.Equals(fcr31, 0u, "a valid SQRT.S should clear I and D");
+        });
+
+        tc.Run("DIV.S, SQRT.S and RSQRT.S update FCR31 before writing fd", [](TestCase &t)
+        {
+            CodeGenerator gen({}, {});
+
+            // fd = fs, so the flags must be computed from the operands before fd is overwritten.
+            const std::string div = gen.translateInstruction(makeCop1S(COP1_S_DIV, 3, 3, 4));
+            const size_t divFlags = div.find("ps2_fdiv_flags(ctx->fcr31, ctx->f[3], ctx->f[4])");
+            t.IsTrue(divFlags != std::string::npos, "DIV.S should update the flags but got: " + div);
+            t.IsTrue(divFlags < div.find("ctx->f[3] = FPU_DIV_S"), "DIV.S should set the flags first but got: " + div);
+            t.IsTrue(div.find("0x100000") == std::string::npos, "DIV.S must not set bit 20 but got: " + div);
+
+            Instruction sqrt = makeCop1S(COP1_S_SQRT, 4, 0, 4);
+            const std::string sqrtCode = gen.translateInstruction(sqrt);
+            const size_t sqrtFlags = sqrtCode.find("ps2_fsqrt_flags(ctx->fcr31, ctx->f[4])");
+            t.IsTrue(sqrtFlags != std::string::npos, "SQRT.S should update the flags but got: " + sqrtCode);
+            t.IsTrue(sqrtFlags < sqrtCode.find("ctx->f[4] = FPU_SQRT_S"), "SQRT.S should set the flags first but got: " + sqrtCode);
+
+            const std::string rsqrt = gen.translateInstruction(makeCop1S(COP1_S_RSQRT, 4, 3, 4));
+            const size_t rsqrtFlags = rsqrt.find("ps2_frsqrt_flags(ctx->fcr31, ctx->f[3], ctx->f[4])");
+            t.IsTrue(rsqrtFlags != std::string::npos, "RSQRT.S should update the flags but got: " + rsqrt);
+            t.IsTrue(rsqrtFlags < rsqrt.find("ctx->f[4] = FPU_RSQRT_S"), "RSQRT.S should set the flags first but got: " + rsqrt);
+        });
+
+        tc.Run("FPU CVT.S.W rounds toward zero like the hardware", [](TestCase &t)
+        {
+            // Inputs and results from ps2autotests tests/cpu/ee_fpu/convert.expected (cvt.s.w).
+            const struct
+            {
+                uint32_t input;
+                uint32_t result;
+            } cases[] = {
+                {0x00000000u, 0x00000000u}, {0x80000000u, 0xCF000000u}, {0x3F800000u, 0x4E7E0000u},
+                {0x40000000u, 0x4E800000u}, {0x40400000u, 0x4E808000u}, {0x7FFFFFFFu, 0x4EFFFFFFu},
+                {0xFFFFFFFFu, 0xBF800000u}, {0x7F800000u, 0x4EFF0000u}, {0xFF800000u, 0xCB000000u},
+                {0x00000005u, 0x40A00000u}, {0x0000FFFFu, 0x477FFF00u}, {0x4F000000u, 0x4E9E0000u},
+                {0xCF000000u, 0xCE440000u}, {0x4EFFFFFFu, 0x4E9DFFFFu}, {0xCEFFFFFFu, 0xCE440000u},
+                {0x3FBEB852u, 0x4E7EFAE1u}, {0x3FC00000u, 0x4E7F0000u}, {0x3FC147AEu, 0x4E7F051Eu},
+                {0xBFBEB852u, 0xCE80828Fu}, {0xBFC00000u, 0xCE808000u}, {0xBFC147AEu, 0xCE807D70u},
+                {0x3FFFFFFFu, 0x4E7FFFFFu}, {0x7F800001u, 0x4EFF0000u}, {0x00000001u, 0x3F800000u},
+                {0x00001337u, 0x4599B800u}, {0xDEADBEEFu, 0xCE054904u},
+            };
+            for (const auto &c : cases)
+            {
+                char message[96];
+                std::snprintf(message, sizeof(message), "cvt.s.w %08x", c.input);
+                t.Equals(bitsOf(FPU_CVT_S_W(static_cast<int32_t>(c.input))), c.result, message);
+            }
+        });
     });
 }

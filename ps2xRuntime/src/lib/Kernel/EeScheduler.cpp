@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 
@@ -156,15 +157,16 @@ EeScheduler::EeScheduler(PS2Runtime &runtime)
     : m_runtime(runtime), m_eeCycle(runtime.m_eeClock.cycle), m_checkpointPending(runtime.m_eeClock.checkpointPending),
       m_quietUntilCycle(runtime.m_eeClock.quietUntilCycle)
 {
-    // buzz-native: the IOP only runs once it has PS2X_IOP_BATCH IOP cycles (default 256) to
-    // run, eight EE cycles each (IopEmulator::runEeCycles keeps the rest until then); counting them here, as the EE
-    // timers do, saves three calls into the IOP library at every checkpoint. Same batches, up to seven EE cycles later.
-    const char *block = std::getenv("PS2X_WAIT_BLOCK");
+    // buzz-native: the IOP runs in batches of kIopBatchEeCycles, counted here as the EE timers are;
+    // PS2X_IOP_BATCH=N changes the batch (IOP cycles, eight EE cycles each), PS2X_IOP_LAZY=0 counts at every checkpoint.
+    m_iopBatchCycles = kIopBatchEeCycles;
     const char *lazy = std::getenv("PS2X_IOP_LAZY");
-    if (lazy ? std::atoi(lazy) != 0 : (block && std::atoi(block) != 0))
+    if (lazy && std::atoi(lazy) == 0)
+        m_iopBatchCycles = 0u;
+    else if (std::getenv("PS2X_IOP_BATCH"))
     {
         const char *batch = std::getenv("PS2X_IOP_BATCH");
-        const long value = batch ? std::atol(batch) : 256;
+        const long value = std::atol(batch);
         m_iopBatchCycles = 8u * static_cast<uint64_t>(value > 0 ? value : 1);
     }
     // the EE timers and GIF_STAT live in PS2Memory, which does not know this scheduler (ps2_memory.cpp)
@@ -359,6 +361,11 @@ void EeScheduler::run()
                 }
                 continue;
             }
+            // Returning from the entry point is a normal exit, but a null call or corrupt $ra lands here too.
+            if (running->id > 0)
+                std::cerr << "[EeScheduler] thread " << running->id << " reached pc=0 from branch_pc=0x" << std::hex
+                      << context.branch_pc << " ra=0x" << getRegU32(&context, 31) << std::dec
+                      << "; treating as thread exit" << std::endl;
             makeDormant(*running);
             m_currentThreadId = 0;
             copyMainContextToRuntime();
@@ -736,6 +743,7 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
 {
     m_eeCycle += std::max<uint64_t>(1u, cycles);
     syncCycles();
+    flushIopCycles();
 }
 
 void EeScheduler::syncCycles() noexcept
@@ -756,6 +764,15 @@ void EeScheduler::syncCycles() noexcept
     {
         m_checkpointPending.store(true, std::memory_order_release);
     }
+}
+
+void EeScheduler::flushIopCycles() noexcept
+{
+    if (m_iopPendingCycles == 0u)
+        return;
+    const uint64_t pending = m_iopPendingCycles;
+    m_iopPendingCycles = 0u;
+    m_runtime.advanceIopEeCycles(pending);
 }
 
 void EeScheduler::armGuestSpin(R5900Context *ctx, uint32_t pc) noexcept
@@ -1073,7 +1090,8 @@ void EeScheduler::sleepCurrent()
     if (self->wakeupCount != 0u)
     {
         --self->wakeupCount;
-        setReturnS32(&self->activeContext(), KE_OK);
+        // The EE kernel's SleepThread returns the caller's thread id.
+        setReturnS32(&self->activeContext(), self->id);
         return;
     }
     blockCurrent(EeWaitState{EeWaitReason::Sleep, std::monostate{}});
@@ -1098,7 +1116,7 @@ int EeScheduler::wakeupThread(int id, bool interruptSafe)
     if ((target->status == EeThreadStatus::Waiting || target->status == EeThreadStatus::WaitingSuspended) &&
         target->wait.reason == EeWaitReason::Sleep)
     {
-        makeReady(*target, KE_OK, interruptSafe);
+        makeReady(*target, target->id, interruptSafe);
     }
     else
     {
@@ -2088,6 +2106,8 @@ void EeScheduler::makeDormant(GuestThread &item)
     removeReady(item);
     removeFromWaitObject(item);
     item.status = EeThreadStatus::Dormant;
+    // The EE kernel drops a ChangeThreadPriority when the thread exits or is terminated.
+    item.currentPriority = item.initialPriority;
     item.wait = {};
     item.resumeCompletion = {};
     item.suspendCount = 0;

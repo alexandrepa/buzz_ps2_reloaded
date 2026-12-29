@@ -2,11 +2,6 @@
 #include "IPU.h"
 #include "runtime/ee_scheduler.h"
 
-namespace buzz::ipu
-{
-    void loadDefaultTables();
-}
-
 namespace
 {
     constexpr uint32_t REG_IPU_CTRL = 0x10002010u;
@@ -20,10 +15,10 @@ namespace
     {
         (void)rdram;
         // buzz-native: the tables used to be read from fixed addresses of another game (code in Buzz); the IPU
-        // emulation (BuzzIpu.cpp) loads the default MPEG intra/non-intra matrices instead
+        // emulation (ps2_ipu.cpp) loads the default MPEG intra/non-intra matrices instead
         PS2Memory &mem = runtime->memory();
         mem.write32(REG_IPU_CTRL, 0x40000000u);
-        buzz::ipu::loadDefaultTables();
+        mem.ipu().loadDefaultMatrices();
         mem.write32(REG_IPU_CMD, 0x90000000u); // SETTH 0, 0
         setReturnS32(ctx, 0);
     }

@@ -267,6 +267,10 @@ public:
     static constexpr uint32_t kGeneratedCheckpointCycles = 32u;
     static constexpr uint32_t kGuestDispatchCycles = 8u;
     static constexpr uint64_t kDefaultTimeSliceCycles = 65536ull;
+    // Guest checkpoints arrive every few dozen cycles; running the IOP that often spent more time
+    // in its scheduler than in IRX code. One IOP time slice (256 IOP cycles) per batch keeps the
+    // processors within a few microseconds of each other.
+    static constexpr uint64_t kIopBatchEeCycles = 2048ull;
 
     explicit EeScheduler(PS2Runtime &runtime);
     ~EeScheduler();
@@ -293,6 +297,7 @@ public:
         return checkpointSlow();
     }
     bool checkpointSlow() noexcept; // cycles already counted
+    // Advances EE time and runs the IOP up to it immediately.
     void accountCycles(uint32_t cycles) noexcept;
     // Hands the cycles counted by the quiet checkpoints to the EE timers and the IOP (before anything reads them).
     void syncCycles() noexcept;
@@ -394,6 +399,7 @@ private:
     };
 
     void assertExecutor() const;
+    void flushIopCycles() noexcept;
     [[nodiscard]] int allocateThreadId();
     GuestThread &acquireInvocationThread();
     void enqueueReady(GuestThread &thread, bool front = false);
@@ -479,7 +485,7 @@ private:
     uint64_t m_snapshotSequence = 0;
     R5900Context *m_spinCtx = nullptr; // armGuestSpin
     uint32_t m_spinPc = 0;
-    uint64_t m_iopBatchCycles = 0;   // PS2X_WAIT_BLOCK=1: EE cycles handed to the IOP at once (0: at every count)
+    uint64_t m_iopBatchCycles = 0;   // EE cycles handed to the IOP at once (0: at every count)
     uint64_t m_iopPendingCycles = 0; // counted but not handed yet
     std::atomic<uint64_t> &m_quietUntilCycle;   // checkpointDue
     uint64_t m_syncedCycle = 0;                 // m_eeCycle at the last syncCycles
