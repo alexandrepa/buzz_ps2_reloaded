@@ -433,11 +433,10 @@ namespace ps2_stubs
         FILE *openMcHostFile(const std::filesystem::path &hostPath, uint32_t flags)
         {
             uint32_t access = flags & PS2_FIO_O_RDWR;
-            // buzz-native: Buzz creates its save files with mode SCE_CREAT alone (0x200, no access bits). mcman
-            // accepts that and the game then writes the file; opening it read-only ("rb") failed with -4, which
-            // left an empty save directory and "ÉCHEC DU CHARGEMENT" on the next boot.
-            if (access == 0u && (flags & PS2_FIO_O_CREAT) != 0u)
-                access = PS2_FIO_O_RDWR;
+            // mcman grants write access to every file opened with the create flag, so games may pass
+            // sceMcFileCreateFile alone and then write.
+            if ((flags & PS2_FIO_O_CREAT) != 0u)
+                access |= PS2_FIO_O_WRONLY;
             const bool read = (access == PS2_FIO_O_RDONLY) || (access == PS2_FIO_O_RDWR);
             const bool write = (access == PS2_FIO_O_WRONLY) || (access == PS2_FIO_O_RDWR);
             const bool append = (flags & PS2_FIO_O_APPEND) != 0u;
