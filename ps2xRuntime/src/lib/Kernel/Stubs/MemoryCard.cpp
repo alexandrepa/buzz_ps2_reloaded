@@ -80,6 +80,7 @@ namespace ps2_stubs
         {
             std::string currentDir = "/";
             bool formatted = true;
+            bool insertionReported = false;
         };
 
         std::mutex g_mcStateMutex;
@@ -882,14 +883,13 @@ namespace ps2_stubs
                 freeBlocks = state.formatted ? kMcFreeClusters : 0;
                 format = state.formatted ? kMcFormatted : kMcUnformatted;
                 result = state.formatted ? kMcResultSucceed : kMcResultNoFormat;
-                // libmc: the first GetInfo after a card is inserted reports it as new (-1 formatted,
-                // -2 unformatted); later calls return 0 ("same card"). Games wait for that event. (buzz-native)
-                static bool s_reportedInsert[2] = {false, false};
-                if (!s_reportedInsert[port])
+                // libmc reports a formatted card inserted since the last GetInfo as "changed" once;
+                // later calls return 0 (same card).
+                if (state.formatted && !state.insertionReported)
                 {
-                    s_reportedInsert[port] = true;
-                    result = state.formatted ? -1 : -2;
+                    result = kMcResultChangedCard;
                 }
+                state.insertionReported = true;
             }
 
             setMcCommandResultLocked(kMcCmdGetInfo, result);
@@ -941,6 +941,7 @@ namespace ps2_stubs
             {
                 state.currentDir = "/";
                 state.formatted = true;
+                state.insertionReported = false;
             }
         }
         ensureMcRootExists(0);
