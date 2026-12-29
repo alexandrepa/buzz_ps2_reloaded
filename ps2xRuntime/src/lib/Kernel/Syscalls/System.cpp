@@ -515,27 +515,18 @@ namespace ps2_syscalls
 
         uint32_t sp = currentSp;
         uint32_t initialStack = 0u;
+        constexpr uint32_t kAutomaticStackEnd = PS2_RAM_SIZE - 0x1000u;
+        constexpr uint32_t kThreadContextSize = 0x2A0u;
+        uint32_t automaticStackBase = 0u;
         const uint32_t stackSize = stackSizeSigned > 0
                                        ? static_cast<uint32_t>(stackSizeSigned)
                                        : 0u;
         if (stack == 0xFFFFFFFFu)
         {
-            if (stackSizeSigned > 0)
-            {
-                const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
-                if (requestedSize < PS2_RAM_SIZE)
-                {
-                    sp = PS2_RAM_SIZE - requestedSize;
-                }
-                else
-                {
-                    sp = PS2_RAM_SIZE;
-                }
-            }
-            else
-            {
-                sp = PS2_RAM_SIZE;
-            }
+            // The kernel keeps the last 4 KiB of RAM, puts the stack right below, and starts $sp under
+            // the 0x2A0-byte thread context it stores at the end of the stack.
+            automaticStackBase = stackSize < kAutomaticStackEnd ? kAutomaticStackEnd - stackSize : 0u;
+            sp = kAutomaticStackEnd - kThreadContextSize;
         }
         else if (stack != 0u)
         {
@@ -552,7 +543,7 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            initialStack = sp;
+            initialStack = automaticStackBase;
         }
         else if (stack != 0u)
         {
@@ -563,7 +554,7 @@ namespace ps2_syscalls
         if (stack != 0u && stackSize != 0u && stackSize < PS2_RAM_SIZE)
         {
             // crt0 often places the main stack in the top of RAM, where callback stacks are carved from.
-            const uint32_t stackBase = stack == 0xFFFFFFFFu ? PS2_RAM_SIZE - stackSize : stack;
+            const uint32_t stackBase = stack == 0xFFFFFFFFu ? automaticStackBase : stack;
             runtime->excludeAsyncCallbackStackRange(stackBase, stackBase + stackSize);
         }
         setReturnU32(ctx, sp);
