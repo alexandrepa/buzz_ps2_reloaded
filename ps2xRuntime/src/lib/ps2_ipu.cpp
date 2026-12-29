@@ -1121,7 +1121,11 @@ void Ps2Ipu::emitMacroblock(const uint8_t *luma, const uint8_t *cb, const uint8_
 
             uint8_t alpha = 0x80;
             if (static_cast<uint32_t>(r) < m_threshold0 && static_cast<uint32_t>(g) < m_threshold0 && static_cast<uint32_t>(b) < m_threshold0)
-                alpha = 0;
+            {
+                // buzz-native: below TH0 the whole pixel is zero, not only its alpha
+                out = std::fill_n(out, rgb16 ? 2 : 4, uint8_t{0});
+                continue;
+            }
             else if (static_cast<uint32_t>(r) < m_threshold1 && static_cast<uint32_t>(g) < m_threshold1 && static_cast<uint32_t>(b) < m_threshold1)
                 alpha = 0x40;
 

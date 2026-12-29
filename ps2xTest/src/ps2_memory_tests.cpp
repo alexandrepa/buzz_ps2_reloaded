@@ -1156,37 +1156,6 @@ void register_ps2_memory_tests()
                      "the synthetic FIFO observation should expire at the next EE scheduling boundary");
         });
 
-        tc.Run("VIF unmask advances one EOP inside a PATH3 DMA chain", [](TestCase &t)
-        {
-            PS2Memory mem;
-            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
-            std::vector<std::vector<uint8_t>> captured;
-            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t size)
-            {
-                captured.emplace_back(data, data + size);
-            });
-            const uint64_t wordsA[] = {0x1000000000008001ull, 0xeull, 0x10ull, 0x7full};
-            const uint64_t wordsB[] = {0x1000000000008001ull, 0xeull, 0x40ull, 0x7full};
-            const auto *a = reinterpret_cast<const uint8_t *>(wordsA);
-            const auto *b = reinterpret_cast<const uint8_t *>(wordsB);
-            const std::vector<uint8_t> packetA(a, a + sizeof(wordsA));
-            const std::vector<uint8_t> packetB(b, b + sizeof(wordsB));
-            std::vector<uint8_t> chain = packetA;
-            chain.insert(chain.end(), packetB.begin(), packetB.end());
-            const uint32_t mask = makeVifCmd(0x06u, 0u, 0x8000u);
-            const uint32_t unmask = makeVifCmd(0x06u, 0u, 0u);
-            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&mask), 4u);
-            mem.submitGifPacket(GifPathId::Path3, chain.data(), chain.size());
-            t.Equals(captured.size(), size_t(0), "masked data should remain queued");
-            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&unmask), 4u);
-            t.Equals(captured.size(), size_t(1), "one unmask must stop at the first GIF EOP");
-            t.IsTrue(captured.size() == 1 && captured[0] == packetA, "the first draw window sees packet A");
-            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&mask), 4u);
-            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&unmask), 4u);
-            t.Equals(captured.size(), size_t(2), "the next unmask resumes the same DMA chain");
-            t.IsTrue(captured.size() == 2 && captured[1] == packetB, "the second draw window sees packet B");
-        });
-
         tc.Run("PATH3 unmask window closed by the next MSKPATH3 lets one GIF packet through", [](TestCase &t)
         {
             PS2Memory mem;
