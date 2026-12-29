@@ -10,7 +10,7 @@ adb install -r "${BUZZ_EXT:-$ROOT/ext/PS2Recomp}/out/build-android-$ABI/buzz.apk
 if [ "${2:-}" = --push ] || ! adb shell test -f "$D/SCES_553.86"; then
   adb shell mkdir -p "$D"
   for f in "$ROOT"/disc/*; do
-    case "$(basename "$f")" in ipu_in_*|gs_snap.bin|imgui.ini) continue;; esac
+    case "$(basename "$f")" in ipu_in_*|imgui.ini) continue;; esac
     # on the TCL TV, rewriting a file that is already present sometimes fails ("remote fchown failed"): replace it
     adb push "$f" "$D/" > /dev/null 2>&1 || { adb shell rm -rf "$D/$(basename "$f")"; adb push "$f" "$D/" > /dev/null; }
   done

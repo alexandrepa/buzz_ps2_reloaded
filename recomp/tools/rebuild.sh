@@ -35,7 +35,7 @@ done
 if [ "$GAME" = "$ROOT" ] && [ ! -e "$EXT/ps2xRuntime/src/runner" ]; then mkdir -p "$PORT/output"; ln -sfn "$PORT/output" "$EXT/ps2xRuntime/src/runner"; fi
 if [ "$1" != "--no-recomp" ]; then
   exec 8> /tmp/buzz-recomp.lock; flock 8
-  rm -rf "$PORT/staging"; mkdir -p "$PORT/staging"
+  mkdir -p "$PORT/staging"; find "$PORT/staging/" -mindepth 1 -delete   # emptied, not removed: it may be a link
   t=$(date +%s)
   "$RECOMP" "$PORT/buzz_ghidra.toml.staging" > "$PORT/recomp.log" 2>&1 \
     || { grep "\[error\]" "$PORT/recomp.log" | head; exit 1; }

@@ -150,8 +150,8 @@ Phone-buzzer variables are described in [`docs/PHONE_BUZZERS.md`](docs/PHONE_BUZ
 - Control socket (`PS2X_CONTROL=<socket>`): button presses, screenshots, RAM reads, registers; client `tools/dev/ctl.py`.
 - Traces: `PS2X_VSYNC_LOG=N` (periodic VBlank, VU and GPU load), `PS2X_WATCH=addr:value`, `PS2X_PC_TRACE=tick`,
   `PS2X_RING_AT=pc`, `PS2X_IPU_LOG=1`, `PS2X_GS_GPU_STATS=1`.
-- Reference/verification switches: `PS2X_VU1_EXACT=1` (exact VU1 interpreter), `PS2X_VU1_VERIFY=N` and
-  `PS2X_GS_BATCH_VERIFY=N` (compare fast paths against the reference path), `PS2X_GS_GPU_DIAG=<path>` (dump GPU targets on
+- Reference/verification switches: `PS2X_VU1_EXACT=1` (exact VU1 interpreter), `PS2X_VU1_VERIFY=N`
+  (compares the fast path against the reference path), `PS2X_GS_GPU_DIAG=<path>` (dump GPU targets on
   `touch <path>`).
 - Capture of the window without touching it: `xwd -id <window> | ffmpeg -i - out.png`.
 
@@ -186,7 +186,7 @@ but it needs reference screenshots of the menus, which you record yourself (`too
 
 | Path | Content |
 |---|---|
-| `ext/PS2Recomp/` | PS2Recomp clone, upstream base `e563698`, local branch `buzz-port` (`dee9f96`); runtime changes are also in `patches/all-changes.patch` |
+| `ext/PS2Recomp/` | PS2Recomp clone, upstream base `d21b8ac`, local branch `buzz-port` (`e6f1ecc`); runtime changes are also in `patches/all-changes.patch` |
 | `game/SCES_553.86` | copy of the game ELF (local, not in Git) |
 | `disc/` | the runner's `cdrom0:` root: the ELF plus links to the disc files; `mc0/`, `mc1/` are the memory cards |
 | `games/<family>/<ELF>.profile` | address profiles of the other discs of the same engine, see [`games/README.md`](games/README.md) |
@@ -202,7 +202,7 @@ but it needs reference screenshots of the menus, which you record yourself (`too
 | `tools/new_game.sh`, `tools/port/` | build another disc of the same engine, address-profile generator |
 | `tools/vu1recomp.cpp`, `tools/vu1_regen.sh`, `tools/vudis.py` | VU1 microprogram recompiler and disassembler |
 | `tools/r2/`, `tools/rwnative/`, `tools/rwcap/`, `tools/rwcpu/`, `tools/rwsig/` | generated-code rewriting and native RenderWare rendering, with offline capture/replay tools (see each README) |
-| `tools/vu1bench.cpp`, `tools/gsbench.cpp`, `tools/gsgpubench.cpp` (+ `build_*.sh`) | offline benches that replay `PS2X_VU1_SNAP` / `PS2X_GS_SNAP` captures and compare results byte for byte |
+| `tools/vu1bench.cpp` (+ `build_vu1bench.sh`) | offline bench that replays `PS2X_VU1_SNAP` captures and compares results byte for byte |
 | `tools/dev/` | scripted play (`native_play.py`), control socket client, measurement scripts, see [`tools/dev/README.md`](tools/dev/README.md) |
 | `tools/mods/8p_all_rounds.py` | generates the 8-player round overlay (run by `h build`) |
 | `tools/android/`, `tools/arm/` | Android/Android TV APK build, aarch64 and armhf cross builds |

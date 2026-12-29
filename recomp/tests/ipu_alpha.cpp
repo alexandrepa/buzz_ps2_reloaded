@@ -4,13 +4,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
-namespace buzz::ipu {
-void loadDefaultTables();
-void writeControl(uint32_t);
-void writeCommand(uint32_t);
-void pushInput(const uint8_t *,size_t);
-size_t popOutput(uint8_t *,size_t);
-}
+#include "runtime/ps2_ipu.h"
 int main()
 {
     std::string bits="1";
@@ -24,13 +18,15 @@ int main()
     int failures=0;
     for (unsigned threshold : {0u,0x00ff0000u,200u})
     {
-        buzz::ipu::loadDefaultTables();
-        buzz::ipu::writeControl(1u<<30);
-        buzz::ipu::writeCommand(0x90000000u|threshold);
-        buzz::ipu::pushInput(data.data(),data.size());
-        buzz::ipu::writeCommand(0x18010000u); // IDEC, RGB16, QSC=1
+        Ps2Ipu ipu;
+        ipu.writeRegister(Ps2Ipu::kRegCtrl,1u<<30);
+        ipu.loadDefaultMatrices();
+        ipu.writeRegister(Ps2Ipu::kRegCmd,0x90000000u|threshold);
+        for(size_t i=0;i<data.size();i+=16) ipu.writeInputFifo(data.data()+i);
+        ipu.writeRegister(Ps2Ipu::kRegCmd,0x18010000u); // IDEC, RGB16, QSC=1
+        ipu.advance(1u<<20);
         std::vector<uint16_t> out(256);
-        const size_t n=buzz::ipu::popOutput(reinterpret_cast<uint8_t *>(out.data()),512);
+        const size_t n=ipu.takeOutput(reinterpret_cast<uint8_t *>(out.data()),512);
         const unsigned alpha=threshold==0x00ff0000u ? 0x8000u : 0u;
         const bool valid=n==512 && std::all_of(out.begin(),out.end(),[&](uint16_t p) {
             return (p&0x8000u)==alpha && (threshold!=200u || p==0);

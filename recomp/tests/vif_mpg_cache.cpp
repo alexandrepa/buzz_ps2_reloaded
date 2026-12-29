@@ -31,7 +31,9 @@ int main()
     upload(end, 0x11223344u, 0x55667788u);
     valid &= memory.getVU1CodeGeneration() == before + 3;
     upload(end, 0x11223344u, 0x55667789u);
-    valid &= memory.getVU1CodeGeneration() == before + 3;
+    valid &= memory.getVU1CodeGeneration() == before + 4; // an upload past the end wraps to address 0
+    std::memcpy(&observed, memory.getVU1Code(), 8);
+    valid &= observed == 0x55667789u;
     std::memcpy(&observed, memory.getVU1Code() + end, 8);
     valid &= observed == 0x11223344u;
     std::printf("VIF MPG: identical/changed/truncated/clipped uploads: %s\n", valid ? "ok" : "FAILED");

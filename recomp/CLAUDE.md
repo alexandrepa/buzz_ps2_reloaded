@@ -6,7 +6,7 @@
 ## Repositories and conventions
 
 - Development happens directly in this repository (`buzz_ps2_reloaded`). `recomp/ext/PS2Recomp` is a separate git checkout of
-  the runtime: local branch `buzz-port`, published as `ps2recomp-buzz-port`, upstream base `e563698`.
+  the runtime: local branch `buzz-port`, published as `ps2recomp-buzz-port`, upstream base `d21b8ac`.
 - Runtime changes are committed in `ext/PS2Recomp` (branch `buzz-port`). After a runtime commit, regenerate the cumulative patch
   with `cd ext/PS2Recomp && git diff main > ../../patches/all-changes.patch` and update the commit hash in
   `patches/README.md` (first line) and in the `ext/PS2Recomp/` row of `README.md`. `tools/h ship` does this for you.
@@ -47,7 +47,7 @@ VU1 structures change: record it again with `h cap`.
 
 1. `tools/h build` then `tools/h check` must report OK. Add or extend a test in `tests/` for every bug fix (a `tests/*.cpp`
    program with a `run_*.sh` wrapper) and make sure it fails without the fix.
-2. For rendering, VU1 or GS changes, compare against the reference path: `PS2X_VU1_VERIFY=N`, `PS2X_GS_BATCH_VERIFY=N`,
+2. For rendering, VU1 or GS changes, compare against the reference path: `PS2X_VU1_VERIFY=N`,
    the GPU/software comparisons (`tests/run_gpu_alias.sh`, `tests/run_gs_sync.sh gpu`), `h replay` PSNR. A visual change
    must not be judged by CPU numbers alone.
 3. For gameplay-affecting changes, play: `tools/dev/native_play.py` drives a complete multiplayer or solo game through the

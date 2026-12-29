@@ -1,6 +1,6 @@
 # Patches for PS2Recomp
 
-Runtime: branch `ps2recomp-buzz-port` (local `buzz-port`), commit **`dee9f96`**, upstream PS2Recomp base `e563698`.
+Runtime: branch `ps2recomp-buzz-port` (local `buzz-port`), commit **`e6f1ecc`**, upstream PS2Recomp base `d21b8ac`.
 
 `all-changes.patch` is the complete diff of the runtime against that base. Apply it alone; the numbered patches
 `0001`-`0007` are the first, smaller fixes and are kept for reference only (they are already part of the cumulative patch).
@@ -9,7 +9,7 @@ Runtime: branch `ps2recomp-buzz-port` (local `buzz-port`), commit **`dee9f96`**,
 
 ```bash
 git clone https://github.com/ran-j/PS2Recomp ext/PS2Recomp
-cd ext/PS2Recomp && git checkout e563698 && git apply ../../patches/all-changes.patch
+cd ext/PS2Recomp && git checkout d21b8ac && git apply ../../patches/all-changes.patch
 ```
 
 Or use the branch `ps2recomp-buzz-port` of this repository directly.

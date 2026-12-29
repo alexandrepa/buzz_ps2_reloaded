@@ -33,6 +33,10 @@ class FakeRunner:
     def attach(cls, *args):
         return cls()
 
+    def disconnect(self):
+        self.file.close()
+        self.sock.close()
+
     def shot(self, path):
         Path(path).write_bytes(b'P6\n1 1\n255\n\0\0\0')
         return True

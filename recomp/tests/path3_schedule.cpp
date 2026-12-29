@@ -37,6 +37,8 @@ int main()
     size_t emitted=0;
     memory.setGifPacketCallback([&](const uint8_t *p,uint32_t n){++emitted;gs.processGIFPacket(p,n);});
     auto mask=[&](bool on){const uint32_t command=0x06000000u|(on?0x8000u:0u);memory.processVIF1Data(reinterpret_cast<const uint8_t*>(&command),4);};
+    // the unmask and the next mask of one VIF1 stream: a stream that ends unmasked lets everything through
+    auto window=[&](){const uint32_t commands[2]={0x06000000u,0x06008000u};memory.processVIF1Data(reinterpret_cast<const uint8_t*>(commands),8);};
     GSDrawState state{};
     state.context.tex0={0,2,GS_PSM_T4,3,3,1,1,8,GS_PSM_CT32,0,0,1};
     state.textureWidth=state.textureHeight=8;
@@ -44,9 +46,9 @@ int main()
     std::vector<uint8_t> chain; palette(chain,0x800000ff); palette(chain,0x80ff0000);
     mask(true); memory.submitGifPacket(GifPathId::Path3,chain.data(),chain.size());
     bool ok=emitted==0;
-    mask(false); mask(true);
+    window();
     const uint32_t first=color(); ok &= emitted==1 && first==0x800000ff;
-    mask(false); mask(true);
+    window();
     const uint32_t second=color(); ok &= emitted==2 && second==0x80ff0000;
     std::printf("PATH3 palette windows: %08x / %08x, emitted=%zu (expected red / blue, 2 packets)\n",first,second,emitted);
     // A later unmasked submission must keep the remainder ahead of new data.

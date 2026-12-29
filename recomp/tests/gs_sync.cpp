@@ -75,7 +75,7 @@ int main(int argc, char **)
     {
         GSCpuBackend backend;
         backend.Initialize(vram.data(), vram.size());
-        backend.EnableAsync();
+        backend.SetAsync(true);
         ok = check(backend, "CPU");
     }
     return ok ? 0 : 1;

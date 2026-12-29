@@ -11,7 +11,7 @@ process it takes over. The real save in `disc/mc0` is never touched.
 | `bench.sh name seconds [VAR=...]` | Average frames/s during the heavy phase of the menu animation (vu1-pairs/frame > 700k) |
 | `threadcpu.sh t0 dt [VAR=...]` | CPU % per runner thread between t0 and t0+dt |
 | `perf_menu.py name [--scene channel\|game] [--seconds 35] [--runner PATH] [--hold] [VAR=...]` | Frame-driven navigation, then per-thread CPU, memory/swap and VBlank intervals on the menu or the first question. Temporary memory card; JSON results and a screenshot go to `$BUZZ_WORK/name` (default `/tmp/buzz-dev/performance`). The runner it starts is closed at the end, including on error; `--hold` keeps it after a successful measurement and frees the socket for `native_play.py --attach` (coordinates in `hold.json`). Interrupting the owner closes its runner. |
-| `lineprof*.py`, `profres*.py`, `stackres.py` | Resolve `--profile` outputs of vu1bench/gsbench and `PS2X_PROFILE_WALL` profiles (addr2line, nm) |
+| `lineprof*.py`, `profres*.py`, `stackres.py` | Resolve `--profile` outputs of vu1bench and `PS2X_PROFILE_WALL` profiles (addr2line, nm) |
 | `prof.py` | Runs a runner under GDB, samples stacks and terminates the process at the end; it is not a plain profile reader |
 | `vu1snaps/` | Real VU1 programs of the 3D menu: `tools/vu1bench vu1snaps/*.bin` |
 | `native_play.py` | Automatic full game through the `PS2X_CONTROL` socket (see below) |
@@ -68,8 +68,6 @@ Interrupting a driver that owns its runner can close the runner too; do not inte
 
 Navigation to the position screen (stop at `113:p2.orange`), then to character selection (full version):
 `PS2X_BUZZ_SCRIPT="14:p1.orange,20:p1.orange,26:p1.blue,74:p1.blue,82:p1.blue,90:p1.blue,98:p1.blue,100:p1.blue,102:p1.red,112:p1.blue,113:p2.orange,122:p1.red,123:p2.red,132:p1.red,133:p2.red,142:p1.red,143:p2.red,152:p1.red,153:p2.red"`.
-
-`gs_snap.bin` (~700 MB) is not kept: regenerate it with `PS2X_GS_SNAP=<tick>` (it depends on the size of the GS structures of the build).
 
 ## Pacing comparison
 
