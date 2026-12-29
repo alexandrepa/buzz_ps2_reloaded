@@ -2793,7 +2793,7 @@ void PS2Memory::saveVuCaptureState(std::vector<uint8_t> &out)
     appendRaw(out, m_vif1PendingPath2ImageQwc);
     appendRaw(out, m_vif1PendingPath2DirectHl);
     appendRaw(out, m_path3Masked);
-    appendRaw(out, m_path3MaskedOffset);
+    appendRaw(out, static_cast<uint32_t>(m_path3MaskedOffset));
     appendRaw(out, static_cast<uint32_t>(m_path3MaskedFifo.size()));
     for (const auto &entry : m_path3MaskedFifo)
     {
@@ -2810,15 +2810,16 @@ bool PS2Memory::loadVuCaptureState(const uint8_t *data, size_t size)
     std::memcpy(m_vu1Code, p, PS2_VU1_CODE_SIZE), p += PS2_VU1_CODE_SIZE;
     std::memcpy(m_vu1Data, p, PS2_VU1_DATA_SIZE), p += PS2_VU1_DATA_SIZE;
     markVU1CodeModified();
-    uint32_t vuSize = 0, count = 0;
+    uint32_t vuSize = 0, count = 0, path3Offset = 0;
     if (!takeRaw(p, end, vuSize) || static_cast<size_t>(end - p) < vuSize ||
         (m_vu1ForCapture && !m_vu1ForCapture->loadCaptureState(p, vuSize)))
         return false;
     p += vuSize;
     if (!takeRaw(p, end, vif1_regs) || !takeRaw(p, end, m_vif1PendingPath2ImageQwc) ||
         !takeRaw(p, end, m_vif1PendingPath2DirectHl) || !takeRaw(p, end, m_path3Masked) ||
-        !takeRaw(p, end, m_path3MaskedOffset) || !takeRaw(p, end, count))
+        !takeRaw(p, end, path3Offset) || !takeRaw(p, end, count))
         return false;
+    m_path3MaskedOffset = path3Offset;
     m_path3MaskedFifo.assign(count, {});
     for (auto &entry : m_path3MaskedFifo)
     {
@@ -3231,7 +3232,7 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
     return causes;
 }
 
-void PS2Memory::flushMaskedPath3Packets(bool drainImmediately, bool singlePacket)
+void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
 {
     if (m_path3Masked || m_path3MaskedFifo.empty())
         return;
@@ -3247,54 +3248,70 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately, bool singlePacket
             m_gifPacketCallback(data, size);
     };
 
-    if (singlePacket)
+    for (const auto &packet : m_path3MaskedFifo)
     {
-        // A VIF unmask opens an arbitration window before the following VIF
-        // commands can mask PATH3 again. Advance to one GIF EOP, rather than
-        // consuming a whole DMA chain. RenderWare streams many textures through
-        // overlapping VRAM allocations and draws between these windows.
-        const auto &data = m_path3MaskedFifo.front();
-        const uint32_t start = m_path3MaskedOffset;
-        uint32_t end = start;
-        while (end + 16u <= data.size())
+        if (packet.size() >= m_path3MaskedOffset + 16u)
+            emit(packet.data() + m_path3MaskedOffset, static_cast<uint32_t>(packet.size() - m_path3MaskedOffset));
+        m_path3MaskedOffset = 0u;
+    }
+    m_path3MaskedFifo.clear();
+
+    if (m_gifArbiter && drainImmediately)
+        m_gifArbiter->drain();
+}
+
+void PS2Memory::advanceMaskedPath3Packet()
+{
+    if (m_path3Masked || m_path3MaskedFifo.empty())
+        return;
+
+    const std::vector<uint8_t> &data = m_path3MaskedFifo.front();
+    const size_t start = m_path3MaskedOffset;
+    size_t end = start;
+    while (end + 16u <= data.size())
+    {
+        uint64_t tag = 0u;
+        std::memcpy(&tag, data.data() + end, sizeof(tag));
+        const uint64_t nloop = tag & 0x7FFFu;
+        const uint64_t nregField = (tag >> 60u) & 0xFu;
+        const uint64_t nreg = nregField != 0u ? nregField : 16u;
+        const uint32_t format = static_cast<uint32_t>((tag >> 58u) & 0x3u);
+        uint64_t bytes = nloop * 16u; // IMAGE, IMAGE2
+        if (format == 0u)             // PACKED
+            bytes = nloop * nreg * 16u;
+        else if (format == 1u) // REGLIST
+            bytes = (nloop * nreg * 8u + 15u) & ~15ull;
+
+        if (bytes > data.size() - end - 16u)
         {
-            uint64_t tag = 0u;
-            std::memcpy(&tag, data.data() + end, sizeof(tag));
-            const uint32_t nloop = tag & 0x7fffu;
-            const uint32_t nreg = ((tag >> 60u) & 15u) ? ((tag >> 60u) & 15u) : 16u;
-            const uint32_t format = (tag >> 58u) & 3u;
-            const uint32_t bytes = format == 0u ? nloop * nreg * 16u :
-                format == 1u ? ((nloop * nreg * 8u + 15u) & ~15u) : nloop * 16u;
-            if (bytes > data.size() - end - 16u)
-            {
-                end = data.size();
-                break;
-            }
-            end += 16u + bytes;
-            if (tag & 0x8000u)
-                break;
+            end = data.size();
+            break;
         }
-        if (end > start)
-            emit(data.data() + start, end - start);
-        m_path3MaskedOffset = end;
-        if (end == data.size())
-        {
-            m_path3MaskedFifo.erase(m_path3MaskedFifo.begin());
-            m_path3MaskedOffset = 0u;
-        }
+        end += 16u + static_cast<size_t>(bytes);
+        if ((tag & 0x8000u) != 0u) // EOP
+            break;
+    }
+
+    if (end > start)
+    {
+        const uint32_t size = static_cast<uint32_t>(end - start);
+        if (m_gifArbiter)
+            m_gifArbiter->submit(GifPathId::Path3, data.data() + start, size, false);
+        else if (m_gifPacketCallback)
+            m_gifPacketCallback(data.data() + start, size);
+    }
+
+    if (end + 16u > data.size())
+    {
+        m_path3MaskedFifo.erase(m_path3MaskedFifo.begin());
+        m_path3MaskedOffset = 0u;
     }
     else
     {
-        for (const auto &data : m_path3MaskedFifo)
-        {
-            if (data.size() >= m_path3MaskedOffset + 16u)
-                emit(data.data() + m_path3MaskedOffset, data.size() - m_path3MaskedOffset);
-            m_path3MaskedOffset = 0u;
-        }
-        m_path3MaskedFifo.clear();
+        m_path3MaskedOffset = end;
     }
 
-    if (m_gifArbiter && drainImmediately)
+    if (m_gifArbiter)
         m_gifArbiter->drain();
 }
 

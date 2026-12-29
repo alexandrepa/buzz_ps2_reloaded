@@ -496,8 +496,11 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             // VIF command docs: MSKPATH3 uses IMMEDIATE bit 15.
             const bool wasMasked = m_path3Masked;
             m_path3Masked = (imm & 0x8000u) != 0u;
+            // The unmask opens a window for PATH3 that the next MSKPATH3 of the same stream may close
+            // again: the mask takes effect at a GIF packet end, so let one packet through here. What is
+            // still queued when the stream ends unmasked follows below.
             if (wasMasked && !m_path3Masked)
-                flushMaskedPath3Packets(true, true);
+                advanceMaskedPath3Packet();
             continue;
         }
         else if (opcode == VIF_MARK)
@@ -942,4 +945,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
     }
     if (rwonlyStats && statOp >= 0)
         buzz::rwonly::noteVifCode(static_cast<uint8_t>(statOp), std::min(pos, sizeBytes) - statPos);
+
+    if (!m_path3Masked)
+        flushMaskedPath3Packets();
 }
