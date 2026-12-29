@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🔴 Buzz! PS2 Reloaded
+# Buzz! PS2 Reloaded
 
 **Bring the PlayStation 2 *Buzz!* quiz nights back to life: play them natively on your PC, and fill them with your own questions.**
 
@@ -20,36 +20,36 @@ alive and makes them yours. It has **two halves** that you can use together or o
 <tr>
 <td width="50%" valign="top">
 
-### 🎮 Play: the native PC port
+### Play: the native PC port
 
 [`recomp/`](recomp/README.md)
 
 The games' PS2 code is **recompiled into a real PC program**. It is not an emulator. You get:
 
-- ⚡ smooth **60 Hz**, **16:9** and up to **4K** output
-- 👥 up to **8 players**, with every round adapted for 8 (optional mod)
-- 📱 **your phone as a buzzer**: scan a QR code, no app to install
-- 🎛️ keyboard, Android gamepads and TV remotes also work
-- 📺 an experimental **Android TV** build
+- smooth **60 Hz**, **16:9** and up to **4K** output
+- up to **8 players**, with every round adapted for 8 (optional mod)
+- **your phone as a buzzer**: scan a QR code, no app to install
+- keyboard, Android gamepads and TV remotes also work
+- an experimental **Android TV** build
 
-➡️ [How the port works and how to build it](recomp/README.md)
+[How the port works and how to build it](recomp/README.md)
 
 </td>
 <td width="50%" valign="top">
 
-### ✏️ Create: the modkit
+### Create: the modkit
 
 [`modding/modkit/`](modding/modkit/README.md)
 
 **Write your own quiz in a YAML file and a CSV, and get a playable ISO.** You can:
 
-- 📺 add, rename and reorder **channels** and **themes**
-- ❓ write **any number of questions**
-- 🖼️🔊🎬 add **picture, sound and video** questions
-- 🗣️ give every question a **synthetic voice**, or none
-- 🔓 unlock the game's **hidden modes** (cheat menu, team play, quickfire…)
+- add, rename and reorder **channels** and **themes**
+- write **any number of questions**
+- add **picture, sound and video** questions
+- give every question a **synthetic voice**, or none
+- unlock the game's **hidden modes** (cheat menu, team play, quickfire…)
 
-➡️ [Make your first quiz in 5 minutes](modding/modkit/docs/getting-started.md)
+[Make your first quiz in 5 minutes](modding/modkit/docs/getting-started.md)
 
 </td>
 </tr>
@@ -58,13 +58,13 @@ The games' PS2 code is **recompiled into a real PC program**. It is not an emula
 The two halves fit together: a quiz built with the modkit plays in PCSX2 **and** in the native port. The port can also
 load mods without touching your disc (`PS2X_MOD_DIR`).
 
-## 💿 Bring your own disc
+## Bring your own disc
 
 This repository contains **no game data**: no ISO, no game executable, no extracted files, no screenshots. Everything
 starts from **your own copy** of the game. The tools read your disc and generate what they need on your machine, and
 nothing derived from the game is ever committed.
 
-## 🕹️ Supported games
+## Supported games
 
 | Game | Disc | Native port | Modkit |
 |---|---|:---:|:---:|
@@ -76,10 +76,10 @@ nothing derived from the game is ever committed.
 More details per game: [`recomp/games/`](recomp/games/README.md) for the port and
 [`modding/modkit/editions/`](modding/modkit/editions/README.md) for the modkit.
 
-> 🙋 **Is your Buzz! disc missing?** Other countries and editions very likely run on the same engine. Adding one takes
+> **Is your Buzz! disc missing?** Other countries and editions very likely run on the same engine. Adding one takes
 > about 15 minutes with a dump, and it's the best way to contribute. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## 🚀 Quick start
+## Quick start
 
 ```bash
 git clone https://github.com/alexandrepa/buzz_ps2_reloaded.git
@@ -118,34 +118,34 @@ The full steps, including how to play your own quiz, are in
 [recomp/README.md → Build and play](recomp/README.md#build-and-play). The first build takes about 10 minutes, and
 you need about 10 GB of free disk for the port, plus about 4 GB for each modded ISO you keep.
 
-## 🗺️ What's where
+## What's where
 
 ```
 buzz_ps2_reloaded/
-├── recomp/                  🎮 native PC port
+├── recomp/                  native PC port
 │   ├── games/               one address profile per supported disc
 │   ├── docs/                adding a game, phone buzzers, 8-player rounds, internals
 │   ├── tools/               build/test harness (tools/h), profile generator, Android & ARM builds
 │   └── patches/             the runtime changes as one patch on top of upstream PS2Recomp
 ├── modding/
-│   ├── modkit/              ✏️ YAML → playable ISO: channels, themes, media, voices, hidden modes
+│   ├── modkit/              YAML → playable ISO: channels, themes, media, voices, hidden modes
 │   └── repack_tool/         CLI + GUI to edit and rebuild question packs by hand
 └── branch ps2recomp-buzz-port   the runtime (fork of PS2Recomp)
 ```
 
-## 🤝 Contributing
+## Contributing
 
 Contributions of every size are welcome:
 
-- 💿 **a new disc**: generate its address profile and open a pull request ([CONTRIBUTING.md](CONTRIBUTING.md))
-- 🌍 **a new language** for the modkit ([modkit CONTRIBUTING](modding/modkit/CONTRIBUTING.md))
-- 🐛 **bug reports**: say which disc, which version of the port, and what you saw
-- 🧪 **quizzes you made**: share the YAML and CSV files, never the ISO
+- **a new disc**: generate its address profile and open a pull request ([CONTRIBUTING.md](CONTRIBUTING.md))
+- **a new language** for the modkit ([modkit CONTRIBUTING](modding/modkit/CONTRIBUTING.md))
+- **bug reports**: say which disc, which version of the port, and what you saw
+- **quizzes you made**: share the YAML and CSV files, never the ISO
 
 One rule above all: **never share game data**. That means no ISOs, no executables, no extracted files and no generated
 code, in issues as well as in pull requests.
 
-## 💛 Thanks
+## Thanks
 
 - [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and its contributors: the static recompiler and runtime this
   port is built on
@@ -154,7 +154,7 @@ code, in issues as well as in pull requests.
   [unluac](https://sourceforge.net/projects/unluac/) and [raylib](https://www.raylib.com), which made the research and
   the tools possible
 
-## ⚖️ License and legal notice
+## License and legal notice
 
 The code is released under **GPL-3.0** (see [LICENSE](LICENSE)), like PS2Recomp, from which the runtime derives.
 
