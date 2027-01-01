@@ -1,0 +1,20 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Buzz! The Schools Quiz",
+  "wikidata": "Q5003479",
+  "system": "PS2",
+  "type": "recomp",
+  "original": { "region": "Spain (Escuela de Talentos)", "serial": "SCES-55213" },
+  "project": "Buzz! PS2 Reloaded",
+  "status": "in-progress",
+  "targets": ["Linux"],
+  "toolchain": "PS2Recomp",
+  "approach": "Static recompilation, with native RenderWare rendering on OpenGL",
+  "started": "2026-11-20",
+  "maintainers": [{ "name": "alexandrepa", "link": "https://github.com/alexandrepa" }],
+  "links": [
+    { "label": "Blog post", "url": "https://blog.apachelab.party/blog/i-brought-buzz-back-to-life/" }
+  ],
+  "help": ["Testing versions from other countries"],
+  "notes": "Menus and a complete quick game for 4 players work. The questions can be edited with the modkit. Linux x86-64, built from source. Made with the help of AI. Bring your own disc."
+}

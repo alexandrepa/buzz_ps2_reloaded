@@ -1,0 +1,24 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Buzz! Brain of the World",
+  "wikidata": "Q3647783",
+  "system": "PS2",
+  "type": "recomp",
+  "original": [
+    { "region": "France (Le Plus Malin des Français)", "serial": "SCES-55386", "sha1": "7795e749440dc96b06abc428843a74f4f728b04f" },
+    { "region": "International, Denmark, Norway (Brain of the World)", "serial": "SCES-55423" },
+    { "region": "Spain, Portugal (¿Qué Sabes de tu País? / Quem é o Génio Português?)", "serial": "SCES-55388" }
+  ],
+  "project": "Buzz! PS2 Reloaded",
+  "status": "playable",
+  "targets": ["Linux", "Android"],
+  "toolchain": "PS2Recomp",
+  "approach": "Static recompilation, with native RenderWare rendering on OpenGL",
+  "started": "2026-10-23",
+  "maintainers": [{ "name": "alexandrepa", "link": "https://github.com/alexandrepa" }],
+  "links": [
+    { "label": "Blog post", "url": "https://blog.apachelab.party/blog/i-brought-buzz-back-to-life/" }
+  ],
+  "help": ["Testing Buzz! discs from other countries"],
+  "notes": "Full games with menus, all round types, videos, sound and saves. 60 Hz, 16:9, up to 4K, up to 8 players, phones as buzzers. Linux x86-64, built from source; the Android TV build is experimental. Includes a modkit to add your own questions. Made with the help of AI. Bring your own disc."
+}
